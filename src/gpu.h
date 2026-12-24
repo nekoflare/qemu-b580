@@ -199,6 +199,9 @@ struct gpu_can {
   bool atomics64, shared_atomics64, float_add, float_min_max;
   /** Shared memory may be a Block with offsets, seen as numbers of several sizes, 8 and 16 bits too (SPV_KHR_workgroup_memory_explicit_layout). */
   bool shared_bytes;
+  /** It's no GPU but llvmpipe, which reads memory by an address that's the same for all invocations, as it can tell, even where none runs
+   *  (sampler.comp's apart()). */
+  bool cpu;
   /** Subgroup sizes that can be asked for. */
   u32 subgroup_least, subgroup_most;
   /** Invocations of a workgroup, and bytes of shared memory, at the most. */
@@ -237,6 +240,8 @@ struct gpu_made {
   /** Registers that come back of a thread that stopped: a bit each. The same for all `from` of a program: whatever may be wanted at any place
    *  a thread can stop at or go on from. */
   u64 kept[4];
+  /** As it was asked: a translator that has nothing but threads from their start on leaves it 0, and isn't asked again. */
+  u32 from;
   /** What the code needs that `can` may lack is its own to look at; what it can't do at all is said here, for the log. */
   char why[160];
 };

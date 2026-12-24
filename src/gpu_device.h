@@ -40,8 +40,9 @@ bool gpu_buffer_import(struct gpu_device *d, struct gpu_buffer *b, void *at, u64
 void gpu_buffer_free(struct gpu_device *d, struct gpu_buffer *b);
 
 struct gpu_pipeline;
-/** May be called by several of the host's threads at once. NULL: the driver doesn't take it. */
-struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup);
+/** `constants`: what the shader's specialization constants from 0 on are; `subgroup`: the size it wants, or 0. May be called by several of the
+ *  host's threads at once. NULL: the driver doesn't take it. */
+struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup, const u32 *constants, u32 constants_n);
 void gpu_pipeline_free(struct gpu_device *d, struct gpu_pipeline *p);
 
 /**

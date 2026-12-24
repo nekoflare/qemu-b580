@@ -50,11 +50,20 @@ static bool reads_scratch(const struct inst *i) {
   }
   return false;
 }
+static struct gpu_message message(const struct inst *i, u32 ip) {
+  return (struct gpu_message){.ip = ip, .next = ip + i->bytes, .descriptor = i->descriptor, .extended = i->extended_in_a0 ? i->extended_from : i->extended,
+                              .in_a0 = i->extended_in_a0,
+                              .from = {i->src[0].nr, i->src[1].nr}, .many = (u8)FIELD(i->descriptor, 28, 25), .more = i->second_length,
+                              .to = i->dst.nr, .back = (u8)FIELD(i->descriptor, 24, 20), .answers = i->dst.file == GRF, .lanes = i->lanes, .first = i->first,
+                              .flag = i->flag, .fixed = !i->descriptor_in_a0 && (!i->extended_in_a0 || i->bindless) && i->predicate <= P_NORMAL && !i->ends,
+                              .bindless = i->bindless, .predicated = i->predicate != P_NONE, .inverse = i->inverse, .no_mask = i->no_mask};
+}
 /** How long a program is: to its last message, or past the furthest that's jumped to. 0: it isn't one that ends, or it's not known where it goes. */
 static u32 length_of(struct card *c, const struct space *s, struct gpu_text *k) {
   u32 furthest = 0;
   k->n = 0;
   k->atomics = k->scratch = false;
+  k->messages_n = 0;
   for (u32 at = 0;;) {
     while (at + 16 > k->n)
       if (!more_code(c, s, k->at, &k->bytes, &k->n)) return 0;
@@ -75,6 +84,7 @@ static u32 length_of(struct card *c, const struct space *s, struct gpu_text *k) 
       const u32 op = i.descriptor & 63;
       k->atomics |= i.descriptor_in_a0 || (op >= 8 && op < 31);
     }
+    if (i.form == FORM_SEND && i.function == TO_SAMPLER && k->messages_n < GPU_MESSAGES) k->messages[k->messages_n++] = message(&i, at);
     at += i.bytes;
     if (i.form == FORM_SEND && i.ends && at > furthest) return at;
   }

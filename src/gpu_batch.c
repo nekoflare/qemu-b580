@@ -4,6 +4,12 @@
 // it says that it can be; one that stopped is made one of the CPU's again
 // (gpu_batch_thread()), which goes on with it from where it was.
 //
+// A program that asks the sampler is a chain: its first module, then for each
+// message a pipeline that carries it out for all threads, and the module that
+// goes on behind it. All of it is one submission; whoever comes to a message
+// again, in a loop, or was in want of something, goes through the chain again.
+// What threads left lies in the GPU's memory then, and is copied in the end.
+//
 // A dispatch is to take some milliseconds and no more, as the desktop's own
 // drawing waits for it, and so do the guest's accesses to registers: how many
 // threads are begun at once is by how long the last ones took.
@@ -33,6 +39,8 @@ static void sizes(const struct gpu *g, const struct gpu_program *p, struct gpu_b
   u64 n = 0, f = 0;
   struct gpu_push *const push = b != NULL ? &b->push : NULL;
   u8 *const near_map = g->near.map, *const far_map = g->far.map;
+  // (Where threads leave what the next module begins with.)
+  const u64 leaves = p->links_n != 0 ? g->middle.at : g->far.at;
   if (b != NULL) {
     push->starts = g->near.at + n;
     b->starts = (struct gpu_start *)(void *)(near_map + n);
@@ -47,17 +55,17 @@ static void sizes(const struct gpu *g, const struct gpu_program *p, struct gpu_b
     n += (u64)v->count * GRF_BYTES * (v->per == GPU_THREAD ? threads : v->per == GPU_PLACE ? group : 1);
   }
   if (b != NULL) {
-    push->hows = g->far.at + f;
+    push->hows = leaves + f;
     b->hows = (const u32 *)(void *)(far_map + f);
   }
   f = aligned(f + threads * 4ull);
   if (b != NULL) {
-    push->lefts = g->far.at + f;
+    push->lefts = leaves + f;
     b->lefts = (const struct gpu_left *)(void *)(far_map + f);
   }
   f = aligned(f + threads * sizeof(struct gpu_left));
   if (b != NULL) {
-    push->registers = g->far.at + f;
+    push->registers = leaves + f;
     b->registers = far_map + f;
   }
   f += (u64)threads * p->kept * GRF_BYTES;
@@ -92,7 +100,7 @@ u32 gpu_batch_most(const struct gpu *g, const struct gpu_program *p) {
 bool gpu_batch_new(struct gpu *g, struct gpu_batch *b) {
   u64 near, far;
   sizes(g, b->program, NULL, b->threads, &near, &far);
-  if (!room(g, &g->near, near, GPU_NEAR) || !room(g, &g->far, far, GPU_FAR)) {
+  if (!room(g, &g->near, near, GPU_NEAR) || !room(g, &g->far, far, GPU_FAR) || (b->program->links_n != 0 && !room(g, &g->middle, far, GPU_NEAR))) {
     gpu_is_lost(g);
     return false;
   }
@@ -100,30 +108,107 @@ bool gpu_batch_new(struct gpu *g, struct gpu_batch *b) {
   return true;
 }
 
-/** Whether pages that threads stopped at are in the table now: at least one that they want. */
-static bool pages(struct gpu *g, const struct gpu_batch *b, struct worker *w, u32 *again) {
-  u64 seen[64] = {0};
-  bool more = false;
-  *again = 0;
+/** What's to be known of threads after a submission. */
+struct progress {
+  /** Those that are to begin anew, and those at a message to the sampler that they can go on from. */
+  u32 again, linked;
+  /** Something that some wanted is there now. */
+  bool more;
+};
+/** Looks at all threads: what they stopped for the want of comes to be there, if it may. */
+static struct progress look(struct gpu *g, const struct gpu_batch *b, struct worker *w) {
+  const struct gpu_program *const p = b->program;
+  struct progress now = {0};
+  struct {
+    u64 what;
+    bool there;
+  } seen[64] = {0};
   for (u32 n = 0; n < b->threads; n++) {
     const u32 how = b->hows[n];
-    if (how == GPU_AGAIN) ++*again;
-    else if (how != GPU_STOPPED) continue;
+    if (how != GPU_AGAIN && how != GPU_STOPPED) continue;
+    now.again += how == GPU_AGAIN;
     const struct gpu_left *const l = &b->lefts[n];
-    if (l->why != GPU_PAGE && l->why != GPU_SURFACE) continue;
+    bool link = false;
+    for (u32 i = 0; i < p->links_n && how == GPU_STOPPED && !link; i++) link = p->links[i].sampling.ip == l->ip;
+    if (l->why != GPU_PAGE && l->why != GPU_SURFACE) {
+      now.linked += link && l->why == GPU_BY_CODE;
+      continue;
+    }
     const bool surface = l->why == GPU_SURFACE;
     const u64 what = surface ? l->address << 8 | 2 : (l->address & 0xffffffffffffull) / PAGE * 4 + (l->more & 1) * 2 + 1;
     const u32 i = (u32)(what * 0x9e3779b1u >> 20) % COUNT(seen);
-    if (seen[i] == what) continue;
-    seen[i] = what;
-    if (surface) more |= gpu_surface_want(g->surfaces, w, b->shader, l->address);
-    else more |= gpu_table_want(g->table, &w->x->job.space, l->address, l->more & 1);
+    if (seen[i].what != what) {
+      seen[i].what = what;
+      seen[i].there = surface ? gpu_surface_want(g->surfaces, w, b->shader, l->address) : gpu_table_want(g->table, &w->x->job.space, l->address, l->more & 1);
+      now.more |= seen[i].there;
+    }
+    now.linked += link && seen[i].there;
   }
-  return more;
+  return now;
+}
+/** The program's links, one after the other. */
+static void chain(struct gpu *g, const struct gpu_batch *b, u32 groups) {
+  const struct gpu_program *const p = b->program;
+  struct gpu_push push = b->push;
+  for (u32 i = 0; i < p->links_n; i++) {
+    const struct gpu_link *const l = &p->links[i];
+    struct gpu_sampling s = l->sampling;
+    s.table = push.table;
+    s.slots = push.slots;
+    s.surfaces = push.surfaces;
+    s.bindless = push.bindless;
+    s.binding_table = push.binding_table;
+    s.dynamic = push.dynamic;
+    s.samplers = push.samplers;
+    s.starts = push.starts;
+    s.hows = push.hows;
+    s.lefts = push.lefts;
+    s.registers = push.registers;
+    s.regions = push.regions;
+    s.slots_n = push.slots_n;
+    s.threads = push.threads;
+    gpu_in_turn(g->d);
+    gpu_together(g->d);
+    for (s.first = 0; s.first < b->threads; s.first += 65535) gpu_dispatch(g->d, l->sampler, &s, sizeof s, b->threads - s.first < 65535 ? b->threads - s.first : 65535);
+    if (l->goes_on == NULL) continue;
+    gpu_in_turn(g->d);
+    gpu_together(g->d);
+    for (push.first = 0; push.first < groups; push.first += 65535)
+      gpu_dispatch(g->d, l->goes_on, &push, sizeof push, groups - push.first < 65535 ? groups - push.first : 65535);
+  }
+}
+/** One submission: threads from their start (`begins`), then the links. false: the GPU's lost, or there can't be a table. */
+static bool go(struct gpu *g, struct gpu_batch *b, struct worker *w, u32 groups, bool begins, u64 far, u64 *ns) {
+  struct gpu_program *const p = b->program;
+  struct gpu_push *const push = &b->push;
+  if (!gpu_table_ready(g->table, &w->x->job.space, push)) return false;
+  gpu_surfaces_ready(g->surfaces, w, push);
+  bool good = gpu_begin(g->d);
+  if (good) {
+    gpu_together(g->d);
+    for (push->first = 0; begins && push->first < groups; push->first += 65535)
+      gpu_dispatch(g->d, p->pipeline, push, sizeof *push, groups - push->first < 65535 ? groups - push->first : 65535);
+    if (p->links_n != 0) {
+      chain(g, b, groups);
+      gpu_in_turn(g->d);
+      gpu_copy(g->d, &g->middle, 0, &g->far, 0, far);
+    }
+    gpu_in_turn(g->d);
+    gpu_table_after(g->table);
+    good = gpu_wait(g->d, gpu_submit(g->d), ns);
+  }
+  if (!good) {
+    gpu_is_lost(g);
+    return false;
+  }
+  gpu_table_written(g->table, w->x->job.who);
+  gpu_table_spent(g->table, *ns);
+  g->dispatches++;
+  g->ns += *ns;
+  return true;
 }
 bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
   struct gpu_program *const p = b->program;
-  const struct space *const space = &w->x->job.space;
   const u32 group = p->ask.group != 0 ? p->ask.group : p->made.invocations / (p->made.of_thread != 0 ? p->made.of_thread : 1);
   const u32 groups = (b->threads + group - 1) / group;
   struct gpu_push *const push = &b->push;
@@ -137,44 +222,43 @@ bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
   push->dynamic = b->shader->dynamic;
   push->samplers = b->shader->samplers;
   memset((void *)(uintptr_t)b->hows, 0, b->threads * 4ull);
+  if (p->links_n != 0) memset(g->middle.map, 0, b->threads * 4ull);
+  // (What's copied: how they ended, what they left, and their registers.)
+  const u64 far = (u64)(b->registers - (const u8 *)g->far.map) + (u64)b->threads * p->kept * GRF_BYTES;
   u64 all = 0;
-  u32 begun = b->threads, again = 0;
+  u32 *lanes = NULL, begun = b->threads;
+  bool begins = true;
   for (u32 round = 0;; round++) {
-    if (!gpu_table_ready(g->table, space, push)) return false;
-    gpu_surfaces_ready(g->surfaces, w, push);
     u64 ns = 0;
-    bool good = gpu_begin(g->d);
-    if (good) {
-      gpu_together(g->d);
-      for (u32 first = 0; first < groups; first += 65535) {
-        push->first = first;
-        gpu_dispatch(g->d, p->pipeline, push, sizeof *push, groups - first < 65535 ? groups - first : 65535);
-      }
-      gpu_in_turn(g->d);
-      gpu_table_after(g->table);
-      good = gpu_wait(g->d, gpu_submit(g->d), &ns);
-    }
-    if (!good) {
-      gpu_is_lost(g);
+    if (!go(g, b, w, groups, begins, far, &ns)) {
+      free(lanes);
       return false;
     }
-    gpu_table_written(g->table, w->x->job.who);
-    gpu_table_spent(g->table, ns);
-    g->dispatches++;
-    g->ns += ns;
     all += ns;
-    const bool more = pages(g, b, w, &again);
+    const struct progress now = look(g, b, w);
     // (How long one takes is by those that got anywhere: one that only wanted a page says nothing of that.)
-    if (begun > again) {
-      const float each = (float)ns / (float)(begun - again);
+    if (round == 0 && begun > now.again) {
+      const float each = (float)ns / (float)(begun - now.again);
       p->gpu = p->gpu == 0 || each > p->gpu ? each : 0.75f * p->gpu + 0.25f * each;
-      p->last = begun - again;
+      p->last = begun - now.again;
     }
-    if (again == 0 || !more || round == ROUNDS || !pool_goes_on(w)) break;
-    for (u32 n = 0; n < b->threads; n++)
-      if (b->hows[n] != GPU_AGAIN) b->starts[n].lanes = 0;
-    begun = again;
+    if (round == ROUNDS || !pool_goes_on(w)) break;
+    if (now.again != 0 && now.more) {
+      // Those begin anew, and no others: for as long as it takes, the others are none. (That memory is slow to read, but this is seldom.)
+      if (lanes == NULL && (lanes = malloc(b->threads * sizeof *lanes)) != NULL)
+        for (u32 n = 0; n < b->threads; n++) lanes[n] = b->starts[n].lanes;
+      if (lanes == NULL) break;
+      for (u32 n = 0; n < b->threads; n++) b->starts[n].lanes = b->hows[n] == GPU_AGAIN ? lanes[n] : 0;
+      begins = true;
+      continue;
+    }
+    if (lanes != NULL)
+      for (u32 n = 0; n < b->threads; n++) b->starts[n].lanes = lanes[n];
+    // (Some few are sooner done by the CPU.)
+    begins = false;
+    if (now.linked * 16ull < b->threads) break;
   }
+  free(lanes);
   u32 ended = 0, stopped = 0, longs = 0;
   for (u32 n = 0; n < b->threads; n++) {
     const u32 how = b->hows[n];

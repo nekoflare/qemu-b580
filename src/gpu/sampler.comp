@@ -1,14 +1,15 @@
 #version 460
-// Functions for shaders on the host's GPU that are too long to write as SPIR-V
-// by hand: the sampler's work, on the guest's own textures, as sampler.c,
-// surface.c and surface_texel.c do it. src/gpu/make.sh makes words of this
-// (library.h), which are part of the source: nobody needs a compiler of
-// GLSL's to build the card. gpu_code_sampler.c has them put into a translated
-// shader, which finds functions and variables that begin with library_ by
-// their names; main() is only here as there has to be one.
+// The sampler's work for shaders on the host's GPU, on the guest's own
+// textures, as sampler.c, surface.c and surface_texel.c do it on the CPU.
+// Threads of a program stop at their message to the sampler; this carries it
+// out for all that stopped at one instruction, an invocation for each lane,
+// with parameters and answers in the registers they left, and has them go on
+// behind it (src/gpu_sampler.c says what it's told). src/gpu/make.sh makes
+// words of this (sampler.h), which are part of the source: nobody needs a
+// compiler of GLSL's to build the card.
 //
-// What isn't here is said by library_missing not being 0: the thread stops
-// then before its message, and the CPU does that.
+// What isn't there (a page, a surface that wasn't asked for before, a format
+// that this doesn't have) leaves the thread where it is, with why.
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -16,10 +17,20 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_scalar_block_layout : require
-layout(local_size_x = 1) in;
+/** A workgroup is a thread: so many lanes. */
+layout(local_size_x_id = 0) in;
+/** The message's kind and mode (bits 16:12 with 31 above them, bits 18:17 with 29), which are the same in all of a pipeline's: so only what
+ *  they need is compiled. */
+layout(constant_id = 0) const uint LANES = 16;
+layout(constant_id = 1) const uint KIND = 0;
+layout(constant_id = 2) const uint MODE = 1;
+layout(constant_id = 3) const uint HALF_BACK = 0;
+/** The device is the CPU (llvmpipe): apart(). */
+layout(constant_id = 4) const uint ON_CPU = 0;
 
 layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer Byte { uint8_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer Half { uint16_t v; };
+layout(buffer_reference, scalar, buffer_reference_align = 2) buffer Halves { uint16_t v; };
 layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Words { uint w[4]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Rows { uint64_t e[512]; };
 struct Region { uint region, unused; uint64_t pages, to, marks; };
@@ -53,30 +64,51 @@ const uint CH_NONE = 0, CH_UN = 1, CH_SN = 2, CH_SF = 3, CH_UF = 4, CH_UI = 5, C
 
 // ---------------------------------------------------------------- memory
 
-/** The push constants of these names (src/gpu.h). Whoever calls sets them, before each message. */
-uint64_t library_table, library_slots, library_surfaces, library_bindless, library_binding_table, library_dynamic, library_samplers;
-uint library_regions, library_slots_n;
-/** The message: its descriptors (`library_whole`: the extended one is all of a bindless surface's offset), lanes that run, how many it's for,
- *  registers of parameters that it has, words 2 and 3 of its header (0: it has none). */
-uint library_descriptor, library_extended, library_whole, library_lanes, library_wide, library_count, library_head_2, library_head_3;
-/** Its parameters, in their order: of each, 32 lanes. And the answer: four components for each lane. */
-uint library_given[12 * 32];
-uint library_answer[4 * 32];
-/** What wasn't there: an address (a page's, a surface's state's) with bit 63, and why the thread stops. */
-uint64_t library_missing;
-uint library_missing_why;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Numbers { uint v[]; };
+struct Start { uint lanes, dispatch_mask, vector_mask, number; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Starts { Start s[]; };
+/** struct gpu_left. */
+struct Left {
+  uint ip, why;
+  uint64_t address;
+  uint more, ran, left, barriers;
+  uint at[32], flags[4], address_register[8], unused[8];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Lefts { Left l[]; };
+/** struct gpu_sampling (src/gpu_sampler.h). */
+layout(push_constant, scalar) uniform Push {
+  uint64_t table, slots, surfaces, bindless, binding_table, dynamic, samplers;
+  uint64_t starts, hows, lefts, registers;
+  uint regions, slots_n, threads, first;
+  uint ip, next, descriptor, extended;
+  /** Registers that a thread left; how many parameters there are; and more of the message: enum gpu_sampling_flags. */
+  uint kept, count, flags;
+  /** Places among those that were left of the header, of 24 registers of parameters, and of 8 of the answer: a byte each, 255: none. */
+  uint header, given[6], answer[2];
+} p;
+const uint WHOLE = 1, HEADER = 2, PREDICATED = 4, INVERSE = 8, NO_MASK = 16, IN_A0 = 32, FLAG_SHIFT = 8, FIRST_SHIFT = 16;
+const uint STOPPED = 2;
+
+/** What wasn't there: an address (a page's, a surface's state's) with bit 63, and why. */
+uint64_t missing;
+uint missing_why;
 
 uint64_t seen_region;
 uint64_t seen_to;
 bool seen_large;
 
 uint64_t missed(uint64_t what, uint why) {
-  if (library_missing == 0) {
-    library_missing = what | 1ul << 63;
-    library_missing_why = why;
+  if (missing == 0) {
+    missing = what | 1ul << 63;
+    missing_why = why;
   }
   return 0;
 }
+/**
+ * llvmpipe reads through an address that's the same for all lanes, as it can tell, even where none of them runs, and then it's any address, or 0.
+ * So it's made one that isn't the same for all it knows: what's added is 0, as registers are at a multiple of 64.
+ */
+uint64_t apart(uint64_t to) { return ON_CPU != 0 ? to + (uint(p.registers) & 1) * gl_LocalInvocationIndex : to; }
 /** Where a guest's address leads; what's there after it that's in the same page. 0: missing. */
 uint64_t where(uint64_t va) {
   va &= 0xfffffffffffful;
@@ -84,7 +116,7 @@ uint64_t where(uint64_t va) {
   if (seen_region != region) {
     uint at = (region * 0x9e3779b1u) >> 12, n = 0;
     for (; n < PROBES; n++, at++) {
-      Region r = Table(library_table).r[at & library_regions];
+      Region r = Table(p.table).r[at & p.regions];
       if (r.region == 0) return missed(va, WHY_PAGE);
       if (r.region != region) continue;
       seen_region = region;
@@ -94,9 +126,9 @@ uint64_t where(uint64_t va) {
     }
     if (n == PROBES) return missed(va, WHY_PAGE);
   }
-  uint64_t e = seen_large ? seen_to : Rows(seen_to).e[uint(va >> 12) & 511];
+  uint64_t e = seen_large ? seen_to : Rows(apart(seen_to)).e[uint(va >> 12) & 511];
   if ((e & 1) == 0) return missed(va, WHY_PAGE);
-  return (e & ~4095ul) + (seen_large ? va & 0x1fffff : va & 4095);
+  return apart((e & ~4095ul) + (seen_large ? va & 0x1fffff : va & 4095));
 }
 uvec4 words4(uint64_t va) {
   if ((va & 3) != 0 || (va & 4095) > 4080) {
@@ -342,10 +374,10 @@ int between(float x, out float part) {
   part = float(f & 255) / 256;
   return int(whole) + (f >> 8);
 }
-uvec4 one_texel(Surfaces s, uvec4 how, Spot p, ivec3 q, uint level, bool srgb) {
+uvec4 one_texel(Surfaces s, uvec4 how, Spot spot, ivec3 q, uint level, bool srgb) {
   uvec4 t;
   if (s.s.type == TYPE_CUBE) {
-    int n = int(minified(s.s.width, level)), layer = p.layer;
+    int n = int(minified(s.s.width, level)), layer = spot.layer;
     if (q.x < 0 || q.y < 0 || q.x >= n || q.y >= n) {
       vec2 uv;
       uint face = face_of(direction(uint(layer) % 6, (vec2(q.xy) + 0.5) / float(n)), uv);
@@ -353,60 +385,66 @@ uvec4 one_texel(Surfaces s, uvec4 how, Spot p, ivec3 q, uint level, bool srgb) {
       layer = layer / 6 * 6 + int(face);
     }
     t = texel(s, q.x, q.y, layer, level, 0, border, srgb);
-  } else t = texel(s, q.x, q.y, s.s.type == TYPE_3D ? q.z : p.layer, level, 0, border, srgb);
-  if (p.compares) t.x = floatBitsToUint(compared(how.y >> 1 & 7, uintBitsToFloat(t.x), p.ref));
+  } else t = texel(s, q.x, q.y, s.s.type == TYPE_3D ? q.z : spot.layer, level, 0, border, srgb);
+  if (spot.compares) t.x = floatBitsToUint(compared(how.y >> 1 & 7, uintBitsToFloat(t.x), spot.ref));
   return t;
 }
-/** One level at a place: the nearest texel, or those around it. */
-uvec4 level_at(Surfaces s, uvec4 how, Spot p, uint level, bool linear, bool srgb) {
-  uint type = s.s.type, axes = type == TYPE_1D ? 1 : type == TYPE_3D ? 3 : 2;
-  ivec3 n = ivec3(minified(s.s.width, level), minified(s.s.height, level), minified(s.s.depth, level)), at = ivec3(0);
-  vec3 part = vec3(0);
-  for (uint i = 0; i < axes; i++) {
-    precise float x = of_texels(how) ? p.at[i] : p.at[i] * float(n[i]);
-    x = x > -1e9 ? (x < 1e9 ? x : 1e9) : -1e9;
-    at[i] = (linear ? between(x, part[i]) : int(floor(x))) + p.move[i];
-  }
-  if (!linear) {
-    if (type != TYPE_CUBE)
-      for (uint i = 0; i < axes; i++) at[i] = wrapped(wrap_of(how, i), at[i], n[i]);
-    return one_texel(s, how, p, at, level, srgb);
-  }
-  precise vec4 sum = vec4(0);
-  bool any = false;
-  uint reduction = how.w >> 22 & 3;
-  for (uint c = 0; c < 1u << axes; c++) {
-    ivec3 q = at;
-    precise float weight = 1;
-    for (uint i = 0; i < axes; i++) {
-      int next = int(c >> i & 1);
-      q[i] += next;
-      weight *= next != 0 ? part[i] : 1 - part[i];
-      if (type != TYPE_CUBE) q[i] = wrapped(wrap_of(how, i), q[i], n[i]);
-    }
-    if (weight == 0) continue;
-    vec4 t = uintBitsToFloat(one_texel(s, how, p, q, level, srgb));
-    if (reduces(how)) sum = !any ? t : reduction == 2 ? min(sum, t) : max(sum, t);
-    else sum += t * weight;
-    any = true;
-  }
-  return floatBitsToUint(sum);
-}
-/** Between levels. */
-uvec4 sampled(Surfaces s, uvec4 how, Spot p, float lod, bool srgb) {
+/**
+ * Between levels, and between texels of each. It's all one loop, with one place where a texel is read: each such place is a few hundred
+ * instructions, and a compiler puts functions in wherever they're called.
+ */
+uvec4 sampled(Surfaces s, uvec4 how, Spot spot, float lod, bool srgb) {
   bool linear = (lod <= 0 ? filter_mag(how) : filter_min(how)) != 0 && (s.s.flags & IS_FLOATS) != 0;
   uint mip = filter_mip(how);
   float last = float(s.s.levels - 1), l = mip == 0 ? 0 : lod > 0 ? min(lod, last) : 0;
   if (mip == 1) l = floor(l + 0.5);
   uint first = uint(l) + s.s.first_level;
-  float part = floor((l - floor(l)) * 256) / 256;
+  float beyond = floor((l - floor(l)) * 256) / 256;
   if (first >= 15) return uvec4(0);
-  uvec4 a = level_at(s, how, p, first, linear, srgb);
-  if (mip != 3 || part == 0 || first + 1 >= 15) return a;
-  vec4 one = uintBitsToFloat(a), two = uintBitsToFloat(level_at(s, how, p, first + 1, linear, srgb));
-  if (reduces(how)) return floatBitsToUint((how.w >> 22 & 3) == 2 ? min(one, two) : max(one, two));
-  precise vec4 sum = one * (1 - part) + two * part;
-  return floatBitsToUint(sum);
+  uint levels = mip != 3 || beyond == 0 || first + 1 >= 15 ? 1 : 2;
+  uint type = s.s.type, axes = type == TYPE_1D ? 1 : type == TYPE_3D ? 3 : 2, corners = linear ? 1u << axes : 1;
+  uint reduction = reduces(how) ? how.w >> 22 & 3 : 0;
+  precise vec4 all = vec4(0), sum = vec4(0);
+  uvec4 one = uvec4(0);
+  ivec3 n = ivec3(0), at = ivec3(0);
+  vec3 part = vec3(0);
+  bool any = false;
+  for (uint i = 0; i < levels * corners; i++) {
+    uint corner = i & (corners - 1), level = first + (i >= corners ? 1 : 0);
+    if (corner == 0) {
+      n = ivec3(minified(s.s.width, level), minified(s.s.height, level), minified(s.s.depth, level));
+      sum = vec4(0);
+      any = false;
+      for (uint k = 0; k < axes; k++) {
+        precise float x = of_texels(how) ? spot.at[k] : spot.at[k] * float(n[k]);
+        x = x > -1e9 ? (x < 1e9 ? x : 1e9) : -1e9;
+        at[k] = (linear ? between(x, part[k]) : int(floor(x))) + spot.move[k];
+      }
+    }
+    ivec3 q = at;
+    precise float weight = 1;
+    for (uint k = 0; k < axes; k++) {
+      int next = int(corner >> k & 1);
+      q[k] += next;
+      if (linear) weight *= next != 0 ? part[k] : 1 - part[k];
+      if (type != TYPE_CUBE) q[k] = wrapped(wrap_of(how, k), q[k], n[k]);
+    }
+    if (weight != 0) {
+      one = one_texel(s, how, spot, q, level, srgb);
+      vec4 t = uintBitsToFloat(one);
+      if (corners == 1) sum = t;
+      else if (reduction >= 2) sum = !any ? t : reduction == 2 ? min(sum, t) : max(sum, t);
+      else sum += t * weight;
+      any = true;
+    }
+    if (corner == corners - 1 && levels == 2) {
+      if (i < corners) all = reduction >= 2 ? sum : sum * (1 - beyond);
+      else all = reduction == 2 ? min(all, sum) : reduction == 3 ? max(all, sum) : all + sum * beyond;
+    }
+  }
+  if (levels == 2) return floatBitsToUint(all);
+  // (Whole numbers are what they are, bit for bit.)
+  return corners == 1 ? one : floatBitsToUint(sum);
 }
 int layer_of(Surfaces s, float r) {
   int last = int(s.s.type == TYPE_CUBE ? s.s.layers / 6 : s.s.layers) - 1;
@@ -429,8 +467,8 @@ uint64_t surface_of(uint64_t state) {
   state &= 0xffffffffffc0ul;
   uint at = (uint(state >> 6) * 0x9e3779b1u) >> 12;
   for (uint n = 0; n < PROBES; n++, at++) {
-    Slot e = Slots(library_slots).s[at & library_slots_n];
-    if (e.state == state) return e.surface;
+    Slot e = Slots(p.slots).s[at & p.slots_n];
+    if (e.state == state) return apart(e.surface);
     if (e.state == 0) break;
   }
   return missed(state, WHY_SURFACE);
@@ -450,21 +488,21 @@ uvec4 sample_of(uint64_t surface, uint64_t state, uint64_t dynamic, uint flags, 
   bool edged = false;
   for (uint i = 0; i < 3; i++) edged = edged || wrap_of(how, i) == 4 || wrap_of(how, i) == 6;
   if (edged) border = words4(dynamic + (how.z & ~63u));
-  if (library_missing != 0) return uvec4(0);
+  if (missing != 0) return uvec4(0);
   if (s.s.type == TYPE_BUFFER || s.s.samples > 1) {
     missed(surface, WHY_ODD);
     return uvec4(0);
   }
   bool srgb = (how.z >> 1 & 1) == 0, compares = (flags & COMPARES) != 0;
-  Spot p = Spot(at.xyz, 0, move, lods.z, compares);
+  Spot spot = Spot(at.xyz, 0, move, lods.z, compares);
   uint type = s.s.type;
   bool array = (s.s.flags & IS_ARRAY) != 0;
   vec3 size = of_texels(how) ? vec3(1) : vec3(s.s.width, s.s.height, s.s.depth);
   if (type == TYPE_CUBE) {
     vec2 uv;
     uint face = face_of(at.xyz, uv);
-    p.at = vec3(uv, 0);
-    p.layer = (array ? layer_of(s, at.w) * 6 : 0) + int(face);
+    spot.at = vec3(uv, 0);
+    spot.layer = (array ? layer_of(s, at.w) * 6 : 0) + int(face);
     if ((flags & GROWS) != 0)
       for (uint e = 0; e < 2; e++) {
         vec3 next = at.xyz + (e == 0 ? across : down);
@@ -476,10 +514,10 @@ uvec4 sample_of(uint64_t surface, uint64_t state, uint64_t dynamic, uint flags, 
         if (e == 0) across = g;
         else down = g;
       }
-  } else if (type == TYPE_2D) p.layer = array ? layer_of(s, at.z) : 0;
+  } else if (type == TYPE_2D) spot.layer = array ? layer_of(s, at.z) : 0;
   else if (type == TYPE_1D) {
-    p.layer = array ? layer_of(s, at.y) : 0;
-    p.at.y = 0;
+    spot.layer = array ? layer_of(s, at.y) : 0;
+    spot.at.y = 0;
   }
   uint probes = 1;
   vec2 along = vec2(0);
@@ -511,27 +549,25 @@ uvec4 sample_of(uint64_t surface, uint64_t state, uint64_t dynamic, uint flags, 
     uint one = s.s.select >> (compares ? 0 : (more >> 16 & 3) * 8) & 255;
     ivec2 n = ivec2(minified(s.s.width, level), minified(s.s.height, level));
     vec2 part;
-    ivec2 b = ivec2(between(of_texels(how) ? p.at.x : p.at.x * float(n.x), part.x), between(of_texels(how) ? p.at.y : p.at.y * float(n.y), part.y)) + move.xy;
+    ivec2 b = ivec2(between(of_texels(how) ? spot.at.x : spot.at.x * float(n.x), part.x), between(of_texels(how) ? spot.at.y : spot.at.y * float(n.y), part.y)) + move.xy;
     uvec4 o;
     for (int i = 0; i < 4; i++) {
       ivec3 q = ivec3(b.x + (i == 1 || i == 2 ? 1 : 0), b.y + (i < 2 ? 1 : 0), 0);
       if (type != TYPE_CUBE) q.xy = ivec2(wrapped(wrap_of(how, 0), q.x, n.x), wrapped(wrap_of(how, 1), q.y, n.y));
-      uvec4 t = one_texel(s, how, p, q, level, srgb);
+      uvec4 t = one_texel(s, how, spot, q, level, srgb);
       o[i] = compares ? t.x : one >= 4 ? t[one - 4] : one == 1 ? ((s.s.flags & IS_FLOATS) != 0 ? 0x3f800000 : 1) : 0;
     }
     return o;
   }
-  uvec4 o;
-  if (probes == 1) o = sampled(s, how, p, held, srgb);
-  else {
-    vec4 sum = vec4(0);
-    vec3 middle = p.at;
-    for (uint i = 0; i < probes; i++) {
-      p.at = middle + vec3(along * ((float(i) + 0.5) / float(probes) - 0.5), 0);
-      sum += uintBitsToFloat(sampled(s, how, p, held, srgb)) / float(probes);
-    }
-    o = floatBitsToUint(sum);
+  uvec4 o = uvec4(0);
+  vec4 sum = vec4(0);
+  vec3 middle = spot.at;
+  for (uint i = 0; i < probes; i++) {
+    if (probes > 1) spot.at = middle + vec3(along * ((float(i) + 0.5) / float(probes) - 0.5), 0);
+    o = sampled(s, how, spot, held, srgb);
+    sum += uintBitsToFloat(o) / float(probes);
   }
+  if (probes > 1) o = floatBitsToUint(sum);
   if (compares) return o.xxxx;
   return selected(s, o);
 }
@@ -568,99 +604,158 @@ struct Order {
 };
 /** What a message is for. */
 const uint SAMPLES = 0, FETCHES = 1, GATHER = 2, ASKS_SIZE = 3;
-uint number(int i, uint lane, bool small, bool whole) {
-  if (i < 0 || uint(i) >= library_count) return 0;
-  uint v = library_given[uint(i) * 32 + lane];
-  if (!small) return v;
-  return whole ? uint(int(v << 16) >> 16) : floatBitsToUint(half_bits(v & 0xffff));
+
+bool small() { return MODE >= 5; }
+uint byte_of(uint word, uint n) { return word >> (n & 3) * 8 & 255; }
+/** Parameter i of a lane, as a word: a half is made a float, or whole. */
+uint number(uint thread, int i, uint lane, bool whole) {
+  if (i < 0 || uint(i) >= p.count) return 0;
+  uint reg = small() ? uint(i) : LANES == 32 ? uint(i) * 2 + lane / 16 : uint(i), place = byte_of(p.given[reg >> 2], reg);
+  uint64_t at = p.registers + uint64_t(thread * p.kept + place) * 64;
+  if (!small()) return Words(at + (lane & 15) * 4).w[0];
+  uint v = Half(at + lane * 2).v;
+  return whole ? uint(int(v << 16) >> 16) : floatBitsToUint(half_bits(v));
 }
 int signed_bits(uint v, uint at, uint n) { return int(v << (32 - n - at)) >> (32 - n); }
 
-/** All of a message. */
-void library_sampler() {
-  library_missing = 0;
+shared uint missed_by;
+
+void main() {
+  uint thread = gl_WorkGroupID.x + p.first, lane = gl_LocalInvocationIndex;
+  missing = 0;
   seen_region = 0;
-  uint d = library_descriptor, type = (d >> 12 & 31) | (d >> 31) << 5, mode = (d >> 17 & 3) | (d >> 29 & 1) << 2, slot = d & 255;
-  bool small = mode >= 5;
-  Order o = Order(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
-  uint work = SAMPLES, flags = 0;
-  switch (type) {
-  case 0: o.u = 0, o.v = 1, o.r = 2, o.ai = 3, o.mlod = 4, flags = GROWS; break;
-  case 1: o.bias = 0, o.u = 1, o.v = 2, o.r = 3, o.mlod = 4, flags = GROWS; break;
-  case 2: o.lod = 0, o.u = 1, o.v = 2, o.r = 3; break;
-  case 3: o.ref = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, o.mlod = 5, flags = GROWS | COMPARES; break;
-  case 4: o.u = 0, o.dudx = 1, o.dudy = 2, o.v = 3, o.dvdx = 4, o.dvdy = 5, o.r = 6, o.mlod = 7, flags = GROWS; break;
-  case 5: o.ref = 0, o.bias = 1, o.u = 2, o.v = 3, o.r = 4, o.ai = 5, flags = GROWS | COMPARES; break;
-  case 6: o.ref = 0, o.lod = 1, o.u = 2, o.v = 3, o.r = 4, o.ai = 5, flags = COMPARES; break;
-  case 7: o.u = 0, o.v = 1, o.lod = 2, o.r = 3, work = FETCHES; break;
-  case 8: o.u = 0, o.v = 1, o.r = 2, o.ai = 3, work = GATHER; break;
-  case 10: o.lod = 0, work = ASKS_SIZE; break;
-  case 13: o.lod = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, work = GATHER; break;
-  case 14: o.bias = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, work = GATHER, flags = GROWS; break;
-  case 15: o.u = 0, o.v = 1, o.r = 2, o.ai = 3, work = GATHER, flags = GROWS; break;
-  case 16: o.ref = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, work = GATHER, flags = COMPARES; break;
-  case 24: o.u = 0, o.v = 1, o.r = 2, o.ai = 3; break;
-  case 25: o.ref = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, flags = COMPARES; break;
-  case 26: o.u = 0, o.v = 1, o.r = 2, work = FETCHES; break;
-  case 28: o.si = 0, o.u = 5, o.v = 6, o.r = 7, o.lod = 8, work = FETCHES; break;
-  case 30: o.si = 0, o.u = 2, o.v = 3, o.r = 4, o.lod = 5, work = FETCHES; break;
-  case 31: o.si = 0, o.u = 1, o.v = 2, o.r = 3, o.lod = 4, work = FETCHES; break;
-  case 32: o.u = 0, o.v = 1, o.r = 2, o.moves = 3, o.mlod = 4, flags = GROWS; break;
-  case 56: o.u = 0, o.v = 1, o.r = 2, o.moves = 3; break;
+  Lefts lefts = Lefts(p.lefts);
+  bool here = thread < p.threads;
+  if (here) here = Numbers(p.hows).v[thread] == STOPPED;
+  if (here) here = lefts.l[thread].ip == p.ip;
+  // (Without lanes there's no such thread, for now.)
+  uint lanes = here ? Starts(p.starts).s[thread].lanes : 0, of_thread = lane + (p.flags >> FIRST_SHIFT & 31);
+  here = lanes != 0;
+  bool runs = here && (lanes >> of_thread & 1) != 0 && lefts.l[thread].at[of_thread] == p.ip;
+  // (Lanes that the message isn't for go on with the others.)
+  bool sends = runs || (here && (p.flags & NO_MASK) != 0);
+  if ((p.flags & PREDICATED) != 0 && sends) {
+    uint flag = p.flags >> FLAG_SHIFT & 7, shift = (flag & 1) * 16 + of_thread;
+    sends = (shift < 32 && (lefts.l[thread].flags[flag >> 1] >> shift & 1) != 0) != ((p.flags & INVERSE) != 0);
   }
-  if (o.bias >= 0) flags |= BIASED;
-  if (o.lod >= 0) flags |= BY_LOD;
-  if (o.mlod >= 0 && uint(o.mlod) < library_count) flags |= LEAST;
-  uint64_t surface;
-  if (slot == 252 || library_whole != 0) surface = surface_of(library_bindless + (library_whole != 0 ? library_extended & ~63u : library_extended >> 12 << 6));
-  else {
-    uint64_t p = where(library_binding_table + slot * 4);
-    surface = p == 0 ? 0 : surface_of(library_surfaces + (Words(p).w[0] & ~63u));
-  }
-  if (library_missing != 0) return;
-  uint64_t state = (library_head_3 != 0xffffffff ? library_dynamic + (library_head_3 & ~31u) : library_samplers) + (d >> 8 & 15) * 16;
-  bool whole = work == FETCHES || work == ASKS_SIZE;
-  ivec3 move = ivec3(signed_bits(library_head_2, 8, 4), signed_bits(library_head_2, 4, 4), signed_bits(library_head_2, 0, 4));
-  for (uint l = 0; l < library_wide; l++) {
-    if ((library_lanes >> l & 1) == 0) continue;
-    uvec4 at = uvec4(number(o.u, l, small, whole), number(o.v, l, small, whole), number(o.r, l, small, whole), number(o.ai, l, small, whole)), t;
-    uint lod = number(o.lod >= 0 ? o.lod : o.bias, l, small, whole);
-    if (work == FETCHES) {
-      Surfaces s = Surfaces(surface);
-      if (s.s.type == TYPE_1D) t = fetched(surface, ivec3(int(at.x) + move.x, at.y, 0), lod, 0);
-      else t = fetched(surface, ivec3(at.xyz) + ivec3(move.xy, s.s.type == TYPE_3D ? move.z : 0), lod, number(o.si, l, small, whole));
-    } else if (work == ASKS_SIZE) t = size_of(surface, lod);
+  if (lane == 0) missed_by = 0xffffffff;
+  barrier();
+  uvec4 t = uvec4(0);
+  uint head_2 = 0, head_3 = 0, left_out = 0;
+  if (sends) {
+    Order o = Order(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+    uint work = SAMPLES, flags = 0;
+    switch (KIND) {
+    case 0: o.u = 0, o.v = 1, o.r = 2, o.ai = 3, o.mlod = 4, flags = GROWS; break;
+    case 1: o.bias = 0, o.u = 1, o.v = 2, o.r = 3, o.mlod = 4, flags = GROWS; break;
+    case 2: o.lod = 0, o.u = 1, o.v = 2, o.r = 3; break;
+    case 3: o.ref = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, o.mlod = 5, flags = GROWS | COMPARES; break;
+    case 4: o.u = 0, o.dudx = 1, o.dudy = 2, o.v = 3, o.dvdx = 4, o.dvdy = 5, o.r = 6, o.mlod = 7, flags = GROWS; break;
+    case 5: o.ref = 0, o.bias = 1, o.u = 2, o.v = 3, o.r = 4, o.ai = 5, flags = GROWS | COMPARES; break;
+    case 6: o.ref = 0, o.lod = 1, o.u = 2, o.v = 3, o.r = 4, o.ai = 5, flags = COMPARES; break;
+    case 7: o.u = 0, o.v = 1, o.lod = 2, o.r = 3, work = FETCHES; break;
+    case 8: o.u = 0, o.v = 1, o.r = 2, o.ai = 3, work = GATHER; break;
+    case 10: o.lod = 0, work = ASKS_SIZE; break;
+    case 13: o.lod = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, work = GATHER; break;
+    case 14: o.bias = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, work = GATHER, flags = GROWS; break;
+    case 15: o.u = 0, o.v = 1, o.r = 2, o.ai = 3, work = GATHER, flags = GROWS; break;
+    case 16: o.ref = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, work = GATHER, flags = COMPARES; break;
+    case 24: o.u = 0, o.v = 1, o.r = 2, o.ai = 3; break;
+    case 25: o.ref = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, flags = COMPARES; break;
+    case 26: o.u = 0, o.v = 1, o.r = 2, work = FETCHES; break;
+    case 28: o.si = 0, o.u = 5, o.v = 6, o.r = 7, o.lod = 8, work = FETCHES; break;
+    case 30: o.si = 0, o.u = 2, o.v = 3, o.r = 4, o.lod = 5, work = FETCHES; break;
+    case 31: o.si = 0, o.u = 1, o.v = 2, o.r = 3, o.lod = 4, work = FETCHES; break;
+    case 32: o.u = 0, o.v = 1, o.r = 2, o.moves = 3, o.mlod = 4, flags = GROWS; break;
+    case 56: o.u = 0, o.v = 1, o.r = 2, o.moves = 3; break;
+    }
+    if (o.bias >= 0) flags |= BIASED;
+    if (o.lod >= 0) flags |= BY_LOD;
+    if (o.mlod >= 0 && uint(o.mlod) < p.count) flags |= LEAST;
+    if ((p.flags & HEADER) != 0) {
+      Words head = Words(p.registers + uint64_t(thread * p.kept + p.header) * 64);
+      head_2 = head.w[2];
+      head_3 = head.w[3];
+      if (work != GATHER) left_out = head_2 >> 12 & 15;
+    }
+    uint d = p.descriptor, slot = d & 255;
+    bool whole = work == FETCHES || work == ASKS_SIZE;
+    uint64_t surface = 0;
+    uint extended = (p.flags & IN_A0) != 0 ? lefts.l[thread].address_register[p.extended >> 2 & 7] : p.extended;
+    if (slot == 252 || (p.flags & WHOLE) != 0) surface = surface_of(p.bindless + ((p.flags & WHOLE) != 0 ? extended & ~63u : extended >> 12 << 6));
     else {
-      vec3 across = vec3(0), down = vec3(0);
-      if (o.dudx >= 0) {
-        across = uintBitsToFloat(uvec3(number(o.dudx, l, small, false), number(o.dvdx, l, small, false), 0));
-        down = uintBitsToFloat(uvec3(number(o.dudy, l, small, false), number(o.dvdy, l, small, false), 0));
-      } else if ((flags & GROWS) != 0) {
-        uint q = l & ~3u;
-        vec3 a = uintBitsToFloat(uvec3(number(o.u, q, small, false), number(o.v, q, small, false), number(o.r, q, small, false)));
-        across = uintBitsToFloat(uvec3(number(o.u, q + 1, small, false), number(o.v, q + 1, small, false), number(o.r, q + 1, small, false))) - a;
-        down = uintBitsToFloat(uvec3(number(o.u, q + 2, small, false), number(o.v, q + 2, small, false), number(o.r, q + 2, small, false))) - a;
-      }
-      if (o.moves >= 0) {
-        uint m = number(o.moves, l, false, false);
-        move = ivec3(signed_bits(m, 0, 4), signed_bits(m, 4, 4), signed_bits(m, 8, 4));
-      }
-      vec3 lods = uintBitsToFloat(uvec3(lod, number(o.mlod, l, small, false), number(o.ref, l, small, false)));
-      vec4 place = uintBitsToFloat(at);
-      if (work == SAMPLES && (o.lod >= 0 || o.bias >= 0) && Surfaces(surface).s.type == TYPE_CUBE && (Surfaces(surface).s.flags & IS_ARRAY) != 0) {
-        // (The level shares its word with which cube it is.)
-        uint both = small ? 0 : lod;
-        place.w = float(both & 511);
-        lods.x = uintBitsToFloat(both & ~511u);
-      }
-      t = sample_of(surface, state, library_dynamic, flags | (work == GATHER ? GATHERS : 0), place, lods, across, down, move, library_head_2);
+      uint64_t entry = where(p.binding_table + slot * 4);
+      if (entry != 0) surface = surface_of(p.surfaces + (Words(entry).w[0] & ~63u));
     }
-    if (library_missing != 0) return;
-    if ((d >> 30 & 1) != 0) {
-      bool f = (Surfaces(surface).s.flags & IS_FLOATS) != 0 || Surfaces(surface).s.type == TYPE_NULL;
-      for (int k = 0; k < 4; k++) t[k] = f ? packHalf2x16(vec2(uintBitsToFloat(t[k]), 0)) & 0xffff : t[k] & 0xffff;
+    if (surface != 0) {
+      uint64_t state = ((p.flags & HEADER) != 0 ? p.dynamic + (head_3 & ~31u) : p.samplers) + (d >> 8 & 15) * 16;
+      ivec3 move = ivec3(signed_bits(head_2, 8, 4), signed_bits(head_2, 4, 4), signed_bits(head_2, 0, 4));
+      uvec4 at = uvec4(number(thread, o.u, lane, whole), number(thread, o.v, lane, whole), number(thread, o.r, lane, whole), number(thread, o.ai, lane, whole));
+      uint lod = number(thread, o.lod >= 0 ? o.lod : o.bias, lane, whole), type = Surfaces(surface).s.type;
+      if (work == FETCHES) {
+        if (type == TYPE_1D) t = fetched(surface, ivec3(int(at.x) + move.x, at.y, 0), lod, 0);
+        else t = fetched(surface, ivec3(at.xyz) + ivec3(move.xy, type == TYPE_3D ? move.z : 0), lod, number(thread, o.si, lane, whole));
+      } else if (work == ASKS_SIZE) t = size_of(surface, lod);
+      else {
+        vec3 across = vec3(0), down = vec3(0);
+        if (o.dudx >= 0) {
+          across = uintBitsToFloat(uvec3(number(thread, o.dudx, lane, false), number(thread, o.dvdx, lane, false), 0));
+          down = uintBitsToFloat(uvec3(number(thread, o.dudy, lane, false), number(thread, o.dvdy, lane, false), 0));
+        } else if ((flags & GROWS) != 0) {
+          uint q = lane & ~3u;
+          vec3 a = uintBitsToFloat(uvec3(number(thread, o.u, q, false), number(thread, o.v, q, false), number(thread, o.r, q, false)));
+          across = uintBitsToFloat(uvec3(number(thread, o.u, q + 1, false), number(thread, o.v, q + 1, false), number(thread, o.r, q + 1, false))) - a;
+          down = uintBitsToFloat(uvec3(number(thread, o.u, q + 2, false), number(thread, o.v, q + 2, false), number(thread, o.r, q + 2, false))) - a;
+        }
+        if (o.moves >= 0) {
+          uint m = number(thread, o.moves, lane, true);
+          move = ivec3(signed_bits(m, 0, 4), signed_bits(m, 4, 4), signed_bits(m, 8, 4));
+        }
+        vec3 lods = uintBitsToFloat(uvec3(lod, number(thread, o.mlod, lane, false), number(thread, o.ref, lane, false)));
+        vec4 place = uintBitsToFloat(at);
+        if (work == SAMPLES && (o.lod >= 0 || o.bias >= 0) && type == TYPE_CUBE && (Surfaces(surface).s.flags & IS_ARRAY) != 0) {
+          // (The level shares its word with which cube it is.)
+          uint both = small() ? 0 : lod;
+          place.w = float(both & 511);
+          lods.x = uintBitsToFloat(both & ~511u);
+        }
+        t = sample_of(surface, state, p.dynamic, flags | (work == GATHER ? GATHERS : 0), place, lods, across, down, move, head_2);
+      }
+      if (HALF_BACK != 0) {
+        bool f = (Surfaces(surface).s.flags & IS_FLOATS) != 0 || type == TYPE_NULL;
+        for (int k = 0; k < 4; k++) t[k] = f ? packHalf2x16(vec2(uintBitsToFloat(t[k]), 0)) & 0xffff : t[k] & 0xffff;
+      }
     }
-    for (uint k = 0; k < 4; k++) library_answer[l * 4 + k] = t[k];
+    if (missing != 0) atomicMin(missed_by, lane);
+  }
+  barrier();
+  if (!here) return;
+  if (missed_by != 0xffffffff) {
+    // None of the message is done then.
+    if (missed_by == lane) {
+      lefts.l[thread].why = missing_why;
+      lefts.l[thread].address = missing & 0xfffffffffffful;
+      lefts.l[thread].more = 0;
+    }
+    return;
+  }
+  if (sends) {
+    uint r = 0;
+    for (uint k = 0; k < 4; k++) {
+      if ((left_out >> k & 1) != 0) continue;
+      uint reg = HALF_BACK != 0 ? r : LANES == 32 ? r * 2 + lane / 16 : r, place = byte_of(p.answer[reg >> 2], reg);
+      r++;
+      if (place == 255) continue;
+      uint64_t at = p.registers + uint64_t(thread * p.kept + place) * 64;
+      if (HALF_BACK != 0) Halves(at + lane * 2).v = uint16_t(t[k]);
+      else Numbers(at + (lane & 15) * 4).v[0] = t[k];
+    }
+  }
+  // (All of the thread's go on, whichever the message is for.)
+  for (uint l = lane; l < 32; l += LANES)
+    if ((lanes >> l & 1) != 0 && lefts.l[thread].at[l] == p.ip) lefts.l[thread].at[l] = p.next;
+  if (lane == 0) {
+    lefts.l[thread].ip = p.next;
+    lefts.l[thread].why = 0;
   }
 }
-void main() { library_sampler(); }

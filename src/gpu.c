@@ -37,23 +37,43 @@ struct gpu_programs {
 
 // --------------------------------------------------------------- programs
 
-static void make(struct gpu *g, struct gpu_program *p) {
-  struct gpu_made *const m = &p->made;
-  bool good = gpu_translate(&p->ask, m);
-  if (good) {
-    p->pipeline = gpu_pipeline_new(g->d, m->words, m->count, m->subgroup);
-    if (p->pipeline == NULL) {
-      good = false;
+/** One module of a program: from its start, or from behind a message to the sampler. */
+static struct gpu_pipeline *module_of(struct gpu *g, struct gpu_program *p, u32 from, struct gpu_made *m) {
+  struct gpu_ask a = p->ask;
+  a.from = from;
+  *m = (struct gpu_made){0};
+  struct gpu_pipeline *made = NULL;
+  if (gpu_translate(&a, m)) {
+    if (m->from != from) snprintf(m->why, sizeof m->why, "there's no going on");
+    else if ((made = gpu_pipeline_new(g->d, m->words, m->count, m->subgroup, NULL, 0)) == NULL)
       snprintf(m->why, sizeof m->why, "the host's driver doesn't take what was made of it");
-    }
   }
-  if (getenv("GPU_SAYS") != NULL)
-    fprintf(stderr, "a program of %u bytes for the GPU: %s\n", p->ask.bytes, good ? "made" : m->why);
   free(m->words);
   m->words = NULL;
+  return made;
+}
+static void make(struct gpu *g, struct gpu_program *p) {
+  const bool says = getenv("GPU_SAYS") != NULL;
+  p->pipeline = module_of(g, p, 0, &p->made);
   p->kept = 0;
-  for (int i = 0; i < 4; i++) p->kept += (u32)__builtin_popcountll(m->kept[i]);
-  atomic_store(&p->state, good ? GPU_READY : GPU_NEVER);
+  for (int i = 0; i < 4; i++) p->kept += (u32)__builtin_popcountll(p->made.kept[i]);
+  // What it asks the sampler is done for all threads at once, by a pipeline that isn't the program's; and then they go on.
+  if (p->pipeline != NULL && p->messages_n != 0) p->links = calloc(p->messages_n, sizeof *p->links);
+  bool goes_on = true;
+  for (u32 i = 0; p->links != NULL && i < p->messages_n; i++) {
+    struct gpu_link *const l = &p->links[p->links_n];
+    l->sampler = gpu_sampling_of(g->samplers, &p->messages[i], p->made.kept, &l->sampling);
+    if (says) fprintf(stderr, "  its message to the sampler at byte %x (%08x): %s\n", p->messages[i].ip, p->messages[i].descriptor, l->sampler != NULL ? "made" : "the CPU's");
+    if (l->sampler == NULL) continue;
+    p->links_n++;
+    struct gpu_made m = {0};
+    if (goes_on) l->goes_on = module_of(g, p, p->messages[i].next, &m);
+    if (l->goes_on != NULL && memcmp(m.kept, p->made.kept, sizeof m.kept) != 0) bug("a program's modules don't leave the same registers");
+    if (l->goes_on == NULL && m.from == 0) goes_on = false;
+    if (says && l->goes_on == NULL) fprintf(stderr, "  behind it: %s\n", m.why);
+  }
+  if (says) fprintf(stderr, "a program of %u bytes for the GPU: %s\n", p->ask.bytes, p->pipeline != NULL ? "made" : p->made.why);
+  atomic_store(&p->state, p->pipeline != NULL ? GPU_READY : GPU_NEVER);
 }
 static void *maker(void *arg) {
   struct gpu *const g = arg;
@@ -102,11 +122,14 @@ struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct
     pthread_mutex_unlock(&all->lock);
     if (!room) return NULL;
     p = calloc(1, sizeof *p);
-    if (p == NULL || (p->code = malloc(k->n + 16)) == NULL) {
+    if (p == NULL || (p->code = malloc(k->n + 16)) == NULL || (k->messages_n != 0 && (p->messages = malloc(k->messages_n * sizeof *p->messages)) == NULL)) {
+      if (p != NULL) free(p->code);
       free(p);
       return NULL;
     }
     memcpy(p->code, k->bytes, k->n + 16);
+    if (k->messages_n != 0) memcpy(p->messages, k->messages, k->messages_n * sizeof *p->messages);
+    p->messages_n = k->messages_n;
     p->ask = *a;
     p->ask.code = p->code;
     p->atomics = k->atomics;
@@ -177,7 +200,8 @@ struct gpu *gpu_of(struct card *c) {
   g->table = gpu_table_new(c, g->d);
   g->programs = calloc(1, sizeof *g->programs);
   g->surfaces = gpu_surfaces_new(g->d);
-  if (g->table == NULL || g->surfaces == NULL || g->programs == NULL || (g->programs->texts = gpu_texts_new()) == NULL) bug("no memory");
+  g->samplers = gpu_samplers_new(g->d);
+  if (g->table == NULL || g->surfaces == NULL || g->samplers == NULL || g->programs == NULL || (g->programs->texts = gpu_texts_new()) == NULL) bug("no memory");
   const char *const rule = getenv("GPU_RULE");
   g->always = rule != NULL && strcmp(rule, "always") == 0;
   pthread_mutex_init(&g->programs->lock, NULL);
@@ -214,6 +238,9 @@ void gpu_free(struct gpu *g) {
     for (struct gpu_program *p = a->buckets[i], *more; p != NULL; p = more) {
       more = p->more;
       gpu_pipeline_free(g->d, p->pipeline);
+      for (u32 n = 0; n < p->links_n; n++) gpu_pipeline_free(g->d, p->links[n].goes_on);
+      free(p->links);
+      free(p->messages);
       free(p->code);
       free(p);
     }
@@ -221,8 +248,10 @@ void gpu_free(struct gpu *g) {
   free(a);
   gpu_table_free(g->table);
   gpu_surfaces_free(g->surfaces);
+  gpu_samplers_free(g->samplers);
   gpu_buffer_free(g->d, &g->near);
   gpu_buffer_free(g->d, &g->far);
+  gpu_buffer_free(g->d, &g->middle);
   gpu_device_close(g->d);
   g->c->gpu = NULL;
   free(g);

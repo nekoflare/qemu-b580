@@ -4,6 +4,7 @@
 #pragma once
 #include "gpu.h"
 #include "gpu_device.h"
+#include "gpu_sampler.h"
 #include "gpu_surface.h"
 #include "gpu_table.h"
 #include "render.h"
@@ -15,11 +16,12 @@ struct gpu {
   struct gpu_device *d;
   struct gpu_table *table;
   struct gpu_surfaces *surfaces;
+  struct gpu_samplers *samplers;
   /** For tests: programs are waited for, and nothing's left to the CPU because that may be faster. */
   bool always;
   struct gpu_programs *programs;
-  /** gpu_batch.c's. */
-  struct gpu_buffer near, far;
+  /** gpu_batch.c's: what threads begin with; what they left, where the CPU has it; and where it is as long as they go on. */
+  struct gpu_buffer near, far, middle;
   /** What it did: dispatches, threads that came to their end, that the CPU finished, or began anew; and the time it took, in ns. */
   u64 dispatches, ended, stopped, lost, ns;
   /** Of pixels: what the CPU's workers took to gather threads, all of the GPU's part as worker 0 saw it, and to finish them. */
@@ -31,6 +33,13 @@ void gpu_free(struct gpu *g);
 /** For whoever finds that it was lost. */
 void gpu_is_lost(struct gpu *g);
 
+/** A message to the sampler, for all threads that are at it; and the program's module that goes on behind it, which may lead to the next. */
+struct gpu_link {
+  struct gpu_sampling sampling;
+  struct gpu_pipeline *sampler;
+  /** NULL: from there on it's the CPU's. */
+  struct gpu_pipeline *goes_on;
+};
 /** A program as the GPU has it. */
 struct gpu_program {
   struct gpu_program *more;
@@ -42,6 +51,10 @@ struct gpu_program {
   /** What came of the translator, but for the words. */
   struct gpu_made made;
   u32 kept;
+  /** Its messages to the sampler, by where they are in it; and whether some may come again after a later one (a loop). */
+  struct gpu_message *messages;
+  struct gpu_link *links;
+  u32 messages_n, links_n;
   /** It changes memory by atomics, which the CPU's and the GPU's don't agree on: only one of the two may be at it at a time. */
   bool atomics;
   /** Backward jumps a thread may do before it has to stop. */
