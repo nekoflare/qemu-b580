@@ -116,7 +116,8 @@ bool state_check(struct context *x, const char *what, bool indexed) {
   // (It isn't needed on Xe2, but one that says something else is meant.)
   const u32 *select = packet(s, OP_PSEL);
   if (was_sent(s, OP_PSEL) && (select[0] & 3) != 0 && FIELD(select[0], 9, 8) != 0)
-    say(c, WRONG, "%s: %s comes, and PIPELINE_SELECT chose the compute pipeline: the card hangs", who, what);
+    say(c, UNKNOWN, "%s: %s comes after a PIPELINE_SELECT that chose the compute pipeline: cards before Xe2 hang then, and Xe2 doesn't need "
+        "that command, so nobody knows here whether it still looks at it (Mesa sends none: iris_state.c, emit_pipeline_select())", who, what);
   const bool missing = !was_sent(s, OP_SBA) || !was_sent(s, OP_URB) || !was_sent(s, OP_VFT);
   const bool can = urb_check(x, what);
   workarounds(x, what);

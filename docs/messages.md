@@ -496,6 +496,113 @@ The card has two GuCs: the main GT's, and the media GT's, whose registers are
 380000 higher. HuC, which decodes video's headers, is the media one's to
 check. Linux: xe_huc_auth().
 
+## Drawing and computing
+
+**... and this context never had a N ...**
+
+A context begins with none of its state set. What a draw needs of it stays
+from one draw to the next, and from one batch to the next, so it's enough to
+send it once. Mesa sends all of it at a context's beginning:
+iris_init_render_context().
+
+**... entries for vertices, and between ...**
+
+The URB is where a vertex shader's results wait for the rasterizer.
+3DSTATE_URB_ALLOC_VS says where its part begins, how large an entry is and how
+many there are. The first KiB are for constants that are pushed. Mesa:
+intel_get_urb_config().
+
+**... 3DSTATE_VS reads nothing of its vertices ...**
+
+A vertex shader's inputs come from vertex elements, 8 components to one unit
+of the read length. With none at all one is still to be there, that stores
+zeroes. Mesa: iris_upload_dirty_render_state(), "dummy" elements.
+
+**... without a render target write ...**
+
+Each pixel shader's thread ends by a message to the render target's cache with
+EOT and Last Render Target Select, also if it draws nothing: it's then to the
+null target. Until then its pixels hold a place in the scoreboard, and later
+ones wait. Mesa: jay_emit_fb_write().
+
+**... 3DSTATE_PS enables no kernel ...**
+
+3DSTATE_PS has up to two kernels, and says for each how many pixels (16 or 32
+lanes) it takes and whether it's on. At least one is to be on if
+3DSTATE_PS_EXTRA says that there's a pixel shader.
+
+**... they overwrite the last of what pixels are given ...**
+
+What a pixel shader is given depends on bits in 3DSTATE_PS, _PS_EXTRA and _WM:
+barycentrics, depth, w, the sample mask each take registers if they're on. The
+shader is compiled for one choice of them, and state and shader have to agree.
+
+**... nothing's bound there ...**
+
+A binding table is a list of offsets of surfaces' states, from the binding
+tables' and surface states' base. One that's all zeroes says nothing useful,
+not even that it's a null surface: that has type 7. Mesa:
+isl_null_fill_state().
+
+**... names slot N of the binding table ...**
+
+A message's descriptor has the slot in its lowest 8 bits. Above 239 they mean
+something else: shared local memory, or memory by its address.
+
+**... isn't a multiple of its tiles' size ...**
+
+A picture in tiles of 4 KiB begins at one, one in tiles of 64 KiB at such a
+one. Mesa: isl_surf_fill_state().
+
+**... doesn't end: the card hangs ...**
+
+A shader in a loop without an end keeps its thread. The engine can't take the
+context off in the middle of a group, so GuC's preemption runs out of time
+(640 ms if the policy says so), and it resets the engine. Look at what the
+loop waits for: a counter that's never changed, a flag of lanes that aren't
+on.
+
+**... came to a barrier, the others ended without it ...**
+
+A barrier lets nobody through until all threads of the group are there. A
+thread that ends early, or a number of threads in the interface descriptor
+that isn't what was started, has the rest wait for ever.
+
+**... its interface descriptor says there are none ...**
+
+The interface descriptor says how many barriers a group has, and how much
+shared local memory. Both are made ready before the group's first thread
+starts. Mesa: iris_upload_compute_walker().
+
+## Shaders
+
+**... it may get what was there before ...**
+
+The hardware doesn't look whether what an instruction reads is there already:
+the instruction has to say what it waits for. {F@2} is the second instruction
+before in the pipe for floats (F, I, L and M: floats, integers, 64 bits, math;
+A: any), and {$3} token 3, which a message has before, since nobody knows how
+long one takes. A shader that forgets it goes wrong now and then, and only on
+the card. Mesa: jay_lower_scoreboard(), brw_lower_scoreboard().
+
+**... nothing was ever written to rN.N ...**
+
+Registers have what a thread before left there. What a thread is given when it
+starts (its payload) counts as written. A shader that reads another's
+leftovers mostly works, until it's in other company.
+
+**... that lane never runs again ...**
+
+Lanes that take another way wait at the place where the ways meet (JIP and UIP
+of if, else, goto, break). They're only joined by an instruction there that
+the others come to. Mesa's compilers work both places out last, once no
+instruction moves any more.
+
+**... a jump out of the program ...**
+
+A thread goes on until an instruction with EOT, a message, ends it. What
+follows the program in memory is carried out else.
+
 ## Interrupts
 
 **... and nobody asked IIR_REG_SELECTOR ...**

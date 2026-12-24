@@ -51,7 +51,8 @@ static void tell(struct card *c, enum kind kind, const char *words, const char *
   if (colored < 0) colored = getenv("NO_COLOR") == NULL && getenv("TERM") != NULL;
   fprintf(stderr, "%12.6f %s%s%s %s\n", (double)now_ns(c) / 1e9, colored ? COLORS[kind] : "",
           KINDS[kind], colored ? "\033[0m" : "", words);
-  explain(c, fmt);
+  // (Some are put together of several strings, and have "%s" here for what's in them.)
+  explain(c, explains(fmt) ? fmt : words);
   if ((c->o.fatal >> kind) & 1 && !c->stopped) {
     c->stopped = true;
     fprintf(stderr, "             the card stops here (--fatal)\n");
