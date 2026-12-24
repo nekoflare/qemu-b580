@@ -157,6 +157,8 @@ bool guest_gone(struct card *c);
 /** The GGTT: 4 GiB of addresses, a u64 for each page, at BAR 0 + 8 MiB. */
 u64 ggtt_entry_read(struct card *c, u32 page);
 void ggtt_entry_write(struct card *c, u32 page, u64 entry);
+/** An entry as it is, for the card's own parts: nothing's pushed by that, as a guest's read does. */
+u64 ggtt_peek(struct card *c, u32 page);
 /** The same as the card's own firmware does it, or a test: the entry is there at once, and nobody has an old one. */
 void ggtt_set(struct card *c, u32 page, u64 entry);
 /** By the GGTT; false, and said, if some page isn't there. Never more than 4 GiB. */

@@ -112,6 +112,7 @@ u64 ggtt_entry_read(struct card *c, u32 page) {
   ggtt_drained(c, false);
   return c->tables->ggtt[page % ENTRIES];
 }
+u64 ggtt_peek(struct card *c, u32 page) { return c->tables->ggtt[page % ENTRIES]; }
 void ggtt_entry_write(struct card *c, u32 page, u64 entry) {
   struct tables *m = c->tables;
   page %= ENTRIES;

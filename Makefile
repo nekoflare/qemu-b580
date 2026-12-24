@@ -11,6 +11,11 @@ else
 O = obj
 B580 = b580
 endif
+# The window is SDL3's, if it's installed: only src/window.c has to do with that.
+ifeq ($(shell pkg-config --exists sdl3 && echo yes),yes)
+$(O)/window.o: CFLAGS += -DHAVE_SDL3 $(shell pkg-config --cflags sdl3)
+LDLIBS += $(shell pkg-config --libs sdl3)
+endif
 OBJ = $(patsubst src/%.c,$(O)/%.o,$(wildcard src/*.c))
 # A test is tests/NAME.c, or tests/NAME.test.sh, which may run $T/NAME; or both. One in C has the client (client.h), and of
 # the card's own parts what it uses.
