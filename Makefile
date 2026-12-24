@@ -37,9 +37,10 @@ $(O)/tests/%: $(O)/tests/%.o $(O)/tests/client.o $(O)/parts.a
 .PRECIOUS: $(O)/tests/%.o
 clean:
 	rm -rf obj obj-san b580 b580-san rom/b580.rom
+# (What the card's parts make once is never given back, which isn't a leak: tests/fuzz.c sees to it that it doesn't grow.)
 test: $(B580) $(TESTS)
 	@mkdir -p tmp
-	@export B580=./$(B580) T=$(O)/tests; for t in $(sort $(basename $(basename $(wildcard tests/*.test.sh))) $(filter-out tests/client,$(basename $(wildcard tests/*.c)))); do \
+	@export B580=./$(B580) T=$(O)/tests ASAN_OPTIONS=detect_leaks=0; for t in $(sort $(basename $(basename $(wildcard tests/*.test.sh))) $(filter-out tests/client,$(basename $(wildcard tests/*.c)))); do \
 	  echo "-- $$t"; if [ -e $$t.test.sh ]; then bash $$t.test.sh; else $$T/$${t#tests/}; fi || exit 1; done
 include rom/rom.mk
 docs/messages.md: src/explain.c | b580

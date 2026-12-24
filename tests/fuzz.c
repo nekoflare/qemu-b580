@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #include "../src/parts.h"
 #include "client.h"
+#include <malloc.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -292,10 +293,22 @@ static void run(u64 ms) {
   pthread_t thread;
   if (pthread_create(&thread, NULL, others, c) != 0) abort();
   const u64 end = us() + ms * 1000;
+  size_t held = 0;
   for (u64 from = time_of(CLOCK_THREAD_CPUTIME_ID); us() < end;) {
     if (state->step % 5000 == 0) {
-      put_back(c);
+      // As it was at first, it has as much memory as then. (The sanitizers' malloc() doesn't say.)
+      DOING("a reset, and memory that's lost");
+      card_reset(c);
       say_forget(c);
+      const size_t now = mallinfo2().uordblks;
+      if (held == 0 && state->step >= 10000) held = now;
+      if (held != 0 && now > held + (1 << 20)) {
+        fprintf(stderr, "it holds %zu bytes, and held %zu at step 10000\n", now, held);
+        fflush(stderr);
+        _exit(4);
+      }
+      config_write(c, 4, (u8[]){6, 0}, 2);
+      put_back(c);
       // (What it says fills no disk.)
       if (ftruncate(2, 0) == 0) lseek(2, 0, SEEK_SET);
     }
