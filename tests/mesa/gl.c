@@ -70,12 +70,18 @@ static void keep(const float *px, int w, int h) {
   fwrite(size, 4, 2, out);
   fwrite(px, 16, (size_t)w * (size_t)h, out);
 }
+static bool mistakes;
+/** What's wrong with a call: a picture that isn't drawn is the same by both. */
+static void GLAPIENTRY told(GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar *what, const void *of) {
+  (void)source, (void)id, (void)severity, (void)length, (void)of;
+  if (type != GL_DEBUG_TYPE_ERROR) return;
+  printf("%s-%d: %s\n", name, number, what);
+  mistakes = true;
+}
 static void picture(void) {
   static float px[W * H * 4];
   glReadPixels(0, 0, W, H, GL_RGBA, GL_FLOAT, px);
   keep(px, W, H);
-  GLenum e = glGetError();
-  if (e) printf("%s-%d: GL error %x\n", name, number - 1, e);
 }
 static void numbers(const float *v, int n) { keep(v, n / 4, 1); }
 
@@ -247,6 +253,112 @@ static void primitives(void) {
   picture();
   for (int i = 0; i < 3; i++) glDisable(GL_CLIP_DISTANCE0 + (GLenum)i);
 }
+/** Lines and points: how wide they are, where they begin and end, and polygons that are only those. */
+static void outlines(void) {
+  float v[24 * 8];
+  for (int i = 0; i < 24; i++) {
+    const float w = .7f + shuffled(), at[] = {(shuffled() * 1.8f - .9f) * w, (shuffled() * 1.8f - .9f) * w, (shuffled() * 2 - 1) * w, w, shuffled(), shuffled(), shuffled(), 1};
+    memcpy(&v[i * 8], at, sizeof at);
+  }
+  program(PASS, SHOW);
+  vertices(v, 24, 8);
+  // (Newer ones of Mesa ask for the thinnest lines without it, by diamonds: get_line_width() of iris.)
+  glDisable(GL_MULTISAMPLE);
+  static const GLenum lines[] = {GL_LINES, GL_LINE_STRIP, GL_LINE_LOOP};
+  for (int i = 0; i < 3; i++) {
+    fresh();
+    glDrawArrays(lines[i], 0, 24);
+    picture();
+  }
+  // Short ones, in all directions, a few pixels from each other: each is two or three pixels, or none.
+  float small[256 * 8];
+  for (int i = 0; i < 256; i += 2) {
+    const float x = (float)(i / 2 % 16) * 8 + 2 + shuffled() * 2, y = (float)(i / 32) * 8 + 2 + shuffled() * 2, a = (float)i * .77f, r = (float)(i % 11) * .4f;
+    for (int k = 0; k < 2; k++) {
+      const float at[] = {(x + (float)k * cosf(a) * r) / W * 2 - 1, (y + (float)k * sinf(a) * r) / H * 2 - 1, 0, 1, 1, (float)k, .5f, 1};
+      memcpy(&small[(i + k) * 8], at, sizeof at);
+    }
+  }
+  fresh();
+  vertices(small, 256, 8);
+  glDrawArrays(GL_LINES, 0, 256);
+  picture();
+  // Points of sizes 1 to 8 whose edges go through pixels' middles, or don't. (Not up and down: iris has the other edge's there for what isn't a window.)
+  for (int i = 0; i < 96; i++) {
+    const float at[] = {(float)(i % 12 * 10 + 6 + i % 3) / W * 2 - 1, ((float)(i / 12 * 11 + 6) + (i % 3 == 2 ? .25f : .125f)) / H * 2 - 1, 0, 1, 1, (float)(i % 5) / 4, 0, 1};
+    memcpy(&small[i * 8], at, sizeof at);
+  }
+  vertices(small, 96, 8);
+  program("#version 450\nlayout(location=0) in vec4 p; layout(location=1) in vec4 c; out vec4 v; void main(){ v = c; gl_Position = p; gl_PointSize = gl_VertexID / 12 + 1; }", SHOW);
+  glEnable(GL_PROGRAM_POINT_SIZE);
+  fresh();
+  glDrawArrays(GL_POINTS, 0, 96);
+  glDisable(GL_PROGRAM_POINT_SIZE);
+  picture();
+  program(PASS, SHOW);
+  for (int way = 0; way < 2; way++) {
+    vertices(v, 24, 8);
+    glPolygonMode(GL_FRONT_AND_BACK, way == 0 ? GL_LINE : GL_POINT);
+    glPointSize(5);
+    fresh();
+    glDrawArrays(GL_TRIANGLES, 0, 24);
+    picture();
+    // Of one side only, the last vertex's color, through a scissor.
+    glEnable(GL_CULL_FACE);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(20, 10, 80, 70);
+    program("#version 450\nlayout(location=0) in vec4 p; layout(location=1) in vec4 c; flat out vec4 v; void main(){ v = c; gl_Position = p; }",
+            "#version 450\nflat in vec4 v; out vec4 o; void main(){ o = vec4(v.rg, float(gl_PrimitiveID) / 8, gl_FrontFacing ? 1 : .5); }");
+    fresh();
+    glDrawArrays(GL_TRIANGLES, 0, 24);
+    picture();
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_CULL_FACE);
+    // Moved, so that they're before what they're the outlines of; whose own plane says how far.
+    program(PASS, SHOW);
+    fresh();
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glDrawArrays(GL_TRIANGLES, 0, 24);
+    glPolygonMode(GL_FRONT_AND_BACK, way == 0 ? GL_LINE : GL_POINT);
+    glEnable(way == 0 ? GL_POLYGON_OFFSET_LINE : GL_POLYGON_OFFSET_POINT);
+    glPolygonOffset(-2, -2);
+    program(PASS, "#version 450\nin vec4 v; out vec4 o; void main(){ o = vec4(1); }");
+    glDrawArrays(GL_TRIANGLES, 0, 24);
+    glDisable(way == 0 ? GL_POLYGON_OFFSET_LINE : GL_POLYGON_OFFSET_POINT);
+    glDepthFunc(GL_LESS);
+    glDisable(GL_DEPTH_TEST);
+    picture();
+    // Those without an inside. (Of one color, as nothing says which edge comes first.)
+    const float flat[] = {-.8f, -.5f, 0, 1, 1, 0, 0, 1, .1f, .1f, 0, 1, 1, 0, 0, 1, .7f, .5f, 0, 1, 1, 0, 0, 1, -.5f, .7f, 0, 1, 1, 1, 0, 1, -.5f, .7f, 0, 1, 1, 1, 0, 1, .3f, .8f, 0, 1, 1, 1, 0, 1};
+    fresh();
+    vertices(flat, 6, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    picture();
+  }
+  // Points that are a triangle's corners have places of their own within them.
+  vertices(v, 24, 8);
+  glPointSize(9);
+  program(PASS, "#version 450\nin vec4 v; out vec4 o; void main(){ o = vec4(gl_PointCoord, v.b, 1); }");
+  fresh();
+  glDrawArrays(GL_TRIANGLES, 0, 24);
+  picture();
+  glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+  glPointSize(1);
+  // Wide ones, with depth.
+  program(PASS, SHOW);
+  glEnable(GL_DEPTH_TEST);
+  for (int width = 2; width < 8; width += 3) {
+    glLineWidth((float)width);
+    fresh();
+    glDrawArrays(GL_LINES, 0, 24);
+    picture();
+  }
+  glDisable(GL_DEPTH_TEST);
+  glLineWidth(1);
+  glEnable(GL_MULTISAMPLE);
+}
 static void pixels_inputs(void) {
   const float one[] = {-1.2f, -.9f, .3f, 1.5f, 1, 0, 0, 1, .8f, -.6f, 0, .7f, 0, 1, 0, 1, 0, .9f, -.5f, 1, 0, 0, 1, 1};
   fresh();
@@ -401,6 +513,8 @@ static void blending(void) {
   glBlendFunc(GL_SRC1_COLOR, GL_ONE_MINUS_SRC1_COLOR);
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   glDisable(GL_BLEND);
+  // (Mesa draws nothing to several targets while that's set, blending or not.)
+  glBlendFunc(GL_ONE, GL_ZERO);
   picture();
   GLuint many, tex[4];
   glGenFramebuffers(1, &many);
@@ -485,6 +599,141 @@ static void multisampled(void) {
       glBindFramebuffer(GL_FRAMEBUFFER, plain);
       picture();
     }
+}
+/** Shows a framebuffer's color as one with a sample a pixel. */
+static void resolved(GLuint fb) {
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, plain);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, fb);
+  glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  glBindFramebuffer(GL_FRAMEBUFFER, plain);
+  picture();
+}
+/** What each sample is: the four of a pixel beside each other, of a quarter of the picture. */
+static void each_sample(GLuint texture) {
+  glBindFramebuffer(GL_FRAMEBUFFER, plain);
+  glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, texture);
+  program(WHOLE, "#version 450\nuniform sampler2DMS s; out vec4 o; void main(){ ivec2 p = ivec2(gl_FragCoord.xy); o = texelFetch(s, p / 2 + ivec2(20, 15), (p.x & 1) + (p.y & 1) * 2); }");
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  picture();
+}
+/** What decides which samples are drawn, and what they get. */
+static void samples(void) {
+  GLuint fb, t;
+  glGenFramebuffers(1, &fb);
+  glGenTextures(1, &t);
+  glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, t);
+  glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, W, H, GL_TRUE);
+  glBindFramebuffer(GL_FRAMEBUFFER, fb);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, t, 0);
+  glClearColor(0, 0, 0, 0);
+  // By alpha: dithered or not, and with a mask of the shader's too. (With a thread for each sample llvmpipe has it wrong: it keeps all.)
+  void (*dither)(GLenum) = (void (*)(GLenum))eglGetProcAddress("glAlphaToCoverageDitherControlNV");
+  static const char *const alphas[] = {"#version 450\nin vec2 t; out vec4 o; void main(){ o = vec4(1, t.y, 0, t.x * 1.2 - .1); }",
+                                       "#version 450\nin vec2 t; out vec4 o; void main(){ o = vec4(1, t.y, 0, t.x * 1.2 - .1); gl_SampleMask[0] = t.y > .5 ? 15 : 7; }"};
+  glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  for (int i = 0; i < 4; i++) {
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glClear(GL_COLOR_BUFFER_BIT);
+    dither(i & 1 ? 0x934F : 0x934E);
+    program(WHOLE, alphas[i / 2]);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    resolved(fb);
+    glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  }
+  dither(0x934D);
+  glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  // Two targets, and it's always the first one's alpha.
+  GLuint more, two[2];
+  glGenFramebuffers(1, &more);
+  glGenTextures(2, two);
+  glBindFramebuffer(GL_FRAMEBUFFER, more);
+  for (int i = 0; i < 2; i++) {
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, two[i]);
+    glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, i ? GL_RGBA16F : GL_RGBA8, W, H, GL_TRUE);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + (GLenum)i, GL_TEXTURE_2D_MULTISAMPLE, two[i], 0);
+  }
+  glDrawBuffers(2, (GLenum[]){GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1});
+  glClear(GL_COLOR_BUFFER_BIT);
+  glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  program(WHOLE, "#version 450\nin vec2 t; layout(location=0) out vec4 o; layout(location=1) out vec4 p; void main(){ o = vec4(1, t, t.x); p = vec4(t.y, 1, 0, 1 - t.x); }");
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  for (int i = 0; i < 2; i++) {
+    glBindFramebuffer(GL_FRAMEBUFFER, more);
+    glReadBuffer(GL_COLOR_ATTACHMENT0 + (GLenum)i);
+    resolved(more);
+  }
+  // Alpha that's one once it was looked at; what blending has of it.
+  for (int i = 0; i < 2; i++) {
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glClearColor(.5f, .5f, 0, .5f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    program(WHOLE, alphas[0]);
+    glEnable(GL_SAMPLE_ALPHA_TO_ONE);
+    if (i == 1) glEnable(GL_BLEND), glBlendFunc(GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
+    glDisable(GL_SAMPLE_ALPHA_TO_ONE);
+    resolved(fb);
+  }
+  glClearColor(0, 0, 0, 0);
+  // By the state's masks.
+  static const struct {
+    float value;
+    bool inverted;
+    unsigned mask;
+  } masks[] = {{.5f, false, 15}, {.25f, true, 15}, {1, false, 5}, {1, false, 8}, {.75f, false, 10}, {1, false, 0}};
+  for (int i = 0; i < 6; i++) {
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_SAMPLE_COVERAGE);
+    glEnable(GL_SAMPLE_MASK);
+    glSampleCoverage(masks[i].value, masks[i].inverted);
+    glSampleMaski(0, masks[i].mask);
+    program(WHOLE, "#version 450\nin vec2 t; out vec4 o; void main(){ o = vec4(t, float(gl_SampleMaskIn[0]) / 15, 1); }");
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_SAMPLE_COVERAGE);
+    glDisable(GL_SAMPLE_MASK);
+    resolved(fb);
+  }
+  // A thread for each sample, by the state and by what the shader looks at; and values at other places than the pixel's own.
+  // (gl_FragCoord isn't looked at: Mesa's drivers for Intel have it in the pixel's middle all the same.)
+  const float one[] = {-.9f, -.8f, -.9f, 1, 1, 0, 0, 1, .8f, -.6f, .3f, 1.5f, 0, 1, 0, 1, 0, .9f, .9f, 1, 0, 0, 1, 1};
+  static const char *const looks[] = {"in vec4 v; out vec4 o; void main(){ o = v; }",
+                                      "in vec4 v; out vec4 o; void main(){ o = vec4(gl_SamplePosition, float(gl_SampleID) / 4, 1); }",
+                                      "in vec4 v; out vec4 o; void main(){ o = vec4(float(gl_SampleMaskIn[0]) / 15, fract(v.xy * 9), float(gl_SampleID + 1) / 4); }",
+                                      "in vec4 v; out vec4 o; void main(){ o = vec4(interpolateAtCentroid(v).rgb, 1); }",
+                                      "in vec4 v; out vec4 o; void main(){ o = vec4(interpolateAtSample(v, 2).rgb, 1); }",
+                                      "in vec4 v; out vec4 o; void main(){ o = vec4(interpolateAtOffset(v, vec2(-.3, .45)).rgb, 1); }",
+                                      "noperspective in vec4 v; out vec4 o; void main(){ o = vec4(interpolateAtOffset(v, vec2(.25, -.5)).rgb, 1); }"};
+  for (int i = 0; i < 8; i++) {
+    char fs[300];
+    snprintf(fs, sizeof fs, "#version 450\n%s", looks[i == 0 ? 0 : i - 1]);
+    glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    glClear(GL_COLOR_BUFFER_BIT);
+    program(i == 7 ? "#version 450\nlayout(location=0) in vec4 p; layout(location=1) in vec4 c; noperspective out vec4 v; void main(){ v = c; gl_Position = p; }" : PASS, fs);
+    if (i == 0) glEnable(GL_SAMPLE_SHADING), glMinSampleShading(1);
+    vertices(one, 3, 8);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glDisable(GL_SAMPLE_SHADING);
+    each_sample(t);
+  }
+  // Lines and points, whose edges are by samples; and a logic operation, for each of them.
+  glBindFramebuffer(GL_FRAMEBUFFER, fb);
+  glClear(GL_COLOR_BUFFER_BIT);
+  program(PASS, SHOW);
+  glLineWidth(3);
+  glPointSize(11);
+  vertices(one, 3, 8);
+  glDrawArrays(GL_LINE_LOOP, 0, 3);
+  glEnable(GL_COLOR_LOGIC_OP);
+  glLogicOp(GL_XOR);
+  glDrawArrays(GL_POINTS, 0, 3);
+  glDisable(GL_COLOR_LOGIC_OP);
+  glLineWidth(1);
+  glPointSize(1);
+  each_sample(t);
 }
 static GLuint texture(GLenum target, GLenum format, int w, int h, int d, int levels) {
   GLuint t;
@@ -781,6 +1030,286 @@ static void copies(void) {
     picture();
   }
 }
+/** Whole numbers that were drawn, as floats: so much of each. */
+static void whole_ones(bool sign, float by) {
+  static union {
+    int i[W * H * 4];
+    unsigned u[W * H * 4];
+  } whole;
+  static float as[W * H * 4];
+  glReadPixels(0, 0, W, H, GL_RGBA_INTEGER, sign ? GL_INT : GL_UNSIGNED_INT, &whole);
+  for (int i = 0; i < W * H * 4; i++) as[i] = (sign ? (float)whole.i[i] : (float)whole.u[i]) * by;
+  keep(as, W, H);
+}
+/** What's drawn to: formats of whole numbers, layers and slices, several viewports; and with two colors, or logic, or only some channels. */
+static void targets(void) {
+  static const struct {
+    GLenum format;
+    bool sign;
+    float by;
+  } wholes[] = {{GL_RGBA8I, true, 1.f / 127},      {GL_R8UI, false, 1.f / 255},         {GL_RG16I, true, 1.f / 32767},      {GL_RGBA16UI, false, 1.f / 65535}, {GL_R32I, true, 1e-9f},
+                {GL_RGBA32UI, false, 1.f / 4e9f}, {GL_RGB10_A2UI, false, 1.f / 1023}, {GL_RG32I, true, 1e-9f},            {GL_RG8UI, false, 1.f / 255}};
+  for (int i = 0; i < 9; i++) {
+    target_of(wholes[i].format, 0, 0);
+    if (wholes[i].sign) glClearBufferiv(GL_COLOR, 0, (int[]){-5, 100, 7, 120});
+    else glClearBufferuiv(GL_COLOR, 0, (unsigned[]){5, 100, 255, 3});
+    // (What's too large for a channel is cut off by a few of them, or held: so none is.)
+    char fs[300];
+    snprintf(fs, sizeof fs, "#version 450\nin vec2 t; out %svec4 o; void main(){ o = %svec4(gl_FragCoord.xyxy * vec4(.9, 1, 1, .03)) %s; }", wholes[i].sign ? "i" : "u", wholes[i].sign ? "i" : "u", wholes[i].sign ? "- 60" : "");
+    program(WHOLE, fs);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(9, 5, 100, 80);
+    glEnable(GL_BLEND); // (Which isn't for whole numbers.)
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
+    // Logic is, for some of the channels.
+    glScissor(40, 30, 40, 30);
+    glEnable(GL_COLOR_LOGIC_OP);
+    glLogicOp(GL_XOR);
+    glColorMask(1, 0, 1, 1);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glColorMask(1, 1, 1, 1);
+    glDisable(GL_COLOR_LOGIC_OP);
+    glDisable(GL_SCISSOR_TEST);
+    whole_ones(wholes[i].sign, wholes[i].by);
+  }
+  // Logic with what's rounded, too. (Not with sRGB and floats: OpenGL has none there, but the hardware does as it's told, by the PRM's "Logic Ops",
+  // and iris tells it. Nor with 5 bits, where llvmpipe rounds down.)
+  static const GLenum rounded[] = {GL_RGB10_A2, GL_RG8, GL_RGBA16, GL_RGBA8_SNORM};
+  for (int i = 0; i < 4; i++) {
+    target_of(rounded[i], 0, 0);
+    glClearColor(.3f, .6f, .9f, .5f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    program(WHOLE, "#version 450\nin vec2 t; out vec4 o; void main(){ o = vec4(t, 1 - t.x, .7); }");
+    glEnable(GL_COLOR_LOGIC_OP);
+    glLogicOp(i & 1 ? GL_EQUIV : GL_AND_REVERSE);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_COLOR_LOGIC_OP);
+    picture();
+  }
+  // Two colors, by all the factors that take the second.
+  static const GLenum seconds[] = {GL_SRC1_COLOR, GL_ONE_MINUS_SRC1_COLOR, GL_SRC1_ALPHA, GL_ONE_MINUS_SRC1_ALPHA};
+  const GLuint two = target_of(GL_RGBA16F, 0, 0);
+  program(WHOLE, "#version 450\nin vec2 t; layout(location=0,index=0) out vec4 o; layout(location=0,index=1) out vec4 p; void main(){ o = vec4(t, 1, .8); p = vec4(1 - t.x, t.x, .5, t.y); }");
+  for (int i = 0; i < 4; i++) {
+    glBindFramebuffer(GL_FRAMEBUFFER, two);
+    glClearColor(.3f, .6f, .9f, .5f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_BLEND);
+    glBlendEquationSeparate(GL_FUNC_ADD, i & 1 ? GL_FUNC_SUBTRACT : GL_MAX);
+    glBlendFuncSeparate(seconds[i], seconds[(i + 1) % 4], seconds[3 - i], GL_ONE);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBlendFunc(GL_ONE, GL_ZERO);
+    picture();
+  }
+  // Each target has its own blending and mask.
+  GLuint many, tex[3];
+  glGenFramebuffers(1, &many);
+  glGenTextures(3, tex);
+  glBindFramebuffer(GL_FRAMEBUFFER, many);
+  GLenum buffers[3];
+  for (int i = 0; i < 3; i++) {
+    glBindTexture(GL_TEXTURE_2D, tex[i]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, i == 1 ? GL_SRGB8_ALPHA8 : GL_RGBA8, W, H);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, buffers[i] = GL_COLOR_ATTACHMENT0 + (GLenum)i, GL_TEXTURE_2D, tex[i], 0);
+  }
+  // (The second output goes to the third target, the first nowhere but to the first.)
+  glDrawBuffers(3, (GLenum[]){buffers[0], buffers[2], buffers[1]});
+  glClear(GL_COLOR_BUFFER_BIT);
+  program(WHOLE, "#version 450\nin vec2 t; layout(location=0) out vec4 a; layout(location=1) out vec4 b; layout(location=2) out vec4 c; void main(){ a = vec4(t, 0, .5); b = vec4(1, t, .25); c = vec4(t.yyx, .6); }");
+  glEnablei(GL_BLEND, 0);
+  glEnablei(GL_BLEND, 2);
+  glBlendFunci(0, GL_SRC_ALPHA, GL_ONE);
+  glBlendFunci(2, GL_DST_COLOR, GL_ONE_MINUS_SRC_ALPHA);
+  glBlendEquationi(2, GL_FUNC_REVERSE_SUBTRACT);
+  glColorMaski(1, 0, 1, 1, 0);
+  glEnable(GL_FRAMEBUFFER_SRGB);
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  glDisable(GL_FRAMEBUFFER_SRGB);
+  glDisable(GL_BLEND);
+  glBlendEquation(GL_FUNC_ADD);
+  glColorMask(1, 1, 1, 1);
+  for (int i = 0; i < 3; i++) {
+    glReadBuffer(buffers[i]);
+    picture();
+  }
+  // Slices, sides of a cube, and layers' levels: all are cleared at once, then drawn to by number, with depth of their own.
+  static const struct {
+    GLenum target;
+    int d, level;
+  } deep[] = {{GL_TEXTURE_3D, 6, 0}, {GL_TEXTURE_3D, 6, 1}, {GL_TEXTURE_CUBE_MAP, 0, 0}, {GL_TEXTURE_2D_ARRAY, 6, 1}, {GL_TEXTURE_CUBE_MAP_ARRAY, 12, 1}};
+  static const char *const layered = "#version 450\n#extension GL_ARB_shader_viewport_layer_array : require\nout vec4 v; void main(){ vec2 t = vec2(gl_VertexID & 1, gl_VertexID >> 1); int i = gl_InstanceID; gl_Layer = i * 5 % 3; v = vec4(t, i * .1, 1); gl_Position = vec4(t * 1.5 - 1 + i % 4 * .1, .5 - i * .05, 1); }";
+  for (int k = 0; k < 5; k++) {
+    const bool cube = deep[k].target == GL_TEXTURE_CUBE_MAP || deep[k].target == GL_TEXTURE_CUBE_MAP_ARRAY;
+    const int w = cube ? 256 : W << deep[k].level, h = cube ? 256 : H << deep[k].level;
+    GLuint f;
+    glGenFramebuffers(1, &f);
+    const GLuint t = texture(deep[k].target, GL_RGBA8, w, h, deep[k].d, 3);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, deep[k].level);
+    if (k > 1) {
+      const GLuint z = texture(deep[k].target, GL_DEPTH_COMPONENT32F, w, h, deep[k].d, 3);
+      glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, z, deep[k].level);
+      glEnable(GL_DEPTH_TEST);
+    }
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) printf("%s: layers %d aren't complete\n", name, k);
+    glClearColor(.1f, .1f * (float)k, .5f, 1);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    program(layered, SHOW);
+    glViewport(0, 0, W, H);
+    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 9);
+    glDisable(GL_DEPTH_TEST);
+    for (int l = 0; l < 3; l++) {
+      GLuint of;
+      glGenFramebuffers(1, &of);
+      glBindFramebuffer(GL_FRAMEBUFFER, of);
+      if (deep[k].target == GL_TEXTURE_CUBE_MAP) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)l * 2, t, deep[k].level);
+      else glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, deep[k].level, l);
+      picture();
+    }
+  }
+  // Viewports and scissors, each with its own depths.
+  for (int i = 0; i < 6; i++) {
+    glViewportIndexedf((GLuint)i, (float)(i % 3) * 42.5f + .5f, (float)(i / 3) * 48, 40.25f, 45);
+    glScissorIndexed((GLuint)i, i % 3 * 42, i / 3 * 48 + i, 42 - i * 2, 40);
+    glDepthRangeIndexed((GLuint)i, i * .1, 1 - i * .15);
+    if (i & 1) glEnablei(GL_SCISSOR_TEST, (GLuint)i);
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, plain);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  program("#version 450\n#extension GL_ARB_shader_viewport_layer_array : require\nout vec4 v; void main(){ vec2 t = vec2(gl_VertexID & 1, gl_VertexID >> 1); gl_ViewportIndex = gl_InstanceID % 7; v = vec4(t, 0, 1); gl_Position = vec4(t * 2.5 - 1.2, t.x * 1.8 - .9, 1); }",
+          "#version 450\nin vec4 v; out vec4 o; void main(){ o = vec4(v.xy, gl_FragCoord.z, float(gl_ViewportIndex) / 6); }");
+  glEnable(GL_DEPTH_TEST);
+  glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 7);
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_SCISSOR_TEST);
+  picture();
+  glScissor(0, 0, W, H);
+  glDepthRange(0, 1);
+  glViewport(0, 0, W, H);
+}
+/** What's taken off before anything is drawn: by planes of the program's, by near and far; and how depth is counted. */
+static void clipping(void) {
+  float v[36 * 8];
+  for (int i = 0; i < 36; i++) {
+    const float w = .7f + shuffled(), at[] = {(shuffled() * 2 - 1) * w, (shuffled() * 2 - 1) * w, (shuffled() * 2.8f - 1.4f) * w, w, shuffled(), shuffled(), shuffled(), 1};
+    memcpy(&v[i * 8], at, sizeof at);
+  }
+#define PLANES(what) "#version 450\nlayout(location=0) in vec4 p; layout(location=1) in vec4 c; out vec4 v; out float " what "; void main(){ v = c; gl_Position = p; gl_PointSize = 9; "
+  static const char *const planes[] = {PLANES("gl_ClipDistance[2]") "gl_ClipDistance[0] = p.x + .5; gl_ClipDistance[1] = .5 - p.y; }",
+                                       PLANES("gl_CullDistance[2]") "gl_CullDistance[0] = p.x + .5; gl_CullDistance[1] = .5 - p.y; }",
+                                       PLANES("gl_ClipDistance[1]; out float gl_CullDistance[1]") "gl_ClipDistance[0] = p.x + .5; gl_CullDistance[0] = .3 - p.y; }"};
+  static const GLenum kinds[] = {GL_POINTS, GL_LINES, GL_TRIANGLES};
+  glEnable(GL_PROGRAM_POINT_SIZE);
+  for (int p = 0; p < 3; p++)
+    for (int k = 0; k < 3; k++) {
+      program(planes[p], SHOW);
+      if (p != 1) glEnable(GL_CLIP_DISTANCE0);
+      if (p == 0) glEnable(GL_CLIP_DISTANCE1);
+      vertices(v, 36, 8);
+      fresh();
+      glDrawArrays(kinds[k], 0, 36);
+      glDisable(GL_CLIP_DISTANCE0);
+      glDisable(GL_CLIP_DISTANCE1);
+      picture();
+    }
+  glDisable(GL_PROGRAM_POINT_SIZE);
+  // Depth from 0 to 1, or turned around; the picture, too; both ends of the range nearer to each other; and nothing cut off by depth.
+  program(PASS, "#version 450\nin vec4 v; out vec4 o; void main(){ o = vec4(v.rg, gl_FragCoord.z, gl_FrontFacing ? 1 : .5); }");
+  for (int i = 0; i < 6; i++) {
+    glClipControl(i & 2 ? GL_UPPER_LEFT : GL_LOWER_LEFT, i & 1 ? GL_ZERO_TO_ONE : GL_NEGATIVE_ONE_TO_ONE);
+    glDepthRange(i == 3 ? 1 : i == 4 ? .25 : 0, i == 3 ? 0 : i == 4 ? .6 : 1);
+    glDepthFunc(i == 3 ? GL_GREATER : GL_LESS);
+    glEnable(GL_DEPTH_TEST);
+    if (i > 3) glEnable(GL_DEPTH_CLAMP);
+    fresh();
+    glClearDepth(i == 3 ? 0 : 1);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_CULL_FACE);
+    if (i == 2) glCullFace(GL_FRONT);
+    glDrawArrays(GL_TRIANGLES, 0, 36);
+    glCullFace(GL_BACK);
+    glDisable(GL_CULL_FACE);
+    glDrawArrays(GL_LINES, 0, 12);
+    glDisable(GL_DEPTH_CLAMP);
+    glDisable(GL_DEPTH_TEST);
+    picture();
+  }
+  glClipControl(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+  glDepthRange(0, 1);
+  glDepthFunc(GL_LESS);
+  glClearDepth(1);
+}
+/** Depth and stencil that a shader has a say in, or that are drawn in several samples, or to nothing else. */
+static void depths(void) {
+  float v[24 * 8];
+  for (int i = 0; i < 24; i++) {
+    const float at[] = {shuffled() * 2 - 1, shuffled() * 2 - 1, shuffled() * 2 - 1, 1, shuffled(), shuffled(), shuffled(), 1};
+    memcpy(&v[i * 8], at, sizeof at);
+  }
+  vertices(v, 24, 8);
+  static const char *const looks[] = {"in vec4 v; out vec4 o; layout(depth_greater) out float gl_FragDepth; void main(){ o = v; gl_FragDepth = gl_FragCoord.z + .1 * v.r; }",
+                                      "in vec4 v; out vec4 o; layout(depth_less) out float gl_FragDepth; void main(){ o = v; gl_FragDepth = gl_FragCoord.z - .1 * v.r; }",
+                                      "layout(early_fragment_tests) in; in vec4 v; out vec4 o; void main(){ if (v.g < .5) discard; o = v; gl_FragDepth = 0; }",
+                                      "in vec4 v; out vec4 o; void main(){ if (v.g < .5) discard; o = v; }",
+                                      "#extension GL_ARB_shader_stencil_export : require\nin vec4 v; out vec4 o; void main(){ o = v; gl_FragStencilRefARB = int(v.r * 8); }",
+                                      "#extension GL_ARB_shader_stencil_export : require\nin vec4 v; out vec4 o; void main(){ o = v; gl_FragStencilRefARB = int(v.r * 8); gl_FragDepth = v.b; }"};
+  for (int i = 0; i < 6; i++) {
+    char fs[400];
+    snprintf(fs, sizeof fs, "#version 450\n%s", looks[i]);
+    program(PASS, fs);
+    fresh();
+    glEnable(GL_DEPTH_TEST);
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(i < 4 ? GL_ALWAYS : GL_GEQUAL, 3, 0xff);
+    glStencilOp(GL_KEEP, GL_INCR, i < 4 ? GL_DECR_WRAP : GL_REPLACE);
+    glDrawArrays(GL_TRIANGLES, 0, 24);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_DEPTH_TEST);
+    picture();
+    static struct {
+      float z;
+      unsigned s;
+    } both[W * H];
+    static float four[W * H * 4];
+    glReadPixels(0, 0, W, H, GL_DEPTH_STENCIL, GL_FLOAT_32_UNSIGNED_INT_24_8_REV, both);
+    for (int k = 0; k < W * H; k++) four[k * 4] = both[k].z, four[k * 4 + 1] = (float)(both[k].s & 255) / 255, four[k * 4 + 2] = 0, four[k * 4 + 3] = 1;
+    keep(four, W, H);
+  }
+  // Depth and stencil alone, in four samples, counted; then each sample of them as a texture.
+  GLuint fb, t, q, n;
+  glGenFramebuffers(1, &fb);
+  glGenTextures(1, &t);
+  glGenQueries(1, &q);
+  glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, t);
+  glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_DEPTH24_STENCIL8, W, H, GL_TRUE);
+  glBindFramebuffer(GL_FRAMEBUFFER, fb);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D_MULTISAMPLE, t, 0);
+  glDrawBuffer(GL_NONE);
+  glClearStencil(100);
+  glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+  glClearStencil(0);
+  glEnable(GL_DEPTH_TEST);
+  glEnable(GL_STENCIL_TEST);
+  glStencilFunc(GL_ALWAYS, 0, 0xff);
+  glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_INCR, GL_INCR);
+  glStencilOpSeparate(GL_BACK, GL_KEEP, GL_DECR, GL_KEEP);
+  program(PASS, NULL);
+  glBeginQuery(GL_SAMPLES_PASSED, q);
+  glDrawArrays(GL_TRIANGLES, 0, 24);
+  glEndQuery(GL_SAMPLES_PASSED);
+  glDisable(GL_STENCIL_TEST);
+  glDisable(GL_DEPTH_TEST);
+  glGetQueryObjectuiv(q, GL_QUERY_RESULT, &n);
+  numbers((float[]){(float)n / 1000, 0, 0, 0}, 4);
+  each_sample(t);
+  glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE, GL_DEPTH_STENCIL_TEXTURE_MODE, GL_STENCIL_INDEX);
+  program(WHOLE, "#version 450\nuniform usampler2DMS s; out vec4 o; void main(){ ivec2 p = ivec2(gl_FragCoord.xy); o = vec4(texelFetch(s, p / 2 + ivec2(20, 15), (p.x & 1) + (p.y & 1) * 2).r) / 200; }");
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  picture();
+}
 static void computes(void) {
   GLuint b;
   glGenBuffers(1, &b);
@@ -859,10 +1388,11 @@ static void questions(void) {
   fresh();
   glBeginQuery(GL_SAMPLES_PASSED, q[0]);
   glBeginQuery(GL_PRIMITIVES_GENERATED, q[1]);
-  glBeginQuery(GL_ANY_SAMPLES_PASSED, q[2]);
   glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 5);
   glEndQuery(GL_SAMPLES_PASSED);
   glEndQuery(GL_PRIMITIVES_GENERATED);
+  glBeginQuery(GL_ANY_SAMPLES_PASSED, q[2]);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
   glEndQuery(GL_ANY_SAMPLES_PASSED);
   float v[4] = {0};
   for (int i = 0; i < 3; i++) {
@@ -914,6 +1444,78 @@ static void questions(void) {
   GLuint n;
   glGetQueryObjectuiv(tq, GL_QUERY_RESULT, &n);
   numbers((float[]){(float)n, 0, 0, 0}, 4);
+  // Lines and points, a pause in between, buffers that are too small for all, and draws of as many as that gave.
+  const GLenum kinds[][2] = {{GL_LINES, GL_LINE_STRIP}, {GL_POINTS, GL_POINTS}, {GL_TRIANGLES, GL_TRIANGLE_STRIP}};
+  float v3[8 * 8];
+  for (int i = 0; i < 64; i++) v3[i] = i % 8 == 3 ? 1 : shuffled() * 1.6f - .8f;
+  for (int k = 0; k < 3; k++) {
+    GLuint feedback, two[2], qs[2];
+    glGenTransformFeedbacks(1, &feedback);
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, feedback);
+    glGenBuffers(2, two);
+    glGenQueries(2, qs);
+    glUseProgram(p);
+    vertices(v3, 8, 8);
+    static float empty[2][64];
+    for (int i = 0; i < 2; i++) {
+      glBindBufferBase(GL_TRANSFORM_FEEDBACK_BUFFER, (GLuint)i, two[i]);
+      glBufferData(GL_TRANSFORM_FEEDBACK_BUFFER, i == 0 ? 200 : 88, empty[i], GL_DYNAMIC_COPY);
+    }
+    glEnable(GL_RASTERIZER_DISCARD);
+    glBeginQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN, qs[0]);
+    glBeginQuery(GL_PRIMITIVES_GENERATED, qs[1]);
+    glBeginTransformFeedback(kinds[k][0]);
+    glDrawArrays(kinds[k][1], 0, 5);
+    glPauseTransformFeedback();
+    glDrawArrays(kinds[k][1], 3, 4);
+    glResumeTransformFeedback();
+    glDrawArrays(kinds[k][1], 2, 6);
+    glEndTransformFeedback();
+    glEndQuery(GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN);
+    glEndQuery(GL_PRIMITIVES_GENERATED);
+    glDisable(GL_RASTERIZER_DISCARD);
+    float counts[4] = {0};
+    for (int i = 0; i < 2; i++) {
+      GLuint of;
+      glGetQueryObjectuiv(qs[i], GL_QUERY_RESULT, &of);
+      counts[i] = (float)of;
+      static float got[64];
+      glGetBufferSubData(GL_TRANSFORM_FEEDBACK_BUFFER, 0, 88, got);
+      glBindBuffer(GL_TRANSFORM_FEEDBACK_BUFFER, two[0]);
+      numbers(got, 20);
+    }
+    numbers(counts, 4);
+    program("#version 450\nlayout(location=0) in vec4 p; out vec4 v; void main(){ v = vec4(1, gl_VertexID * .1, 0, 1); gl_PointSize = 6; gl_Position = vec4(p.xy / 3, 0, 1); }", SHOW);
+    glBindBuffer(GL_ARRAY_BUFFER, two[0]);
+    glVertexAttribPointer(0, 4, GL_FLOAT, 0, 16, 0);
+    glDisableVertexAttribArray(1);
+    fresh();
+    glEnable(GL_PROGRAM_POINT_SIZE);
+    glDrawTransformFeedback(kinds[k][0], feedback);
+    glDisable(GL_PROGRAM_POINT_SIZE);
+    picture();
+    glBindTransformFeedback(GL_TRANSFORM_FEEDBACK, 0);
+  }
+  // Pixels that a shader throws away aren't counted, nor hidden ones; and what each stage did.
+  static const GLenum of[] = {GL_SAMPLES_PASSED, GL_VERTICES_SUBMITTED, GL_PRIMITIVES_SUBMITTED, GL_VERTEX_SHADER_INVOCATIONS, GL_CLIPPING_INPUT_PRIMITIVES, GL_CLIPPING_OUTPUT_PRIMITIVES, GL_FRAGMENT_SHADER_INVOCATIONS};
+  GLuint many[7];
+  float counted[8] = {0};
+  glGenQueries(7, many);
+  fresh();
+  glEnable(GL_DEPTH_TEST);
+  vertices(one, 3, 8);
+  program(PASS, "#version 450\nin vec4 v; out vec4 o; void main(){ if (gl_FragCoord.x > 60) discard; o = v; }");
+  for (int i = 0; i < 7; i++) glBeginQuery(of[i], many[i]);
+  glDrawArraysInstanced(GL_TRIANGLES, 0, 3, 2);
+  for (int i = 0; i < 7; i++) glEndQuery(of[i]);
+  glDisable(GL_DEPTH_TEST);
+  for (int i = 0; i < 7; i++) {
+    GLuint c;
+    glGetQueryObjectuiv(many[i], GL_QUERY_RESULT, &c);
+    // (Shaded is by squares or not, and hidden ones too or not: each as it likes.)
+    counted[i] = i == 0 ? (float)((c + 50) / 100) : i == 6 ? c > 100 : (float)c;
+  }
+  numbers(counted, 8);
 }
 static void uniforms(void) {
   static float v[1024 * 4];
@@ -949,11 +1551,76 @@ static void uniforms(void) {
   picture();
 }
 
+/** What only OpenGL's old ways have, in a context of their own: quads and polygons, and what's done without a shader. */
+static void old(void) {
+  static const GLenum kinds[] = {GL_QUADS, GL_QUAD_STRIP, GL_POLYGON, GL_TRIANGLE_FAN};
+  float at[16][2];
+  // (Each strip's next two go the same way as the last ones, and each quad's four around; none is over another.)
+  for (int way = 0; way < 6; way++)
+    for (int k = 0; k < 4; k++) {
+      for (int i = 0; i < 16; i++) {
+        const float x = (float)(i / 4) * .45f - .85f + (i % 4 == 1 || i % 4 == 2 ? .4f : 0), y = i % 4 < 2 ? -.7f : .6f, a = (float)i * .39f;
+        at[i][0] = k == 0 ? x : k == 1 ? (float)(i / 2) * .22f - .8f : cosf(a) * (.6f + .02f * (float)i);
+        at[i][1] = k == 0 ? y + .1f * (float)(i / 4) : k == 1 ? (i % 2 ? .6f : -.5f) + .03f * (float)i : sinf(a) * .8f;
+      }
+      fresh();
+      glShadeModel(way == 1 || way == 2 ? GL_FLAT : GL_SMOOTH);
+      glProvokingVertex(way == 2 ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
+      // Outlines and corners, of both sides or of one; what's between two triangles of a polygon isn't one.
+      glPolygonMode(GL_FRONT, way == 3 || way == 5 ? GL_LINE : way == 4 ? GL_POINT : GL_FILL);
+      glPolygonMode(GL_BACK, way == 3 ? GL_LINE : way == 4 ? GL_POINT : GL_FILL);
+      glFrontFace(way == 5 && (k & 1) ? GL_CW : GL_CCW);
+      glPointSize(way == 4 ? 5 : 1);
+      if (way == 4) glEnable(GL_BLEND), glBlendFunc(GL_ONE, GL_ONE);
+      glBegin(kinds[k]);
+      for (int i = 0; i < 16; i++) {
+        // (Between a quad's corners as between three of them, whichever two triangles it's drawn as.)
+        if (way == 0) glColor3f(at[i][0] / 2 + .5f, at[i][1] / 2 + .5f, .5f);
+        else glColor3f((float)(i % 3) / 2, (float)(i % 5) / 4, (float)(i % 7) / 6);
+        glVertex2fv(at[i]);
+      }
+      glEnd();
+      glDisable(GL_BLEND);
+      picture();
+    }
+  glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+  glProvokingVertex(GL_LAST_VERTEX_CONVENTION);
+  glFrontFace(GL_CCW);
+  glShadeModel(GL_SMOOTH);
+  glPointSize(1);
+  // Alpha that's compared.
+  glEnable(GL_ALPHA_TEST);
+  for (int i = 0; i < 8; i++) {
+    fresh();
+    glAlphaFunc(GL_NEVER + (GLenum)i, .5f);
+    glBegin(GL_QUADS);
+    glColor4f(1, 0, 0, 0), glVertex2f(-.9f, -.9f), glColor4f(0, 0, 0, 1), glVertex2f(.9f, -.9f), glColor4f(0, 1, 1, 1), glVertex2f(.9f, .9f), glColor4f(1, 1, 1, 0), glVertex2f(-.9f, .9f);
+    glColor4f(1, 1, 0, .5f), glVertex2f(-.2f, -.2f), glVertex2f(.2f, -.2f), glVertex2f(.2f, .2f), glVertex2f(-.2f, .2f);
+    glEnd();
+    picture();
+  }
+  glDisable(GL_ALPHA_TEST);
+  // Other colors for the back.
+  glEnable(GL_VERTEX_PROGRAM_TWO_SIDE);
+  program("#version 130\nvoid main(){ gl_FrontColor = gl_Color; gl_BackColor = vec4(1) - gl_Color; gl_Position = gl_Vertex; }", "#version 130\nvoid main(){ gl_FragColor = gl_Color; }");
+  for (int i = 0; i < 2; i++) {
+    fresh();
+    glFrontFace(i ? GL_CW : GL_CCW);
+    glBegin(GL_TRIANGLE_STRIP);
+    for (int k = 0; k < 9; k++) glColor3f((float)(k % 3) / 2, (float)(k % 4) / 3, .2f), glVertex2f((float)k * .2f - .8f, k % 2 ? (k < 5 ? .7f : -.7f) : 0);
+    glEnd();
+    picture();
+  }
+  glUseProgram(0);
+  glDisable(GL_VERTEX_PROGRAM_TWO_SIDE);
+  glFrontFace(GL_CCW);
+}
+
 static const struct {
   const char *name;
   void (*draw)(void);
-} ALL[] = {{"clears", clears},       {"triangles", triangles}, {"primitives", primitives}, {"inputs", pixels_inputs}, {"depth", depth_stencil}, {"blending", blending}, {"multisampled", multisampled}, {"textures", textures},
-           {"shapes", shapes},       {"formats", formats},     {"copies", copies},         {"computes", computes},    {"questions", questions}, {"uniforms", uniforms}};
+} ALL[] = {{"clears", clears},       {"triangles", triangles}, {"primitives", primitives}, {"outlines", outlines}, {"inputs", pixels_inputs}, {"depth", depth_stencil}, {"blending", blending}, {"multisampled", multisampled}, {"samples", samples}, {"textures", textures},
+           {"shapes", shapes},       {"formats", formats},     {"copies", copies}, {"targets", targets}, {"clipping", clipping}, {"depths", depths},          {"computes", computes},    {"questions", questions}, {"uniforms", uniforms}, {"old", old}};
 
 // ---------------------------------------------------------------- comparing
 
@@ -971,6 +1638,21 @@ static void ppm(const char *title, const char *which, const float *px, int w, in
       }
   fclose(f);
 }
+/** Pictures that may be otherwise than llvmpipe's: in how many of 100 pixels, by how much, and why. */
+static const struct {
+  const char *name;
+  int pixels;
+  float most;
+  const char *why;
+} OPEN[] = {
+    // Nor does it say whose a pixel is that's in the middle of a point's edge. iris has the right one's: RASTRULE_UPPER_RIGHT.
+    {"outlines-4", 4, 1, "points' edges go through pixels' middles"},
+    // OpenGL leaves it to each how alpha makes a mask of samples (4.6, 17.3.3), but that none are left at 0, all at 1, and never fewer for more.
+    {"multisampled-4", 6, .5f, "at edges it matters which samples alpha takes away, not only how many"},
+    {"samples-1", 100, .26f, "without dithering a sample is there once alpha is enough for all of it, by llvmpipe as soon as there's some"},
+    {"samples-2", 100, .51f, "the shader's mask is of three samples, and alpha's of any"},
+    {"samples-3", 100, .51f, "both"},
+};
 static int compare(const char *a, const char *b, bool shows) {
   FILE *f = fopen(a, "rb"), *g = fopen(b, "rb");
   if (f == NULL || g == NULL) return 2;
@@ -1002,7 +1684,11 @@ static int compare(const char *a, const char *b, bool shows) {
     }
     all++;
     // (Edges and texels' borders: they're rounded by each as it likes.)
-    if (off * 50 > n) {
+    int pixels = 2;
+    float most = 9;
+    for (unsigned i = 0; i < sizeof OPEN / sizeof OPEN[0]; i++)
+      if (strcmp(OPEN[i].name, title[0]) == 0) pixels = OPEN[i].pixels, most = OPEN[i].most;
+    if (off * 100 > n * pixels || worst > most) {
       bad++;
       printf("%s: %d of %d pixels are off, the most by %g; the first at %d, %d: %g %g %g %g, not %g %g %g %g\n", title[0], off, n, worst, first % size[0][0], first / size[0][0], p[first * 4], p[first * 4 + 1],
              p[first * 4 + 2], p[first * 4 + 3], q[first * 4], q[first * 4 + 1], q[first * 4 + 2], q[first * 4 + 3]);
@@ -1032,6 +1718,21 @@ static int show_all(const char *path) {
   return 0;
 }
 
+/** What's so for all pictures of a context. */
+static void prepare(void) {
+  glEnable(GL_DEBUG_OUTPUT);
+  glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+  glDebugMessageCallback(told, NULL);
+  GLuint va;
+  glGenVertexArrays(1, &va);
+  glBindVertexArray(va);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  // (Which is each driver's own.)
+  glDisable(GL_DITHER);
+  plain = target_of(GL_RGBA8, GL_DEPTH24_STENCIL8, 0);
+}
+
 int main(int argc, char **argv) {
   if (argc >= 4 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-p") == 0)) return compare(argv[2], argv[3], argv[1][1] == 'p');
   if (argc == 3 && strcmp(argv[1], "-a") == 0) return show_all(argv[2]);
@@ -1039,30 +1740,30 @@ int main(int argc, char **argv) {
   EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
   if (!eglInitialize(d, NULL, NULL)) return printf("no EGL\n"), 1;
   eglBindAPI(EGL_OPENGL_API);
-  const EGLint asked[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 5, EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
-  EGLContext x = eglCreateContext(d, EGL_NO_CONFIG_KHR, NULL, asked);
-  if (!eglMakeCurrent(d, NULL, NULL, x)) return printf("no context\n"), 1;
+  const EGLint asked[] = {EGL_CONTEXT_OPENGL_DEBUG, EGL_TRUE, EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 5, EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
+  EGLint older[sizeof asked / sizeof asked[0]];
+  memcpy(older, asked, sizeof asked);
+  older[7] = EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT;
+  EGLContext x[2] = {eglCreateContext(d, EGL_NO_CONFIG_KHR, NULL, asked), eglCreateContext(d, EGL_NO_CONFIG_KHR, NULL, older)};
+  if (!eglMakeCurrent(d, NULL, NULL, x[0])) return printf("no context\n"), 1;
   fprintf(stderr, "%s, %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
   out = fopen(argv[1], "wb");
   if (out == NULL) return 2;
-  GLuint va;
-  glGenVertexArrays(1, &va);
-  glBindVertexArray(va);
-  glPixelStorei(GL_PACK_ALIGNMENT, 1);
-  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   name = "";
-  // (Which is each driver's own.)
-  glDisable(GL_DITHER);
-  plain = target_of(GL_RGBA8, GL_DEPTH24_STENCIL8, 0);
+  prepare();
   for (unsigned i = 0; i < sizeof ALL / sizeof ALL[0]; i++) {
     bool wanted = argc == 2;
     for (int k = 2; k < argc; k++) wanted |= strncmp(ALL[i].name, argv[k], strlen(argv[k])) == 0;
     if (!wanted) continue;
     name = ALL[i].name;
     number = 0;
+    if (ALL[i].draw == old) {
+      if (!eglMakeCurrent(d, NULL, NULL, x[1])) return printf("no old context\n"), 1;
+      prepare();
+    }
     ALL[i].draw();
     fflush(out);
   }
   fclose(out);
-  return 0;
+  return mistakes;
 }

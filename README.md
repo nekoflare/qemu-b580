@@ -77,7 +77,7 @@ Linux's `xe` starts on it, unmodified, and Mesa's drivers for OpenGL and Vulkan
 (iris and anv) draw through it: [docs/linux.md](docs/linux.md).
 
 Not there: tessellation, geometry and mesh shaders, ray tracing, coarse and
-conservative rasterization; video (the media engines take contexts, and decode
+conservative rasterization, stipples, smooth lines and points; video (the media engines take contexts, and decode
 nothing); sound by the monitor's cable; performance counters. What's asked for
 and missing is said, as unknown.
 
