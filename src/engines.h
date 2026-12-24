@@ -143,7 +143,7 @@ void engine_give(struct card *c, struct engine_state *e, u64 descriptor, bool by
 
 void engine_ports_new(struct card *c);
 /** The one that was there has gone, its image is saved: the next. */
-void engine_ports_next(struct card *c, struct engine_state *e);
+void engine_ports_next(struct card *c, struct engine_state *e, u64 away, bool taken_off);
 
 // --------------------------------------------------------- engines_image.c
 

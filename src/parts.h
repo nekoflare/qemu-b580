@@ -35,6 +35,9 @@ void irq_new(struct card *c);
 void irq_reset(struct card *c);
 /** It has these reasons (GT_RENDER_USER_INTERRUPT...); an MSI comes of it if the enables and masks let it. */
 void irq_raise(struct card *c, enum source from, u32 reasons);
+/** Registers as GuC's own code has them: without what a driver has to see to (forcewake), but they do what they do. */
+u32 reg_of_guc_read(struct card *c, struct reg *r);
+void reg_of_guc_write(struct card *c, struct reg *r, u32 v);
 /** The display's part: whether its interrupt registers have something, asked whenever they change. */
 void irq_display(struct card *c, bool pending);
 
@@ -61,6 +64,9 @@ void guc_reset_media(struct card *c, bool with_gt);
 void guc_idle(struct card *c, enum engine e);
 /** It has let go of its context, saved, as engine_take_off() asked. */
 void guc_off(struct card *c, enum engine e);
+/** An engine whose ports GuC's own code loads has gone from a context to another (descriptors; 0: idle), `fresh` by what they were just
+ *  loaded with; `detail`: why the one that left did. */
+void guc_switched(struct card *c, enum engine e, u64 to, u64 away, bool fresh, u32 detail);
 /** It met an address that isn't there, or a command it can't carry out: the context is done for. */
 void guc_fault(struct card *c, enum engine e, u64 va, bool write, const char *why);
 

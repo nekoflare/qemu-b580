@@ -394,7 +394,7 @@ static void leaves_now(struct card *c, struct engine_state *e, bool idle) {
   const bool asked = e->leaves;
   const u64 descriptor = e->descriptor;
   put_away(c, e);
-  if (e->by_ports) return engine_ports_next(c, e);
+  if (e->by_ports) return engine_ports_next(c, e, descriptor, asked);
   if (asked) guc_off(c, e->id);
   else if (idle) {
     e->rests = descriptor;

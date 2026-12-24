@@ -20,6 +20,7 @@
 // what was written. No engine's interrupt gets to it, nor a timer's.
 #include "guc.h"
 #include "xtensa.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -29,6 +30,17 @@ enum { HOST_LINE = 12, CAUSE = 0xc590, WHY = 0xc3f4, INTERRUPTS = 0x190000 };
 /** Instructions in a turn of the card's: less than a millisecond, even if it only talks to registers. */
 enum { SLICE = 20000 };
 
+u64 uc_first_go; // DEBUG
+/**
+ * Its engines' reports, a queue for each class: how many there are, and where a report is taken from by reading twice. One is 64 bits, as
+ * Linux knows it from the engines' status pages (xe_execlist.c, i915's xehp_csb_parse): 0 by the ports as they were just loaded, 8:4 the
+ * engine's instance, 25:10 the context it's gone to, by its number in the descriptor (ffff: none); 35:32 why, 57:42 the one that left.
+ */
+static const struct {
+  u8 class;
+  u32 count, port;
+} QUEUES[5] = {{0, 0xc5c0, 0xc5b0}, {3, 0xc5c4, 0xc5b4}, {1, 0xc5c8, 0xc5b8}, {2, 0xc5cc, 0xc5bc}, {5, 0xc5e4, 0xc5e0}};
+enum { QUEUED = 128, ENGINES_LINE = 17, ENGINES_CAUSE = 0xc5f0, NO_CONTEXT = 0xffff };
 struct ucode {
   struct uc *u;
   struct xt *x;
@@ -39,24 +51,88 @@ struct ucode {
   bool runs;
   /** Its log's address (0: it has none), and how far that was read. */
   u32 log, told;
+  /** What the engines of a class have to tell it, by enum engine_class' place in QUEUES. */
+  struct queue { u32 words[QUEUED]; u32 first, n; } from[5];
 };
 
 /** As the card has it: its own registers and its GT's are at the GT's place. */
 static u32 bar(const struct uc *u, u32 at) { return at < 0x40000 ? u->base + at : at; }
 
-static u32 register_read(struct ucode *k, u32 at) {
+static u32 queue_take(struct ucode *k, u32 i) {
+  struct queue *q = &k->from[i];
+  if (q->n == 0) return 0;
+  const u32 v = q->words[q->first];
+  q->first = (q->first + 1) % QUEUED, q->n--;
+  bool any = false;
+  for (u32 j = 0; j < COUNT(k->from); j++) any |= k->from[j].n != 0;
+  if (!any) xt_interrupt(k->x, ENGINES_LINE, false);
+  return v;
+}
+/** A context's number, as reports have it. */
+static u32 number(u64 descriptor) { return descriptor == 0 ? NO_CONTEXT : (u32)(descriptor >> 39) & 0xffff; }
+void guc_switched(struct card *c, enum engine e, u64 to, u64 away, bool fresh, u32 detail) {
+  struct ucode *k = uc_of(c, ENGINE[e].domain >= MEDIA)->ucode;
+  if (k == NULL || !k->runs) return;
+  for (u32 i = 0; i < COUNT(QUEUES); i++) {
+    struct queue *q = &k->from[i];
+    if (QUEUES[i].class != ENGINE[e].irq_class) continue;
+    if (q->n + 2 > QUEUED) return say(c, UNKNOWN, "%s doesn't take what its engines tell it: one of %s's switches is lost", uc_name(k->u), ENGINE[e].name);
+    q->words[(q->first + q->n++) % QUEUED] = (u32)fresh | (u32)ENGINE[e].irq_instance << 4 | number(to) << 10;
+    q->words[(q->first + q->n++) % QUEUED] = detail | number(away) << 10;
+    xt_interrupt(k->x, ENGINES_LINE, true);
+  }
+}
+static u32 register_read_(struct ucode *k, u32 at) {
   struct card *c = k->u->c;
   struct reg *r = reg_find(c, bar(k->u, at));
+  for (u32 q = 0; q < COUNT(QUEUES); q++) {
+    if (at == QUEUES[q].count) return k->from[q].n / 2;
+    if (at == QUEUES[q].port) return queue_take(k, q);
+  }
+  if (at == ENGINES_CAUSE) {
+    u32 v = k->others[at / 4];
+    k->others[at / 4] = 0;
+    for (u32 q = 0; q < COUNT(QUEUES); q++) v |= k->from[q].n != 0 ? BIT(24 + q) : 0;
+    return v;
+  }
   if (r == NULL || at == WHY) return k->others[at / 4];
-  return r->read != NULL ? r->read(c, r) : r->value;
+  return reg_of_guc_read(c, r);
 }
+static bool seen_reg(struct ucode *k, bool w, u32 at, u32 v) { // DEBUG
+  static int on = -1; static FILE *f; static u32 last[4]; static u32 again;
+  if (on < 0) { on = getenv("UC_REGS") != NULL; if (on) f = fopen(getenv("UC_REGS"), "w"); }
+  if (!on) return false;
+  const u32 now[4] = {k->u->gt, w, at, v};
+  if (memcmp(now, last, sizeof now) == 0) { again++; return true; }
+  if (again) fprintf(f, "    (%u more)\n", again);
+  again = 0; memcpy(last, now, sizeof now);
+  struct reg *r = reg_find(k->u->c, bar(k->u, at));
+  fprintf(f, "%.6f gt%d %s %06x %08x %s%s pc %x a0 %x\n", (double)now_ns(k->u->c) / 1e9, k->u->gt, w ? "W" : "r", at, v, r ? r->name : "-", r && (w ? r->write != NULL : r->read != NULL) ? " (does)" : "", k->x->pc, k->x->a[0]);
+  fflush(f);
+  return true;
+}
+static void seen_mem(struct ucode *k, bool w, u32 at, u32 n, u32 v) { // DEBUG
+  static int on = -1; static FILE *f;
+  if (on < 0) { on = getenv("UC_MEM") != NULL; if (on) f = fopen(getenv("UC_MEM"), "w"); }
+  if (!on || (k->log != 0 && at >= k->log && at < k->log + 0x90000)) return;
+  fprintf(f, "%.6f gt%d %s mem %08x %u %08x pc %x\n", (double)now_ns(k->u->c) / 1e9, k->u->gt, w ? "W" : "r", at, n, v, k->x->pc);
+  fflush(f);
+}
+static u32 register_read(struct ucode *k, u32 at) { const u32 v = register_read_(k, at); seen_reg(k, false, at, v); return v; }
 static void register_write(struct ucode *k, u32 at, u32 v) {
+  seen_reg(k, true, at, v);
+  if (at == 0x2550 && !uc_first_go) uc_first_go = now_ns(k->u->c);
   struct uc *u = k->u;
   struct card *c = u->c;
   if (at == CAUSE) {
     // What's written as 1 is taken back.
     k->others[at / 4] &= ~v;
     xt_interrupt(k->x, HOST_LINE, k->others[at / 4] != 0);
+    return;
+  }
+  if (at >= 0xc514 && at <= 0xc530) {
+    k->others[at / 4] &= ~v;
+    xt_interrupt(k->x, 4 + (0xc530 - at) / 4, k->others[at / 4] != 0);
     return;
   }
   if (at == WHY) {
@@ -78,7 +154,8 @@ static void register_write(struct ucode *k, u32 at, u32 v) {
     irq_raise(c, u->source, v & 0xffff);
     return;
   }
-  if (reg_find(c, bar(u, at)) != NULL) poke(c, bar(u, at), v);
+  struct reg *r = reg_find(c, bar(u, at));
+  if (r != NULL) reg_of_guc_write(c, r, v);
   else k->others[at / 4] = v;
 }
 
@@ -89,7 +166,9 @@ static bool load(void *arg, u32 at, u32 n, u32 *v) {
     return true;
   }
   if (at < WOPCM_AT) return true; // (0)
-  return ggtt_read(k->u->c, at, v, n, uc_name(k->u));
+  const bool ok = ggtt_read(k->u->c, at, v, n, uc_name(k->u));
+  seen_mem(k, false, at, n, *v);
+  return ok;
 }
 static bool store(void *arg, u32 at, u32 n, u32 v) {
   struct ucode *k = arg;
@@ -99,6 +178,7 @@ static bool store(void *arg, u32 at, u32 n, u32 v) {
     return true;
   }
   if (at < WOPCM_AT) return false;
+  seen_mem(k, true, at, n, v);
   return ggtt_write(k->u->c, at, &v, n, uc_name(k->u));
 }
 
@@ -132,6 +212,30 @@ static bool turn(struct card *c) {
   for (int gt = 0; gt < GUCS; gt++) {
     struct ucode *k = uc_of(c, gt)->ucode;
     if (k == NULL || !k->runs) continue;
+    { // DEBUG
+      static u32 was[2]; static u64 when; static int next = -1;
+      if (k->x->intenable != was[gt]) { was[gt] = k->x->intenable; if (getenv("UC_REGS")) fprintf(stderr, "GuC%d INTENABLE %08x\n", gt, was[gt]); }
+      const char *pr = getenv("UC_PROBE"); // "LINE:REG:VALUE,..." 3 ms each, from 30 ms after its first context on
+      extern u64 uc_first_go;
+      if (pr && gt == 0 && uc_first_go) {
+        if (when == 0) when = uc_first_go + 30 * MS;
+        if (now_ns(c) > when) {
+          static const char *q; if (next < 0) q = pr, next = 0;
+          static u32 l, r_, v_;
+          if (l) xt_interrupt(k->x, l, false), l = 0;
+          when = now_ns(c) + 3 * MS;
+          k->others[0xc5f0 / 4] = k->others[0xc5f4 / 4] = k->others[0xc620 / 4] = k->others[0xc624 / 4] = k->others[0xc594 / 4] = 0;
+          if (q && *q && sscanf(q, "%u:%x:%x", &l, &r_, &v_) == 3) {
+            q = strchr(q, ','); if (q) q++;
+            if (r_ >= 0xc5c0 && r_ < 0xc5f0) k->others[0xc5f0 / 4] = 0xff000000;
+            k->others[0xc5c0 / 4] = k->others[0xc5c4 / 4] = k->others[0xc5c8 / 4] = k->others[0xc5cc / 4] = k->others[0xc5e4 / 4] = 0;
+            k->others[r_ / 4] = v_;
+            seen_mem(k, true, 0, 4, 0); fprintf(stderr, "PROBE %.6f line %u %x=%x\n", (double)now_ns(c) / 1e9, l, r_, v_); xt_interrupt(k->x, l, true);
+          }
+        }
+        more = true;
+      }
+    }
     const u64 did = xt_run(k->x, SLICE);
     if (c->o.guc_log) log_told(k);
     if (k->x->stopped != NULL) {
@@ -179,6 +283,7 @@ void ucode_start(struct uc *u) {
   xt_reset(k->x, ENTRY);
   k->x->done = 0;
   k->others[WHY / 4] = 1;
+  memset(k->from, 0, sizeof k->from);
   const u32 log = uc_get(u, 0xc184); // GUC_CTL_LOG_PARAMS
   k->log = log & 1 ? log & 0xfffff000 : 0, k->told = 0;
   k->others[0xc008 / 4] = u->header[31] >> 16;
