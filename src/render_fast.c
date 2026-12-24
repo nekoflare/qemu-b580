@@ -55,6 +55,8 @@ static inline bool view_of(struct view *v, const struct surface *s, u32 z, u32 l
     }
     v->bits = (u32)t->u + t->v + t->r + t->s;
     v->pitch = (u64)s->pitch << (v->bits - t->u);
+    // (Nor is a pitch that isn't of whole tiles: a tile isn't whole pages then.)
+    if (v->pitch % PAGE != 0) return false;
     v->step = t->down[1];
     v->next = t->across[bytes];
     v->page_across = (u32)__builtin_popcount(t->across[(1u << t->u) - 1] % PAGE);
@@ -63,22 +65,34 @@ static inline bool view_of(struct view *v, const struct surface *s, u32 z, u32 l
   v->rows = (u64)z * s->layer;
   return ((v->rows + v->y) & 1) == 0 && (v->x & 1) == 0;
 }
+/** Where that is; NULL: nowhere, which is no fault yet: the plain way finds it out, and tells. (One that was met before stays one.) */
+static inline u8 *ask(struct reach *r, u64 va, bool write) {
+  if (r->faulted) return NULL;
+  u8 *const p = reach_at(r, va, write);
+  if (p == NULL) r->faulted = false;
+  return p;
+}
 /** For squares nobody asks for: something that can be read. */
 static _Alignas(16) u8 nowhere[32];
-/** Both rows of those of up to four squares. false: one isn't in one piece, or there's no such page: the plain way finds out, and tells. */
-static bool all_at(const struct view *v, struct reach *r, const struct square *q, u32 squares, u32 sample, bool write, u8 *row[4][2]) {
+/**
+ * Both rows of each of up to four squares that has some of `lanes`. false: one isn't in one piece, or there's no such page: the plain way finds
+ * out, and tells. A page is asked for by a texel that's really used, as by where it's first touched it's noted what of it is compressed.
+ */
+static bool all_at(const struct view *v, struct reach *r, const struct square *q, u32 lanes, u32 sample, bool write, u8 *row[4][2]) {
   const struct tiling *const t = v->t;
   if (t == NULL) {
     for (u32 i = 0; i < 4; i++) {
       row[i][0] = row[i][1] = nowhere;
-      if (!(squares >> i & 1)) continue;
       const u64 from = v->base + (v->rows + v->y + (u32)q[i].y) * v->pitch + (((u32)q[i].x + v->x) << v->shift);
-      if (from % PAGE + (2u << v->shift) > PAGE || (from + v->step) % PAGE + (2u << v->shift) > PAGE) return false;
-      row[i][0] = reach_at(r, from, write);
-      if (row[i][0] != NULL) row[i][1] = reach_at(r, from + v->step, write);
-      if (row[i][0] != NULL && row[i][1] != NULL) continue;
-      r->faulted = false;
-      return false;
+      for (u32 k = 0; k < 2; k++) {
+        const u32 those = lanes >> (i * 4 + k * 2) & 3, second = those == 2 ? 1u << v->shift : 0;
+        const u64 at = from + k * v->step;
+        if (those == 0) continue;
+        if (at % PAGE + (2u << v->shift) > PAGE) return false;
+        u8 *const p = ask(r, at + second, write);
+        if (p == NULL) return false;
+        row[i][k] = p - second;
+      }
     }
     return true;
   }
@@ -88,7 +102,8 @@ static bool all_at(const struct view *v, struct reach *r, const struct square *q
   const u32 in = t->s > 0 && !v->interleaved ? t->deep[sample & ((1u << t->s) - 1)] : v->in;
   for (u32 i = 0; i < 4; i++) {
     row[i][0] = row[i][1] = nowhere;
-    if (!(squares >> i & 1)) continue;
+    const u32 those = lanes >> i * 4 & 15;
+    if (those == 0) continue;
     u32 x = (u32)q[i].x, y = (u32)q[i].y;
     if (v->interleaved) {
       // (As surface_at() has it.)
@@ -101,11 +116,11 @@ static bool all_at(const struct view *v, struct reach *r, const struct square *q
     const u64 down = v->rows + (y + v->y), which = (down >> v->page_down) << 32 | at >> v->page_across;
     const u32 low = in | t->across[at & ((1u << t->u) - 1)] | t->down[down & ((1u << t->v) - 1)];
     if (which != last) {
-      page = reach_at(r, (v->base + (down >> t->v) * v->pitch + ((u64)(at >> t->u) << v->bits) + low) & ~(u64)(PAGE - 1), write);
-      if (page == NULL) {
-        r->faulted = false;
-        return false;
-      }
+      const u32 first = (u32)__builtin_ctz(those);
+      const u64 va = v->base + (down >> t->v) * v->pitch + ((u64)(at >> t->u) << v->bits) + low + (first >> 1) * v->step + ((first & 1) << v->shift);
+      page = ask(r, va, write);
+      if (page == NULL) return false;
+      page -= va % PAGE;
       last = which;
     }
     row[i][0] = page + low % PAGE;
@@ -404,12 +419,11 @@ bool fast_test(struct worker *w, const struct draw *d, const struct prim *p, con
   for (u32 s = 0; s < d->samples; s++) {
     const u32 lanes = with_sample(covers, s);
     if (lanes == 0) continue;
-    const u32 squares = squares_of(lanes);
     u8 *at[4][2], *to[4][2];
     u32 passes_z = 0xffff;
     struct texels was, now;
     if (has_depth) {
-      if (!all_at(&depth, &w->reach, q, squares, s, false, at)) return false;
+      if (!all_at(&depth, &w->reach, q, lanes, s, false, at)) return false;
       load(&depth, at, &was);
       __m256 is[2];
       if (z != NULL) is[0] = _mm256_loadu_ps(z), is[1] = _mm256_loadu_ps(z + 8);
@@ -448,7 +462,7 @@ bool fast_test(struct worker *w, const struct draw *d, const struct prim *p, con
       const struct stencil *const side = &d->stencil.side[p->back];
       struct texels value;
       u8 *there[4][2];
-      if (!all_at(&stencil, &w->reach, q, squares, s, false, there)) return false;
+      if (!all_at(&stencil, &w->reach, q, lanes, s, false, there)) return false;
       load(&stencil, there, &value);
       const __m128i v = _mm_load_si128((const __m128i *)(const void *)value.at), of = _mm_set1_epi8((char)side->test_mask);
       const u32 good = holds16u8(side->function, _mm_and_si128(_mm_set1_epi8((char)side->reference), of), _mm_and_si128(v, of));
@@ -457,7 +471,7 @@ bool fast_test(struct worker *w, const struct draw *d, const struct prim *p, con
         const u32 change = ~(u32)_mm_movemask_epi8(_mm_cmpeq_epi8(whole, v)) & lanes;
         if (change != 0) {
           _mm_store_si128((__m128i *)(void *)value.at, whole);
-          if (!all_at(&stencil, &w->reach, q, squares_of(change), s, true, there)) return false;
+          if (!all_at(&stencil, &w->reach, q, change, s, true, there)) return false;
           store(&stencil, there, change, &value);
         }
       }
@@ -465,7 +479,7 @@ bool fast_test(struct worker *w, const struct draw *d, const struct prim *p, con
     }
     if (passes == 0) continue;
     if (writes && has_depth && d->depth.write) {
-      if (!all_at(&depth, &w->reach, q, squares_of(passes), s, true, to)) return false;
+      if (!all_at(&depth, &w->reach, q, passes, s, true, to)) return false;
       store(&depth, to, passes, &now);
     }
     result = _mm256_or_si256(result, _mm256_and_si256(lanes16(passes), _mm256_set1_epi16((short)(1u << s))));
@@ -525,27 +539,33 @@ static inline void pairs_row(struct pairs *g, u32 y) {
   g->row_page = (u32)(page - g->first_down);
   g->row_low = (v->t->down[g->down & ((1u << v->t->v) - 1)] | v->in) % PAGE;
 }
-static inline u8 *pair_page(struct pairs *g, u32 k, bool write) {
+/** The page of a row's pixel, which is one that's used. */
+static inline u8 *pair_page(struct pairs *g, u32 pixel, bool write) {
+  const u32 k = pixel / 2;
   u8 **const known = &g->at[write][g->row_page][g->page[k]];
   if (*known != NULL) return *known;
   const struct view *const v = g->v;
   const u32 at = (g->first_at + g->page[k]) << v->page_across;
   const u64 to = v->base + (g->down >> v->t->v) * v->pitch + ((u64)(at >> v->t->u) << v->bits) +
                  (v->in | v->t->across[at & ((1u << v->t->u) - 1)] | v->t->down[g->down & ((1u << v->t->v) - 1)]);
-  *known = reach_at(g->r, to & ~(u64)(PAGE - 1), write);
-  if (*known == NULL) g->r->faulted = false;
-  return *known;
+  const u64 va = (to & ~(u64)(PAGE - 1)) + (g->low[k] | g->row_low) + ((pixel & 1) << v->shift);
+  u8 *const it = ask(g->r, va, write);
+  if (it == NULL) return NULL;
+  return *known = it - va % PAGE;
 }
-/** Four pairs of a row, from the kth on. false: a page isn't there. */
-static inline bool four_pairs(struct pairs *g, u32 k, bool write, u8 *to[4]) {
+/** Four pairs of a row, from the kth on, those that have some of `lanes` (which aren't none). false: a page isn't there. */
+static inline bool four_pairs(struct pairs *g, u32 k, u32 lanes, bool write, u8 *to[4]) {
   if (g->together[k / 4]) {
-    u8 *const page = pair_page(g, k, write);
+    u8 *const page = pair_page(g, k * 2 + (u32)__builtin_ctz(lanes), write);
     if (page == NULL) return false;
     for (u32 i = 0; i < 4; i++) to[i] = page + (g->low[k + i] | g->row_low);
     return true;
   }
   for (u32 i = 0; i < 4; i++) {
-    u8 *const page = pair_page(g, k + i, write);
+    const u32 those = lanes >> i * 2 & 3;
+    to[i] = nowhere;
+    if (those == 0) continue;
+    u8 *const page = pair_page(g, (k + i) * 2 + (those == 2), write);
     if (page == NULL) return false;
     to[i] = page + (g->low[k + i] | g->row_low);
   }
@@ -649,7 +669,7 @@ bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struc
       if (has_depth) pairs_row(&dp, (u32)c->y + y);
       if (has_stencil) pairs_row(&sp, (u32)c->y + y);
       if (number == 216 && !has_stencil && dp.one_page) {
-        const u8 *const from = pair_page(&dp, low * 4, false);
+        const u8 *const from = pair_page(&dp, (u32)__builtin_ctz(rows[y]), false);
         const bool keeps = writes && d->depth.write;
         const u32 function = d->depth.test ? d->depth.function : 0;
         // (A page is only asked for to be written if something is: until then it's looked first, and written after that.)
@@ -661,7 +681,7 @@ bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struc
             rows[y] = left;
             continue;
           }
-          known = pair_page(&dp, low * 4, true);
+          known = pair_page(&dp, (u32)__builtin_ctz(left), true);
           if (known != NULL) {
             r.to = known + dp.row_low;
             rows[y] = floats_row(&r, left, 0);
@@ -675,8 +695,8 @@ bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struc
         u32 passes_z = 255, passes = lanes;
         u8 *at[4], *there[4];
         _Alignas(32) u8 now[32], value[16];
-        if (has_depth && !four_pairs(&dp, k * 4, false, at)) goto plainly;
-        if (has_stencil && !four_pairs(&sp, k * 4, false, there)) goto plainly;
+        if (has_depth && !four_pairs(&dp, k * 4, lanes, false, at)) goto plainly;
+        if (has_stencil && !four_pairs(&sp, k * 4, lanes, false, there)) goto plainly;
         if (has_depth) {
           const __m128 a = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(across[k * 2], by), more));
           const __m128 b = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(across[k * 2 + 1], by), more));
@@ -709,12 +729,12 @@ bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struc
             const __m128i next = stencil_next(side, v, passes_z, good);
             change = ~(u32)_mm_movemask_epi8(_mm_cmpeq_epi8(next, v)) & lanes;
             _mm_store_si128((__m128i *)(void *)value, next);
-            if (change != 0 && !four_pairs(&sp, k * 4, true, there)) goto plainly;
+            if (change != 0 && !four_pairs(&sp, k * 4, change, true, there)) goto plainly;
           }
           passes &= good;
         }
         if (writes && has_depth && d->depth.write && passes != 0) {
-          if (!four_pairs(&dp, k * 4, true, at)) goto plainly;
+          if (!four_pairs(&dp, k * 4, passes, true, at)) goto plainly;
           if (number == 266) pairs_store(at, passes, now, 2);
           else pairs_store(at, passes, now, 4);
         }
@@ -726,6 +746,7 @@ bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struc
           const u32 x = k * 8 + (u32)__builtin_ctz(m);
           if (pixel_test(w, d, p, c->x + (i32)x, c->y + (i32)y, 1u << s, NULL, NULL, writes) == 0) rows[y] &= ~(1u << x);
         }
+        if (w->reach.faulted) return true;
       }
     }
   }
@@ -792,11 +813,12 @@ bool fast_fill(struct worker *w, const struct surface *s, u32 z, u32 level, u32 
         const u32 end_x = least((x | (wide - 1)) + 1, to);
         // (A page that's filled wholly has some samples: the first of them does it for all.)
         const bool whole = x % wide == 0 && end_x - x == wide && end_y - y == high && t->r == 0;
-        const u64 page = v.base + (y >> t->v) * v.pitch + ((u64)(x >> t->u) << v.bits) +
-                         ((in | t->across[x & ((1u << t->u) - 1)] | t->down[y & ((1u << t->v) - 1)]) & ~(PAGE - 1));
+        const u64 first = v.base + (y >> t->v) * v.pitch + ((u64)(x >> t->u) << v.bits) +
+                         (in | t->across[x & ((1u << t->u) - 1)] | t->down[y & ((1u << t->v) - 1)]);
         if (!whole || in % PAGE == 0) {
-          u8 *const at = reach_at(&w->reach, page, true);
+          u8 *at = reach_at(&w->reach, first, true);
           if (at == NULL) return true;
+          at -= first % PAGE;
           if (whole)
             for (u32 k = 0; k < PAGE; k += 32) _mm256_store_si256((__m256i *)(void *)(at + k), texels);
           else fill_page(at, t, in, x, end_x, (u32)y, (u32)y + (u32)(end_y - y), texels);
@@ -1245,9 +1267,8 @@ static bool paint_four(struct worker *w, const struct draw *d, const struct surf
   u8 *from[SAMPLES][4][2], *to[SAMPLES][4][2];
   for (u32 s = 0; s < t->samples; s++) {
     if (which[s] == 0) continue;
-    const u32 squares = squares_of(which[s]);
-    if (reads && !all_at(v, &w->reach, q, squares, s, false, from[s])) return false;
-    if (!all_at(v, &w->reach, q, squares, s, true, to[s])) return false;
+    if (reads && !all_at(v, &w->reach, q, which[s], s, false, from[s])) return false;
+    if (!all_at(v, &w->reach, q, which[s], s, true, to[s])) return false;
   }
   struct colors c;
   const bool swaps = !t->plain && !(t->select[0] == 4 && t->select[1] == 5 && t->select[2] == 6);
