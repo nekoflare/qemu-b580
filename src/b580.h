@@ -16,6 +16,7 @@
 //   mem.c      video memory, the guest's memory
 //   gt_tables.c  the GGTT, address spaces, their TLBs
 //   say.c      what's said of a driver's mistakes
+//   explain.c  more of what's said, with --explain
 //   trace.c    what's written of each access, with --trace
 //   timer.c    what happens later
 //   card.c     all of it together
@@ -64,6 +65,13 @@ void say(struct card *c, enum kind kind, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
 /** What was said how often. */
 void say_summary(struct card *c);
+/** With --explain, below a message, the first time: more of it (explain.c). fmt: the message's, as it's in the source. */
+void explain(struct card *c, const char *fmt);
+/** All of them, as docs/messages.md has them. */
+void explain_all(void);
+bool explains(const char *fmt);
+/** The i-th entry's words, "" for a heading; NULL: there are no more. */
+const char *explained(u32 i);
 /** Everything will be said again: another guest is there. */
 void say_forget(struct card *c);
 /** Our own mistake: ends the process. */
@@ -220,6 +228,8 @@ struct options {
   const char *picture;
   /** Every access is said, in words. */
   bool trace;
+  /** What's behind a message is said, too. */
+  bool explain;
   /** How large BAR 2 is: 16 GiB, or a smaller power of two, as in computers whose firmware leaves it small. */
   u64 bar2;
 };

@@ -31,7 +31,7 @@ struct state {
   bool done;
 };
 static struct state *state;
-/** One step may take that long at most: a guest's CPU stands still meanwhile. (The sanitizers make it slower.) */
+/** One step may take that long at most, of a CPU's time: a guest's stands still meanwhile. (The sanitizers make it slower.) */
 enum { MOST_US = 300000 };
 
 static u64 seed;
@@ -43,11 +43,12 @@ static u64 any(void) {
 }
 static u32 below(u32 n) { return (u32)((any() >> 20) % n); }
 static bool one_in(u32 n) { return below(n) == 0; }
-static u64 us(void) {
+static u64 time_of(clockid_t which) {
   struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
+  clock_gettime(which, &t);
   return (u64)t.tv_sec * 1000000 + (u64)t.tv_nsec / 1000;
 }
+static u64 us(void) { return time_of(CLOCK_MONOTONIC); }
 #define DOING(...) snprintf(state->doing, sizeof state->doing, __VA_ARGS__)
 
 // ------------------------------------------------------- what's nearly right
@@ -264,7 +265,7 @@ static void run(u64 ms) {
   for (u32 at = 0; at < 8 << 20; at += 4)
     if (reg_find(c, at) != NULL) all[known++] = reg_find(c, at);
   const u64 end = us() + ms * 1000;
-  for (u64 from = us(); from < end;) {
+  for (u64 from = time_of(CLOCK_THREAD_CPUTIME_ID); us() < end;) {
     if (state->step % 5000 == 0) {
       put_back(c);
       say_forget(c);
@@ -273,7 +274,7 @@ static void run(u64 ms) {
     }
     state->step++;
     step(c);
-    const u64 now = us();
+    const u64 now = time_of(CLOCK_THREAD_CPUTIME_ID);
     if (now - from > state->longest) {
       state->longest = now - from;
       strcpy(state->slow, state->doing);

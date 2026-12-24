@@ -42,6 +42,7 @@ static _Noreturn void usage(int e) {
           "  --fatal KIND        stops the card at the first that's said of a kind: wrong, danger, unknown\n"
           "  --bar2 SIZE         how large BAR 2 is, the window to video memory: 256M to 16G (as it is unless said)\n"
           "  --vram SIZE         how much video memory there is: 1G to 12G (as it is unless said)\n"
+          "  --explain           says what's behind a message, too (--messages: all of that, and ends)\n"
           "  --trace             says every access to a register, the GGTT and configuration space, in words\n"
           "  --verbose           says more\n");
   exit(e);
@@ -62,8 +63,9 @@ int main(int n, char **args) {
       {"rom", required_argument, NULL, 'r'},     {"window", no_argument, NULL, 'w'},
       {"picture", required_argument, NULL, 'p'}, {"fatal", required_argument, NULL, 'f'},
       {"bar2", required_argument, NULL, 'b'},    {"vram", required_argument, NULL, 'm'},
+      {"explain", no_argument, NULL, 'e'},       {"messages", no_argument, NULL, 'M'},
       {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
-              {"verbose", no_argument, NULL, 'v'},
+      {"verbose", no_argument, NULL, 'v'},
       {"help", no_argument, NULL, 'h'},
       {NULL, 0, NULL, 0},
   };
@@ -79,6 +81,8 @@ int main(int n, char **args) {
       else if (strcmp(optarg, "none") == 0) c->o.monitor = MONITOR_NONE;
       else usage(2);
       break;
+    case 'e': c->o.explain = true; break;
+    case 'M': explain_all(); return 0;
     case 'b':
       c->o.bar2 = size_of(optarg);
       if (c->o.bar2 < 256 * MIB || c->o.bar2 > 16 * GIB || (c->o.bar2 & (c->o.bar2 - 1)) != 0) usage(2);
@@ -118,6 +122,7 @@ int main(int n, char **args) {
   sigaddset(&signals, SIGINT);
   sigaddset(&signals, SIGTERM);
   sigaddset(&signals, SIGUSR1);
+  sigaddset(&signals, SIGUSR2);
   sigaddset(&signals, SIGUSR2);
   sigprocmask(SIG_BLOCK, &signals, NULL);
   if (c->o.window && !window_open(c)) {

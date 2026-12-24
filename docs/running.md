@@ -19,6 +19,7 @@ card is another `b580`, with another socket.
 | `--window` | what the monitor shows, in a window (takes SDL3) |
 | `--picture FILE` | the same, as a PNG or PPM in the end, and whenever the process gets `SIGUSR1` |
 | `--fatal wrong` | the card stops at the first mistake: it does nothing more, and every register reads as all ones, as with a card that's gone. The other kinds are `danger` and `unknown` |
+| `--explain` | below a message, the first time, what the hardware does there, and where Linux does it right |
 | `--trace` | every access to a register, the GGTT and configuration space, in words, and the messages to GuC |
 | `--verbose` | notes, too: what's unusual, but not wrong |
 | `--bar2 256M` | a computer without "resizable BAR": the CPU sees only the first 256 MiB of video memory |
@@ -99,7 +100,8 @@ hardware would, and then does itself what the firmware does.
    was.
 3. `--trace` shows what led there. It's long; `2> card.txt` and a search for the
    words of the message find the place.
-4. [messages.md](messages.md) says more about what's behind each message.
+4. `--explain` says more about what's behind a message; [messages.md](messages.md)
+   has all of that.
 
 If the driver waits for something and nothing's said, look at the end of
 `--trace`: the last register it reads again and again is what it waits for.

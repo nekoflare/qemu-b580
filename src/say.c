@@ -28,7 +28,7 @@ static const char *const KINDS[] = {
 static const char *const COLORS[] = {
     [WRONG] = "\033[31m", [DANGER] = "\033[1;37;41m", [UNKNOWN] = "\033[33m", [NOTE] = "\033[2m"};
 
-static void tell(struct card *c, enum kind kind, const char *words) {
+static void tell(struct card *c, enum kind kind, const char *words, const char *fmt) {
   if (c->said == NULL) c->said = calloc(1, sizeof *c->said);
   struct said *s = c->said;
   u32 hash = 2166136261u + kind;
@@ -51,6 +51,7 @@ static void tell(struct card *c, enum kind kind, const char *words) {
   if (colored < 0) colored = getenv("NO_COLOR") == NULL && getenv("TERM") != NULL;
   fprintf(stderr, "%12.6f %s%s%s %s\n", (double)now_ns(c) / 1e9, colored ? COLORS[kind] : "",
           KINDS[kind], colored ? "\033[0m" : "", words);
+  explain(c, fmt);
   if ((c->o.fatal >> kind) & 1 && !c->stopped) {
     c->stopped = true;
     fprintf(stderr, "             the card stops here (--fatal)\n");
@@ -66,7 +67,7 @@ void say(struct card *c, enum kind kind, const char *fmt, ...) {
   va_end(args);
   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
   pthread_mutex_lock(&lock);
-  tell(c, kind, words);
+  tell(c, kind, words, fmt);
   pthread_mutex_unlock(&lock);
 }
 
