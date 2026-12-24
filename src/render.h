@@ -286,6 +286,8 @@ struct context {
 /** Notes that a surface is drawn to (the second: only the first time in a draw that this worker does); asks whether what's read from there is what earlier draws drew: NULL, or what's missing. */
 void written_to(struct context *x, const struct surface *s, u32 z, u32 level);
 void written_to_once(struct worker *w, const struct surface *s, u32 z, u32 level);
+/** What compression made of a level is undone: whoever reads it afterwards needn't know of that. (Here it's only noted: memory always has the texels themselves.) */
+void surface_resolved(struct worker *w, const struct surface *s, u32 z, u32 level);
 /** Whether it's the first time in a draw that this worker asks for that surface. */
 bool read_once(struct worker *w, const struct surface *s, u32 z, u32 level);
 const char *written_stale(const struct context *x, const struct surface *s, u32 z, u32 level);

@@ -212,16 +212,31 @@ static bool keep(struct context *x, const u32 *w, u32 n) {
 /** For what's drawn to and read by several workers at once. */
 static pthread_mutex_t caches = PTHREAD_MUTEX_INITIALIZER;
 
-void written_to(struct context *x, const struct surface *s, u32 z, u32 level) {
-  // (As a stretch of memory from its first texel's tile to its last one's: what's near to it, too, but no other surface is in between.)
+/** A level's memory, from its first texel's tile to its last one's: what's near to it, too, but no other surface is in between. */
+static bool stretch(const struct surface *s, u32 z, u32 level, u64 *from, u64 *to) {
   const u32 w = minified(s->width, level), h = minified(s->height, level);
-  u64 from = surface_at(s, 0, 0, z, level, 0, 0), to = surface_at(s, w - 1, h - 1, z, level, s->samples - 1, 0) + s->bytes;
+  *from = surface_at(s, 0, 0, z, level, 0, 0);
+  *to = surface_at(s, w - 1, h - 1, z, level, s->samples - 1, 0) + s->bytes;
   if (s->tile != LINEAR) {
     const u64 tile = s->tile == TILE64 ? 65536 : 4096;
-    from &= ~(tile - 1);
-    to = (to + tile - 1) & ~(tile - 1);
+    *from &= ~(tile - 1);
+    *to = (*to + tile - 1) & ~(tile - 1);
   }
-  if (to < from) return;
+  return *to >= *from;
+}
+void surface_resolved(struct worker *w, const struct surface *s, u32 z, u32 level) {
+  u64 from, to;
+  if (!stretch(s, z, level, &from, &to)) return;
+  const u8 *const all = vram(w->x->c, 0, 1, "the renderer");
+  for (u64 at = from & ~(u64)(PAGE - 1); at < to; at += PAGE) {
+    const u8 *p = reach_at(&w->reach, at, true);
+    if (p == NULL) return;
+    if (p >= all && (u64)(p - all) < VRAM) vram_compressed(w->x->c, (u64)(p - all), PAGE, false);
+  }
+}
+void written_to(struct context *x, const struct surface *s, u32 z, u32 level) {
+  u64 from, to;
+  if (!stretch(s, z, level, &from, &to)) return;
   pthread_mutex_lock(&caches);
   for (u32 i = 0; i < x->written_n; i++)
     if (x->written[i].from == from && x->written[i].to == to) {
@@ -321,7 +336,8 @@ enum result render_command(struct card *c, const struct job *j, const u32 *words
     w = whole;
   }
   if (!walker && !draws) {
-    if (op == OP_WMHZ && (on(w, WMHZ_DepthBufferClearEnable) || on(w, WMHZ_StencilBufferClearEnable))) {
+    if (op == OP_WMHZ && (on(w, WMHZ_DepthBufferClearEnable) || on(w, WMHZ_StencilBufferClearEnable) || on(w, WMHZ_DepthBufferResolveEnable) ||
+                          on(w, WMHZ_DepthBufferPartialResolveEnable) || on(w, WMHZ_StencilBufferResolveEnable))) {
       keep(x, w, n);
       return pool_start(r->pool, x, clear_run, NULL);
     }

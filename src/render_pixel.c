@@ -144,6 +144,9 @@ bool pixel_state(struct worker *w, struct draw *d) {
   d->computes_depth = d->shades && get(extra, PSX_PixelShaderComputedDepthMode) != 0;
   d->computes_stencil = d->shades && on(extra, PSX_PixelShaderComputesStencil);
   d->fast_clear = d->shades && on(ps, PS_RenderTargetFastClearEnable);
+  // (1 and 3; 2 goes with a fast clear. Its shader's color is nobody's.)
+  const u32 resolve = (u32)get(ps, PS_RenderTargetResolveType);
+  d->resolves = d->shades && !d->fast_clear && (resolve == 1 || resolve == 3);
   // A shader may be ready for coarse pixels without there being any: anv's all are. How large they are is in memory (3DSTATE_CPS_POINTERS).
   d->coarse = d->shades && on(extra, PSX_PixelShaderIsPerCoarsePixel);
   enum { OP_CPS = 0x7822 };
@@ -553,6 +556,10 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
             z = surface->first_layer + s->p->layer;
   if (s->p->layer >= (surface->type == TYPE_3D ? minified(surface->depth, level) : surface->layers)) return true;
   if (!d->fast_clear && b->mask == 0) return true;
+  if (d->resolves) {
+    if (read_once(w, surface, z, level)) surface_resolved(w, surface, z, level);
+    return !w->reach.faulted;
+  }
   written_to_once(w, surface, z, level);
   for (u32 i = 0; i < lanes && first + i < LANES; i++) {
     const u32 lane = first + i, mask = s->left[lane];
@@ -771,6 +778,10 @@ void clear_run(struct worker *w, void *arg) {
   d->x = x;
   d->state = &x->state;
   depth_state(d);
+  if (d->depth.there && (on(p, WMHZ_DepthBufferResolveEnable) || on(p, WMHZ_DepthBufferPartialResolveEnable)))
+    surface_resolved(w, &d->depth.s, d->depth.s.first_layer, d->depth.s.first_level);
+  if (d->stencil.there && on(p, WMHZ_StencilBufferResolveEnable))
+    surface_resolved(w, &d->stencil.s, d->stencil.s.first_layer, d->stencil.s.first_level);
   const u32 x0 = (u32)get(p, WMHZ_ClearRectangleXMin), y0 = (u32)get(p, WMHZ_ClearRectangleYMin), x1 = (u32)get(p, WMHZ_ClearRectangleXMax),
             y1 = (u32)get(p, WMHZ_ClearRectangleYMax);
   if ((1u << get(p, WMHZ_NumberOfMultisamples)) != (1u << get(packet(&x->state, OP_MS), MS_NumberOfMultisamples)))

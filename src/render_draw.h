@@ -111,7 +111,7 @@ struct draw {
   u8 spots[SAMPLES][2];
   /** Barycentric coordinates threads get: bits as the state has them. */
   u32 barycentrics;
-  bool per_sample, coarse, kills, computes_depth, computes_stencil, writes_targets, fast_clear, tests_first, coverage_to_alpha;
+  bool per_sample, coarse, kills, computes_depth, computes_stencil, writes_targets, fast_clear, resolves, tests_first, coverage_to_alpha;
   struct {
     bool there, test, write;
     u32 function;
