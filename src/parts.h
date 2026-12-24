@@ -67,11 +67,11 @@ void engines_new(struct card *c);
 void engines_reset(struct card *c);
 /** Loads a context by its descriptor (LRC_DESC, whose bits 31:12 are its GGTT address), and goes on where it was. */
 void engine_run(struct card *c, enum engine e, u64 descriptor);
-/** The tail in its context's image may have moved. */
+/** The tail in its context's image may have moved. (An engine whose ring is empty has saved its context, and hasn't got it any more: engine_run() then.) */
 void engine_look(struct card *c, enum engine e);
 /** Has it save its context and stop, as soon as it can: guc_off() comes then. */
 void engine_take_off(struct card *c, enum engine e);
-/** Now, whatever it does (a reset of the engine): nothing is saved. */
+/** Now, whatever it does (a reset of the engine): nothing is saved, and its registers (RING_...) are as at first: GuC sets those in its list again. */
 void engine_kill(struct card *c, enum engine e);
 /** Descriptor of what runs there; 0: nothing. */
 u64 engine_running(struct card *c, enum engine e);
@@ -100,7 +100,11 @@ void render_reset(struct card *c);
 /** A command of client 3 (3D and compute), PIPE_CONTROL aside, whose cache bits only are told here. A draw is worked on for some ms at a time. */
 enum result render_command(struct card *c, const struct job *j, const u32 *words, u32 n);
 void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1);
-/** A context's own state, which is saved with it: so many bytes of its image, in whatever form render.c likes. */
+/**
+ * A context's own state, which is saved with it: so many bytes of its image (7040 at the most), in whatever form render.c likes. Of registers
+ * the context has (engines_image.c lists them: the counts of the pipeline, 3DPRIM_..., SO_...) engines.c sees to. A context that says it
+ * restores nothing (a first one) isn't loaded: the engine goes on with what the one before left, as the card does.
+ */
 extern const u32 RENDER_STATE_BYTES;
 void render_save(struct card *c, enum engine e, void *to);
 void render_load(struct card *c, enum engine e, const void *from);
