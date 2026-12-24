@@ -874,24 +874,27 @@ INLINE uints only_those(uints at, u32 lanes) {
   const uints first = (uints)_mm256_permutevar8x32_epi32((__m256i)at, (__m256i)whole_all(__builtin_ctz(lanes)));
   return (uints)choose_whole(mask_of(lanes), (ints)at, (ints)first);
 }
+/** Eight numbers, in memory: the compiler would rather take them out of the vector one by one, which is slower. */
+#define IN_MEMORY(name, v)                                 \
+  u32 name[8] __attribute__((aligned(32)));                \
+  _mm256_store_si256((__m256i *)(void *)name, (__m256i)v); \
+  __asm__("" : "+m"(name))
 /** Four bytes for each lane. (Quicker than the CPU's own gathering.) */
 INLINE uints words_at(const u8 *base, uints at) {
-  u64 two[4];
-  _mm256_storeu_si256((__m256i *)(void *)two, (__m256i)at);
-  __m128i a = _mm_loadu_si32(base + (u32)two[0]), b = _mm_loadu_si32(base + (u32)two[2]);
-  a = _mm_insert_epi32(a, *(const int *)(const void *)(base + (two[0] >> 32)), 1);
-  a = _mm_insert_epi32(a, *(const int *)(const void *)(base + (u32)two[1]), 2);
-  a = _mm_insert_epi32(a, *(const int *)(const void *)(base + (two[1] >> 32)), 3);
-  b = _mm_insert_epi32(b, *(const int *)(const void *)(base + (two[2] >> 32)), 1);
-  b = _mm_insert_epi32(b, *(const int *)(const void *)(base + (u32)two[3]), 2);
-  b = _mm_insert_epi32(b, *(const int *)(const void *)(base + (two[3] >> 32)), 3);
+  IN_MEMORY(o, at);
+  __m128i a = _mm_loadu_si32(base + o[0]), b = _mm_loadu_si32(base + o[4]);
+  a = _mm_insert_epi32(a, *(const int *)(const void *)(base + o[1]), 1);
+  a = _mm_insert_epi32(a, *(const int *)(const void *)(base + o[2]), 2);
+  a = _mm_insert_epi32(a, *(const int *)(const void *)(base + o[3]), 3);
+  b = _mm_insert_epi32(b, *(const int *)(const void *)(base + o[5]), 1);
+  b = _mm_insert_epi32(b, *(const int *)(const void *)(base + o[6]), 2);
+  b = _mm_insert_epi32(b, *(const int *)(const void *)(base + o[7]), 3);
   return (uints)_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1);
 }
 INLINE __m128i pair_at(const u8 *a, const u8 *b) { return (__m128i)_mm_loadh_pi((__m128)_mm_loadu_si64(a), (const __m64 *)(const void *)b); }
 /** Eight texels of eight bytes: the first four, and the others. */
 INLINE void longs_at(const u8 *base, uints at, __m256i *a, __m256i *b) {
-  u32 o[8];
-  _mm256_storeu_si256((__m256i *)(void *)o, (__m256i)at);
+  IN_MEMORY(o, at);
   // (0, 1, 4, 5 and 2, 3, 6, 7: as both who use them want it.)
   *a = _mm256_inserti128_si256(_mm256_castsi128_si256(pair_at(base + o[0], base + o[1])), pair_at(base + o[4], base + o[5]), 1);
   *b = _mm256_inserti128_si256(_mm256_castsi128_si256(pair_at(base + o[2], base + o[3])), pair_at(base + o[6], base + o[7]), 1);
@@ -901,8 +904,7 @@ INLINE void raw_at(const struct plan *p, const u8 *base, uints at, enum reading 
   if (how == EIGHTS || (how == UP_TO_4 && p->bytes == 4)) w[0] = words_at(base, at);
   else if (how == UP_TO_4) w[0] = (uints)_mm256_srlv_epi32((__m256i)words_at(base, at & ~3u), (__m256i)((at & 3) << 3));
   else if (how == OF_16) {
-    u32 o[8];
-    _mm256_storeu_si256((__m256i *)(void *)o, (__m256i)at);
+    IN_MEMORY(o, at);
     const u8 *to[8];
     for (u32 l = 0; l < 8; l++) to[l] = base + o[l];
     turned(to, w);
@@ -943,9 +945,8 @@ INLINE void as_they_are(const struct plan *p, const u8 *base, uints at, enum rea
 /** Texels of blocks: where theirs are, and which of a block's they are. */
 INLINE void blocks_at(const struct plan *p, const u8 *base, uints at, ints which, floats t[4]) {
   __m128 one[8];
-  u32 o[8], i[8];
-  _mm256_storeu_si256((__m256i *)(void *)o, (__m256i)at);
-  _mm256_storeu_si256((__m256i *)(void *)i, (__m256i)which);
+  IN_MEMORY(o, at);
+  IN_MEMORY(i, which);
   // (Copied, as the next one's block may take the place of this one's.)
   u32 last = o[0];
   const union texel *block = block_texels(p, base + last);
