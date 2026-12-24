@@ -16,14 +16,14 @@ void reach_new(struct reach *r, struct card *c, const struct job *j) {
 }
 static u8 *look(struct reach *r, u64 va, bool write) {
   u64 left;
-  const u64 start = va & ~(u64)(PAGE - 1);
-  u8 *p = space_at(r->c, &r->space, start, &left, NULL, write, r->who);
+  // (By the address itself: what's compressed is noted of 256 bytes, of which it's sure that they were written, not of the page's first ones.)
+  u8 *p = space_at(r->c, &r->space, va, &left, NULL, write, r->who);
   if (p == NULL) return NULL;
   const u64 page = (va & 0xffffffffffffull) / PAGE;
   const u32 i = (u32)(page ^ page >> 8) % REACH;
   r->seen[write][i].page = page + 1;
-  r->seen[write][i].at = p;
-  return p + va % PAGE;
+  r->seen[write][i].at = p - va % PAGE;
+  return p;
 }
 u8 *reach_page(struct reach *r, u64 va, bool write) {
   if (r->faulted) return NULL;
