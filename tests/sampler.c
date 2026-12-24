@@ -136,6 +136,7 @@ static void put_picture(const struct picture *p) {
   }
   put(w, SS_SurfaceArray, p->array);
   put(w, SS_NumberOfMultisamples, log2_of(p->samples));
+  put(w, SS_AuxiliarySurfaceMode, p->samples > 1 && !p->interleaved ? 2 : 0);
   put(w, SS_MultisampledSurfaceStorageFormat, p->interleaved);
   put(w, SS_MinimumArrayElement, p->first_layer);
   put(w, SS_SurfaceMinLOD, p->first_level);
@@ -572,6 +573,7 @@ static void speed(const char *only, bool timed) {
       {"3D RGBA8 linear", 199, TYPE_3D, TILE64, 64, 1, 1, 1, 0, 0, 24, 1.3f, 0.3f, 0.1f},
       {"gather4 R8", 320, TYPE_2D, TILE4, 1024, 1, 1, 1, 0, 2, 8, 1, 0, 0},
       {"size", 132, TYPE_2D, TILE4, 1024, 1, 0, 0, 0, 0, 10, 1, 0, 0},
+      {"planes of samples", 192, TYPE_2D, TILE64, 512, 1, 0, 0, 0, 0, 29, 1, 0, 0},
       {"fetch 4 samples RGBA8", 192, TYPE_2D, TILE64, 512, 1, 0, 0, 0, 0, 28, 1, 0, 0},
       {"fetch RGBA32F", 0, TYPE_2D, TILE4, 512, 1, 0, 0, 0, 0, 26, 1, 0, 0},
       {"fetch RGBA16F", 132, TYPE_2D, TILE4, 1024, 1, 0, 0, 0, 0, 26, 1, 0, 0},
@@ -586,7 +588,7 @@ static void speed(const char *only, bool timed) {
   for (u32 i = 0; i < COUNT(ALL); i++) {
     if (only != NULL && strncmp(ALL[i].name, only, strlen(only)) != 0) continue;
     struct picture p = {.type = ALL[i].type, .tile = ALL[i].tile, .format = ALL[i].format, .width = ALL[i].size, .height = ALL[i].size, .levels = ALL[i].levels,
-                        .samples = ALL[i].message == 28 ? 4 : 1, .tail = 15, .halign = 1, .valign = 1, .select = {4, 5, 6, 7}, .base = TEXELS};
+                        .samples = ALL[i].message == 28 || ALL[i].message == 29 ? 4 : 1, .tail = 15, .halign = 1, .valign = 1, .select = {4, 5, 6, 7}, .base = TEXELS};
     p.depth = p.type == TYPE_3D ? 64 : 1;
     if (p.type == TYPE_BUFFER) p.height = 1;
     lay(&p);
