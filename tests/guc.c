@@ -20,6 +20,10 @@
 
 static struct card card;
 static struct card *const c = &card;
+/** Its own code runs (--ucode): what it answers is Intel's doing then, and nothing is said of what's wrong. */
+static bool own;
+/** What's answered here, and by its own code, where that's something else. */
+static u32 either(u32 here, u32 its) { return own ? its : here; }
 static char said[] = "tmp/guc-said.txt";
 
 /** Whether that was said since the last time this was asked; what was said is forgotten. */
@@ -40,7 +44,7 @@ static bool was_said(const char *words) {
   return is;
 }
 #define nothing_said() check(!was_said(NULL), "something was said")
-#define says(words) check(was_said(words), "it isn't said: %s", words)
+#define says(words) check(was_said(own ? "" : words), "it isn't said: %s", words)
 
 // ------------------------------------------------------------- its memory
 
@@ -59,6 +63,13 @@ static void turns(u32 ms) {
   const u64 until = now_ns(c) + ms * MS;
   for (u32 n = 0; n < 100 || now_ns(c) < until; n++)
     if (card_turn(c) > 0) usleep(5);
+}
+/** Until the engine has the context at that address of the GGTT (0: none), so many ms at most. */
+static bool gets(enum engine e, u32 lrc, u32 ms) {
+  const u64 until = now_ns(c) + ms * MS;
+  while (((u32)engine_running(c, e) & 0xfffff000u) != lrc && now_ns(c) < until)
+    if (card_turn(c) > 0) usleep(5);
+  return ((u32)engine_running(c, e) & 0xfffff000u) == lrc;
 }
 /** Until the word at that address is v, a second at most. */
 static bool becomes(u32 at, u32 v) {
@@ -419,6 +430,8 @@ static void push(struct context *x, const u32 *w, u32 n) {
 }
 #define PUSH(x, ...) push(x, (const u32[]){__VA_ARGS__}, COUNT(((const u32[]){__VA_ARGS__})))
 
+/** What policies (100b) are answered: its own code says how many it took. */
+static u32 took(u32 n) { return either(0xf0000000, 0xf0000000 | n); }
 static void contexts(void) {
   u32 w[4];
   struct context x = new_context(5);
@@ -426,18 +439,21 @@ static void contexts(void) {
   // Registering: what's wrong in which word.
   check((REQUEST(0x4502, 1, 70000, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == 0x61, "context 70000 is taken");
   says("word 2 is context 70000");
-  check((REQUEST(0x4502, 1, 5, 3, 4, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == 0x64, "logical engine 2 is taken");
+  check((REQUEST(0x4502, 1, 5, 3, 4, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == either(0x64, 0x62), "logical engine 2 is taken");
   says("has none of them");
-  check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor & ~0x18u, 0) & 0xffff) == 0x104, "a descriptor that "
-        "isn't 64-bit is taken");
+  // (Its own code doesn't look: the engine would have to.)
+  if (!own)
+    check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor & ~0x18u, 0) & 0xffff) == 0x104, "a descriptor that "
+          "isn't 64-bit is taken");
   says("4:3 are 3");
-  check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor) & 0xffff) == 0x60, "11 words are taken");
+  // (Its own code takes 11 words, too; and it answers policies with how many it knew.)
+  if (!own) check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor) & 0xffff) == 0x60, "11 words are taken");
   check(REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 5 isn't registered");
   check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == 0x101, "context 5 is registered twice");
   was_said("");
-  check((REQUEST(0x100b, 5, 0x20030001, 2, 0x20990001, 0) & 0xffff) == 0x105, "an unknown policy is taken");
+  check((REQUEST(0x100b, 5, 0x20030001, 2, 0x20990001, 0) & 0xffff) == either(0x105, 1), "an unknown policy is taken");
   says("word 4's key is 2099");
-  check(REQUEST(0x100b, 5, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 20000) == 0xf0000000, "policies aren't taken");
+  check(REQUEST(0x100b, 5, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 20000) == took(3), "policies aren't taken");
 
   // Its first work comes with its scheduling switched on, and more by SCHED_CONTEXT.
   PUSH(&x, 0x10400002, out, 0, 1);
@@ -447,7 +463,7 @@ static void contexts(void) {
   PUSH(&x, 0x10400002, out, 0, 2);
   TELL(2, 0x1000, 5);
   check(becomes(out, 2), "its second work isn't done");
-  check((REQUEST(0x4503, 5) & 0xffff) == 0x62, "it's deregistered while it's on");
+  check((REQUEST(0x4503, 5) & 0xffff) == either(0x62, 0x104), "it's deregistered while it's on");
   says("while its scheduling is on");
   TELL(2, 0x1001, 5, 0);
   check(hear(0x1002, 0, w, 3, 1000) && w[1] == 5 && w[2] == 0, "it isn't switched off");
@@ -456,16 +472,21 @@ static void contexts(void) {
   nothing_said();
   check((REQUEST(0x1000, 5) & 0xffff) == 0x100, "work for a context that's gone is taken");
   says("which isn't registered");
+}
 
+/** An engine that's hung is reset. */
+static void hangs(void) {
+  u32 w[4];
+  const u32 out = take(PAGE);
   // One that doesn't let go of the engine: a batch that jumps to itself, with arbitration off; and one of a higher
   // priority that wants it. GuC resets the engine after the first's preemption's timeout, and says so.
   struct context y = new_context(6), z = new_context(7);
   const u32 loop = take(PAGE);
   at32(loop)[0] = 0x18800001, at32(loop)[1] = loop, at32(loop)[2] = 0;
   check(REQUEST(0x4502, 1, 6, 3, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context 6 isn't registered");
-  check(REQUEST(0x100b, 6, 0x20030001, 2, 0x20020001, 20000) == 0xf0000000, "context 6's policies aren't taken");
+  check(REQUEST(0x100b, 6, 0x20030001, 2, 0x20020001, 20000) == took(2), "context 6's policies aren't taken");
   check(REQUEST(0x4502, 1, 7, 3, 1, 0, 0, 0, 0, 0, z.descriptor, 0) == 0xf0000000, "context 7 isn't registered");
-  check(REQUEST(0x100b, 7, 0x20030001, 0) == 0xf0000000, "context 7's policies aren't taken");
+  check(REQUEST(0x100b, 7, 0x20030001, 0) == took(1), "context 7's policies aren't taken");
   PUSH(&y, 0x04000000, 0x18800001, loop, 0);
   TELL(2, 0x1001, 6, 1);
   check(hear(0x1002, 0, w, 3, 1000) && w[1] == 6, "context 6 isn't switched on");
@@ -524,7 +545,7 @@ static void time_slices(void) {
   check(REQUEST(0x4502, 1, 10, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 10 isn't registered");
   check(REQUEST(0x4502, 1, 11, 3, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context 11 isn't registered");
   for (u32 id = 10; id <= 11; id++)
-    check(REQUEST(0x100b, id, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 100000) == 0xf0000000, "no policies");
+    check(REQUEST(0x100b, id, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 100000) == took(3), "no policies");
   // (MI_ARB_CHECK in the loop is where it may be taken off.)
   at32(loop)[0] = 0x02800000, at32(loop)[1] = 0x18800001, at32(loop)[2] = loop, at32(loop)[3] = 0;
   PUSH(&x, 0x18800001, loop, 0);
@@ -534,12 +555,11 @@ static void time_slices(void) {
   TELL(2, 0x1001, 11, 1);
   check(hear(0x1002, 0, w, 3, 1000) && w[1] == 11, "context 11 isn't switched on");
   check(becomes(out, 11), "context 11 doesn't get its turn");
-  check(engine_running(c, BCS0) == x.descriptor, "context 10 doesn't get the engine back: %llx",
-        (unsigned long long)engine_running(c, BCS0));
+  check(gets(BCS0, x.page, 20), "context 10 doesn't get the engine back: %llx", (unsigned long long)engine_running(c, BCS0));
   // Switched off, it's taken off: then it's done (1002 0).
   TELL(2, 0x1001, 10, 0);
   check(hear(0x1002, 0, w, 3, 1000) && w[1] == 10 && w[2] == 0, "context 10 isn't switched off");
-  check(engine_running(c, BCS0) == 0, "bcs0 still has a context");
+  check(gets(BCS0, 0, 0), "bcs0 still has a context");
   was_said("");
 }
 
@@ -680,8 +700,8 @@ int main(int argc, char **argv) {
   if (freopen(said, "w", stderr) == NULL) return 1;
   setvbuf(stderr, NULL, _IONBF, 0);
   c->o.verbose = true;
-  const bool own = argc > 2 && strcmp(argv[2], "--ucode") == 0;
-  c->o.ucode = c->o.guc_log = own;
+  const bool code = argc > 2 && strcmp(argv[2], "--ucode") == 0;
+  c->o.ucode = c->o.guc_log = code;
   card_new(c);
   // Forcewake: all of it, for the registers GuC has once it runs.
   static const u32 domains[] = {0xa188, 0xa278, 0x38a188};
@@ -690,8 +710,13 @@ int main(int argc, char **argv) {
   // Engines as Linux has them before GuC: a copy engine's RING_MODE.
   poke(c, 0x2229c, 8);
   make_firmware(argc > 1 ? argv[1] : NULL);
-  if (own) {
+  if (code) {
     own_code();
+    own = true;
+    c->o.guc_log = false;
+    registers();
+    contexts();
+    time_slices();
     if (checks_failed == 0) printf("GuC's own code runs as it should\n");
     return checks_failed != 0;
   }
@@ -700,6 +725,7 @@ int main(int argc, char **argv) {
   messages();
   slpc();
   contexts();
+  hangs();
   page_faults();
   time_slices();
   parallel();

@@ -15,9 +15,11 @@
 // GET_HWCONFIG is answered by guc_ask.c. The host's
 // interrupt is line 12, its cause c590's bit 0; it interrupts the host by
 // 190000: the reasons, its class from bit 16 on, its instance from bit 20 on.
+// What else interrupts it, its timer for one, does so by a tree like the
+// host's (guc_irq.c), and engines' reports by line 17.
 //
 // Only that file is run (guc.c knows it by its hash). It's a beginning. Registers the card knows are the card's; any other holds
-// what was written. No engine's interrupt gets to it, nor a timer's.
+// what was written.
 #include "guc.h"
 #include "xtensa.h"
 #include <stdio.h>
@@ -40,6 +42,11 @@ static const struct {
   u8 class;
   u32 count, port;
 } QUEUES[5] = {{0, 0xc5c0, 0xc5b0}, {3, 0xc5c4, 0xc5b4}, {1, 0xc5c8, 0xc5b8}, {2, 0xc5cc, 0xc5bc}, {5, 0xc5e4, 0xc5e0}};
+/**
+ * Its timer: a174 is how long from now on, in ticks of 19.2 MHz, times two, and bit 0; then there is an interrupt (ARAT). 0 stops it. So it is
+ * 38400 | 1 for a time slice of 1 ms. (It writes 0 to a170 before each: what that is, is not known.)
+ */
+enum { TIMER = 0xa174, TIMER_MASK = 0xa168, ARAT = BIT(9), BANK_LINE = 22 };
 enum { QUEUED = 128, ENGINES_LINE = 17, ENGINES_CAUSE = 0xc5f0, NO_CONTEXT = 0xffff };
 struct ucode {
   struct uc *u;
@@ -53,6 +60,7 @@ struct ucode {
   u32 log, told;
   /** What the engines of a class have to tell it, by enum engine_class' place in QUEUES. */
   struct queue { u32 words[QUEUED]; u32 first, n; } from[5];
+  struct guc_irq irq;
 };
 
 /** As the card has it: its own registers and its GT's are at the GT's place. */
@@ -60,6 +68,20 @@ static u32 bar(const struct uc *u, u32 at) {
   // (VF_SW_FLAG: both have theirs at the main GT's place.)
   if (at >= 0x190240 && at < 0x190250) return u->sw_flag + at - 0x190240;
   return at < 0x40000 ? u->base + at : at;
+}
+
+static void lines(struct ucode *k) {
+  for (u32 bank = 0; bank < 2; bank++) xt_interrupt(k->x, BANK_LINE + bank, k->irq.set[bank] != 0);
+}
+static void timer_over(struct card *c, void *arg) {
+  struct ucode *k = arg;
+  if (!k->runs || (peek(c, k->u->base + TIMER_MASK) & ARAT)) return;
+  guc_irq_raise(&k->irq, GUC_FROM_GTPM, ARAT);
+  lines(k);
+}
+static void timer_set(struct ucode *k, u32 v) {
+  never(k->u->c, timer_over, k);
+  if (v & 1) later(k->u->c, (u64)(v >> 1) * 625 / 12, timer_over, k);
 }
 
 static u32 queue_take(struct ucode *k, u32 i) {
@@ -93,6 +115,7 @@ static u32 register_read_(struct ucode *k, u32 at) {
     if (at == QUEUES[q].count) return k->from[q].n / 2;
     if (at == QUEUES[q].port) return queue_take(k, q);
   }
+  if (guc_irq_has(at)) return guc_irq_read(&k->irq, at);
   if (at == ENGINES_CAUSE) {
     u32 v = k->others[at / 4];
     k->others[at / 4] = 0;
@@ -128,6 +151,11 @@ static void register_write(struct ucode *k, u32 at, u32 v) {
   if (at == 0x2550 && !uc_first_go) uc_first_go = now_ns(k->u->c);
   struct uc *u = k->u;
   struct card *c = u->c;
+  if (guc_irq_has(at)) {
+    guc_irq_write(&k->irq, at, v);
+    return lines(k);
+  }
+  if (at == TIMER) timer_set(k, v);
   if (at == CAUSE) {
     // What's written as 1 is taken back.
     k->others[at / 4] &= ~v;
@@ -288,6 +316,8 @@ void ucode_start(struct uc *u) {
   k->x->done = 0;
   k->others[WHY / 4] = 1;
   memset(k->from, 0, sizeof k->from);
+  guc_irq_reset(&k->irq);
+  timer_set(k, 0);
   const u32 log = uc_get(u, 0xc184); // GUC_CTL_LOG_PARAMS
   k->log = log & 1 ? log & 0xfffff000 : 0, k->told = 0;
   k->others[0xc008 / 4] = u->header[31] >> 16;
@@ -298,7 +328,10 @@ void ucode_start(struct uc *u) {
   k->others[0x12001c / 4] = revision & 0xff;
   k->runs = true;
 }
-void ucode_reset(struct uc *u) { u->ucode->runs = false; }
+void ucode_reset(struct uc *u) {
+  u->ucode->runs = false;
+  timer_set(u->ucode, 0);
+}
 void ucode_rung(struct uc *u) {
   struct ucode *k = u->ucode;
   if (!k->runs) return;

@@ -678,7 +678,7 @@ static void own_code(void) {
 
 
 #include "../src/xtensa.h"
-struct ucode { struct uc *u; struct xt *x; u8 *wopcm; u32 wopcm_bytes; u32 *others; };
+struct ucode { struct uc *u; struct xt *x; u8 *wopcm; u32 wopcm_bytes; u32 *others; bool runs; u32 log, told; struct queue { u32 words[128]; u32 first, n; } from[5]; struct guc_irq irq; };
 static struct ucode *K(void) { return uc_of(c, 0)->ucode; }
 static void set(u32 at, u32 v) { K()->others[at / 4] = v; }
 static struct context a1, a2; static u32 o;
@@ -697,6 +697,85 @@ static void fresh(void) {
   TELL(1, 0x1001, 5, 1);
   if (!becomes(o, 1)) printf("the first didn't run\n");
 }
+
+// ---- scenarios: `ucprobe -s STEP,STEP,...`, each argument from a fresh start; see step()
+static void fresh_bare(void) {
+  struct load l = right(); l.params[3] = getenv("UC_LOG") ? 3 : 0x40;
+  const u32 s = load(l); if (s != 0x8002f034) printf("status %08x\n", s);
+  rings = take(0x22000);
+  const u32 cf[][3] = {{0x903, 2, rings}, {0x902, 2, rings + 0x1000}, {0x904, 1, TO_WORDS * 4}, {0x906, 2, rings + 0x800}, {0x905, 2, rings + 0x2000}, {0x907, 1, FROM_WORDS * 4}};
+  for (u32 i = 0; i < 6; i++) if (asks(0x508, cf[i][0] << 16 | cf[i][1], cf[i][2], 0) != 0xf0000001) printf("key %x\n", cf[i][0]);
+  if (asks(0x4509, 1, 0, 0) != 0xf0000000) printf("no rings\n");
+}
+static struct context many[64];
+static u32 out_at;
+static double at_ms(void) { return (double)now_ns(c) / 1e6; }
+static void heard(void) {
+  u32 *d = from_desc();
+  while (d[0] != d[1]) {
+    const u32 head = d[0], header = from_guc()[head], n = header & 0xff;
+    printf("  %9.3f G2H", at_ms()); fprintf(stderr, "G2H %.6f", at_ms() / 1e3);
+    for (u32 i = 0; i <= n; i++) { printf(" %08x", from_guc()[(head + i) % FROM_WORDS]); fprintf(stderr, " %08x", from_guc()[(head + i) % FROM_WORDS]); }
+    printf("\n"); fprintf(stderr, "\n");
+    d[0] = (head + 1 + n) % FROM_WORDS;
+  }
+}
+static void spend(double ms) {
+  const u64 until = now_ns(c) + (u64)(ms * 1e6);
+  u64 was[ENGINES]; for (u32 i = 0; i < ENGINES; i++) was[i] = engine_running(c, i);
+  do {
+    if (card_turn(c) > 0) usleep(5);
+    heard();
+    for (u32 i = 0; i < ENGINES; i++) if (engine_running(c, i) != was[i]) {
+      was[i] = engine_running(c, i);
+      if (!getenv("UC_QUIET")) printf("  %9.3f %s has %llx (context %u)\n", at_ms(), ENGINE[i].name, (unsigned long long)was[i], (u32)(was[i] >> 39) & 0xffff);
+    }
+  } while (now_ns(c) < until);
+}
+static void step(const char *w) {
+  u32 a = 0, b = 0, d = 0, e = 0; float ms; u32 l;
+  if (sscanf(w, "reg:%u:%x", &a, &b) >= 1 && strncmp(w, "reg:", 4) == 0) {
+    many[a] = engine_context(a, b == 8 ? 0x3ee000 : 0x22000);
+    TELL(0, 0x4502, 1, a, 3, b == 8 ? 2 : 1, 0, 0, 0, 0, 0, many[a].descriptor, 0);
+  } else if (sscanf(w, "rcs:%u", &a) == 1) {
+    many[a] = engine_context(a, 0x2000);
+    TELL(0, 0x4502, 1, a, 0, 1, 0, 0, 0, 0, 0, many[a].descriptor, 0);
+  } else if (sscanf(w, "vm:%u", &a) == 1) { // an address space with nothing in it
+    const u32 top = take(PAGE); many[a] = engine_context(a, 0x22000); many[a].descriptor |= 0x100;
+    at32(many[a].page + PAGE)[0x33] = top | 0x1b, at32(many[a].page + PAGE)[0x2f] = 42;
+    TELL(0, 0x4502, 1, a, 3, 1, 0, 0, 0, 0, 0, many[a].descriptor, 0);
+  } else if (sscanf(w, "bad:%u", &a) == 1) { PUSH(&many[a], 0x10000002, 0x12345000, 0x7f, 1); }
+  else if (sscanf(w, "pol:%u:%u:%u:%u", &a, &b, &d, &e) == 4) TELL(0, 0x100b, a, 0x20030001, e, 0x20010001, b, 0x20020001, d);
+  else if (sscanf(w, "loop:%u:%u", &a, &b) == 2) { // b: with a point where it may be taken off
+    const u32 loop = take(PAGE); u32 *m = at32(loop);
+    if (b) m[0] = 0x02800000, m[1] = 0x18800001, m[2] = loop, m[3] = 0; else m[0] = 0x18800001, m[1] = loop, m[2] = 0;
+    if (b) PUSH(&many[a], 0x18800001, loop, 0); else PUSH(&many[a], 0x04000000, 0x18800001, loop, 0);
+  } else if (sscanf(w, "junk:%u", &a) == 1) PUSH(&many[a], 0x7fffffff, 0);
+  else if (sscanf(w, "store:%u:%x", &a, &b) == 2) PUSH(&many[a], 0x10400002, out_at + a * 4, 0, b);
+  else if (sscanf(w, "on:%u", &a) == 1) TELL(2, 0x1001, a, 1);
+  else if (sscanf(w, "off:%u", &a) == 1) TELL(2, 0x1001, a, 0);
+  else if (sscanf(w, "go:%u", &a) == 1) TELL(2, 0x1000, a);
+  else if (sscanf(w, "dereg:%u", &a) == 1) TELL(2, 0x4503, a);
+  else if (sscanf(w, "say:%x:%x:%x:%x", &a, &b, &d, &e) >= 1) { const u32 m[4] = {a, b, d, e}; u32 n = 1; for (const char *p = w + 4; *p; p++) n += *p == ':'; tell(0, m, n); }
+  else if (sscanf(w, "t:%f", &ms) == 1) spend(ms);
+  else if (sscanf(w, "line%u", &l) == 1) { xt_interrupt(K()->x, l, true); spend(0.3); xt_interrupt(K()->x, l, false); }
+  else if (sscanf(w, "irq:%u:%x", &a, &b) == 2) { guc_irq_raise(&K()->irq, a, b); for (u32 k = 0; k < 2; k++) xt_interrupt(K()->x, 22 + k, K()->irq.set[k] != 0); }
+  else if (sscanf(w, "%x=%x", &a, &b) == 2) { set(a, b); }
+  else if (sscanf(w, "out:%u", &a) == 1) printf("  %9.3f out %u is %x\n", at_ms(), a, at32(out_at)[a]);
+  else printf("what is %s?\n", w);
+}
+static void scenario(const char *all) {
+  char copy[2000]; snprintf(copy, sizeof copy, "%s", all);
+  printf("== %s\n", all);
+  fresh_bare(); out_at = take(PAGE); spend(0.5);
+  fprintf(stderr, "TRY %.6f %s\n", at_ms() / 1e3, all);
+  for (char *w = strtok(copy, ","); w != NULL; w = strtok(NULL, ",")) {
+    fprintf(stderr, "STEP %.6f %s\n", at_ms() / 1e3, w);
+    if (getenv("UC_STEPS")) printf("  %9.3f - %s\n", at_ms(), w);
+    step(w); spend(strncmp(w, "t:", 2) == 0 || strchr(w, '=') ? 0 : 0.3);
+  }
+  fprintf(stderr, "END %.6f ran 0\n", at_ms() / 1e3);
+}
 int main(int argc, char **argv) {
   if (freopen(getenv("UC_SAID"), "w", stderr) == NULL) return 1;
   setvbuf(stderr, NULL, _IONBF, 0); setvbuf(stdout, NULL, _IOLBF, 0);
@@ -706,6 +785,7 @@ int main(int argc, char **argv) {
   for (u32 i = 0; i < COUNT(domains); i++) mmio_write(c, domains[i], 0x00010001);
   poke(c, 0x2229c, 8);
   make_firmware("tmp/bmg_guc_70.bin");
+  if (argc > 1 && strcmp(argv[1], "-s") == 0) { for (int i = 2; i < argc; i++) scenario(argv[i]); return 0; }
   const u64 t = now_ns(c);
   fresh();
   printf("fresh takes %.1f ms\n", (double)(now_ns(c) - t) / 1e6);

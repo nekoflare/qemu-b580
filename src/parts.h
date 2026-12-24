@@ -35,6 +35,13 @@ void irq_new(struct card *c);
 void irq_reset(struct card *c);
 /** It has these reasons (GT_RENDER_USER_INTERRUPT...); an MSI comes of it if the enables and masks let it. */
 void irq_raise(struct card *c, enum source from, u32 reasons);
+/** Where a source is among GT_INTR_DW's bits, what its identity says, and which half of which register lets it out. */
+struct irq_place {
+  u8 bank, bit, irq_class, instance;
+  u32 enable;
+  bool upper;
+};
+struct irq_place irq_place(enum source from);
 /** Registers as GuC's own code has them: without what a driver has to see to (forcewake), but they do what they do. */
 u32 reg_of_guc_read(struct card *c, struct reg *r);
 void reg_of_guc_write(struct card *c, struct reg *r, u32 v);

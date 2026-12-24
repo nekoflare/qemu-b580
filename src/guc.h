@@ -10,6 +10,7 @@
 //   guc_slpc.c   SLPC, which sets the GT's clock
 //   guc_log.c    its log and what it captures
 //   guc_sha.c    SHA-256, for the firmware that's known
+//   guc_irq.c    with --ucode: the interrupts it gets
 //   guc_ucode.c  with --ucode: its own code, run by xtensa.c, instead of all but guc.c
 //
 // Linux's xe says how all of it is used (abi/guc_*.h, xe_guc*.c, xe_uc_fw.c,
@@ -288,6 +289,22 @@ void ucode_start(struct uc *u);
 void ucode_reset(struct uc *u);
 /** The host has rung. */
 void ucode_rung(struct uc *u);
+
+// guc_irq.c
+/** Who interrupts it: an engine (enum engine), or the GT's power management, whose timer is GuC's. */
+enum { GUC_FROM_GTPM = ENGINES, GUC_SOURCES };
+struct guc_irq {
+  /** Reasons it hasn't asked for yet. */
+  u16 reasons[GUC_SOURCES];
+  u32 set[2], identity[2], wanted[7];
+};
+void guc_irq_reset(struct guc_irq *q);
+/** Whether that register is one of these (as an offset in its GT). */
+bool guc_irq_has(u32 at);
+u32 guc_irq_read(const struct guc_irq *q, u32 at);
+/** (`set` may be others then: its lines are to follow.) */
+void guc_irq_write(struct guc_irq *q, u32 at, u32 v);
+void guc_irq_raise(struct guc_irq *q, u32 from, u32 reasons);
 
 // guc_sha.c
 void sha256(const void *data, u64 n, u8 out[32]);
