@@ -58,21 +58,27 @@ card. It's not from Intel, and Intel has nothing to do with it.
 
 ## What it does, and what it doesn't
 
-There so far:
+There:
 
 - the function on the bus: configuration space, BARs, the MSI, resets, D3hot
 - video memory, the GGTT, page tables, and TLBs that remember what they weren't
   told to forget
 - the GT's registers: forcewake, steering, fuses, resets, workarounds
 - interrupts
-- the engines: contexts, rings, batches, MI commands, copies and fills, by GuC or by
-  an engine's own ports
 - GuC: its boot ROM, its messages, contexts, its power management
+- the engines: rings, batches, copies and fills, by GuC or by an engine's own ports
+- drawing and computing: vertices, triangles, pixels, textures, depth, blending, and
+  shaders by their machine code, with each instruction's waits looked at
 - the display: what the firmware leaves, planes, modes, a monitor that has an EDID,
   on HDMI or on DisplayPort, whose cable can be pulled
 - the power controller's mailbox, sensors, the flash (to be read)
 
-To come: what's computed and drawn.
+Linux's `xe` starts on it, unmodified: [docs/linux.md](docs/linux.md).
+
+Not there: tessellation, geometry and mesh shaders, ray tracing, coarse and
+conservative rasterization; video (the media engines take contexts, and decode
+nothing); sound by the monitor's cable; performance counters. What's asked for
+and missing is said, as unknown.
 
 What it won't be:
 
