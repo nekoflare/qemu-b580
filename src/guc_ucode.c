@@ -77,6 +77,8 @@ struct ucode {
   u32 log, told;
   /** What the engines of a class have to tell it, by enum engine_class' place in QUEUES. */
   struct queue { u32 words[QUEUED]; u32 first, n; } from[5];
+  /** Contexts that met a catastrophic error and that it hasn't heard of yet (guc_context_error()). */
+  u32 lost[ENGINES], lost_n;
   struct guc_irq irq;
 };
 
@@ -186,9 +188,31 @@ void guc_page_fault_answered(struct card *c, int gt, u32 w0, u32 w1) {
   // It hears that it was, too: for render and compute that's when it takes their fault for done. (That the words are the same is a guess: it
   // looks at bits 4:1 of the first, which are 0 if there's a page now, at the ASID and the engine's class.)
   const u32 w[2] = {w0, w1};
-  // As long as it takes one for unanswered it gives nobody else a turn on the engine. After a "no" the card would have an error of the context's
-  // to tell it (it has a message for the host, 6000): how isn't known. So the context stays, until the host has it switched off.
+  // As long as it takes one for unanswered it gives nobody else a turn on the engine. After a "no" the context's error comes (guc_context_error()).
   if (k != NULL && k->runs) memory_tells(k, ANSWER_QUEUE, w, sizeof w, ANSWERS);
+}
+
+/**
+ * Contexts' catastrophic (CAT) errors, which it tells the host of at once (6000): line 30, c5f4's bit 2. How many there are is in c57c's 1:0, whose
+ * bit 8 says that there are any, and bit 16, which it sets at its start, that it wants to hear. Of each it reads c5d8, the error's type, which is the
+ * host's second word if that has opted in (4001), and then c578, the context's number; after the last it writes 1 to c57c's bit 24.
+ * Linux says that Xe2's cards give a type and that only Intel's own specification has what they mean (bspec 54047, 72187), so here it's Linux's
+ * word for none (XE_GUC_CAT_ERR_TYPE_INVALID). That reading c578 takes one away is a guess: it has read all before it writes c57c.
+ */
+enum { LOST_LINE = 30, LOST_CAUSE = BIT(2), LOST = 0xc57c, LOST_TYPE = 0xc5d8, LOST_CONTEXT = 0xc578, LOST_ANY = BIT(8), LOST_WANTED = BIT(16) };
+static void lost_line(struct ucode *k) { xt_interrupt(k->x, LOST_LINE, k->lost_n != 0 && (k->others[LOST / 4] & LOST_WANTED)); }
+static u32 lost_take(struct ucode *k) {
+  if (k->lost_n == 0) return 0;
+  const u32 v = k->lost[0];
+  memmove(k->lost, k->lost + 1, --k->lost_n * sizeof *k->lost);
+  lost_line(k);
+  return v;
+}
+void guc_context_error(struct card *c, enum engine e, u64 descriptor) {
+  struct ucode *k = uc_of(c, ENGINE[e].domain >= MEDIA)->ucode;
+  if (k == NULL || !k->runs || k->lost_n == COUNT(k->lost)) return;
+  k->lost[k->lost_n++] = number(descriptor);
+  lost_line(k);
 }
 
 static u32 register_is(struct ucode *k, u32 at) {
@@ -205,7 +229,10 @@ static u32 register_is(struct ucode *k, u32 at) {
     for (u32 q = 0; q < COUNT(QUEUES); q++) v |= k->from[q].n != 0 ? BIT(24 + q) : 0;
     return v;
   }
-  if (at == MEMORY_CAUSE) return k->others[at / 4] | (k->others[MEMORY / 4] != 0 ? BIT(13) : 0);
+  if (at == MEMORY_CAUSE) return k->others[at / 4] | (k->others[MEMORY / 4] != 0 ? BIT(13) : 0) | (k->lost_n != 0 ? LOST_CAUSE : 0);
+  if (at == LOST && k->lost_n != 0) return k->others[at / 4] | LOST_ANY | (k->lost_n < 3 ? k->lost_n : 3);
+  if (at == LOST_TYPE && k->lost_n != 0) return 0xdeadbeef;
+  if (at == LOST_CONTEXT && k->lost_n != 0) return lost_take(k);
   if (r == NULL || at == WHY) return k->others[at / 4];
   return reg_of_guc_read(c, r);
 }
@@ -253,6 +280,10 @@ static void register_write(struct ucode *k, u32 at, u32 v) {
     k->others[at / 4] &= ~v;
     xt_interrupt(k->x, MEMORY_LINE, k->others[at / 4] != 0);
     return;
+  }
+  if (at == LOST) {
+    k->others[at / 4] = v & LOST_WANTED;
+    return lost_line(k);
   }
   if (at == TIMER) timer_set(k, v);
   if (at == CAUSE) {
@@ -439,6 +470,7 @@ void ucode_start(struct uc *u) {
   k->x->done = 0;
   k->others[WHY / 4] = 1;
   memset(k->from, 0, sizeof k->from);
+  k->lost_n = 0;
   guc_irq_reset(&k->irq);
   timer_set(k, 0);
   const u32 log = uc_get(u, 0xc184); // GUC_CTL_LOG_PARAMS

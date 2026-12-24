@@ -71,15 +71,16 @@ void engine_fault(struct card *c, enum engine id, u64 va, bool write, const char
   e->faulted = true;
   guc_page_fault(c, id, e->space.asid, va, write);
 }
+/** A catastrophic error: the context is done for, and GuC is told. (RING_RESET_CTL's bit 2: i915's RESET_CTL_CAT_ERROR.) */
+static void lost(struct card *c, struct engine_state *e) {
+  own_set(c, e, 0xd0, own(c, e, 0xd0) | 4);
+  guc_context_error(c, e->id, e->descriptor);
+}
 void engine_fault_over(struct card *c, enum engine id, bool failed) {
   struct engine_state *e = state_of(c, id);
   if (!e->faulted) return;
   e->faulted = false;
-  if (failed) {
-    // RING_RESET_CTL's bit 2: a catastrophic error (i915's RESET_CTL_CAT_ERROR).
-    own_set(c, e, 0xd0, own(c, e, 0xd0) | 4);
-    return;
-  }
+  if (failed) return lost(c, e);
   e->stuck = false;
   engines_wake(c);
 }
@@ -89,6 +90,8 @@ static enum result stands(struct card *c, struct engine_state *e, u64 va, bool w
   e->stuck = true;
   engine_show(c, e);
   if (!e->by_ports) guc_fault(c, e->id, va, write, why);
+  // (What the GGTT doesn't have nobody can put there: that's no page fault. A command it can't carry out only hangs it, as guc_run.c has it.)
+  else if (strstr(why, "command") == NULL && strstr(why, "tail") == NULL) lost(c, e);
   return FAULTED;
 }
 enum result engine_lost(struct card *c, struct engine_state *e, struct place to, bool write, const char *what) {
@@ -563,7 +566,7 @@ u64 engine_running(struct card *c, enum engine id) { return state_of(c, id)->des
 
 /**
  * RING_RESET_CTL, as i915's gen8_engine_reset_prepare() uses it, and GuC's own code: bit 0 asks the engine to get ready for a reset, and bit 1
- * says it is. (Bit 2: it met a catastrophic error, engine_fault_over().)
+ * says it is. (Bit 2: it met a catastrophic error, lost().)
  */
 static u32 reset_asked(struct card *c, struct reg *r, u32 now, u32 old) {
   struct engine_state *e = r->arg;

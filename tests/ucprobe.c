@@ -791,6 +791,12 @@ static void step(const char *w) {
     tell(2, m, n);
   }
   else if (sscanf(w, "rings:%u", &a) == 1) rings_again(a);
+  else if (sscanf(w, "cat:%u:%x:%x", &a, &b, &d) == 3) { // a context's error (c57c, c5d8, c578): B: how it says which, or D
+    const u64 is = many[a].descriptor;
+    const u32 how[] = {(u32)is, (u32)is & ~0xfffu, (u32)is >> 12, (u32)(is >> 32), a, (u32)(is >> 39), (u32)is >> 12 | a << 20, 0};
+    set(0xc578, how[b] | d), set(0xc5d8, 0x12), set(0xc57c, 0x10101), set(0xc5f4, 4);
+    xt_interrupt(K()->x, 30, true); spend(0.3); xt_interrupt(K()->x, 30, false);
+  }
   else if (sscanf(w, "mmio:%x:%x:%x:%x", &a, &b, &d, &e) >= 1) printf("  %9.3f by registers: %08x\n", at_ms(), asks(a, b, d, e));
   else if (sscanf(w, "t:%f", &ms) == 1) spend(ms);
   else if (sscanf(w, "line%u", &l) == 1) { xt_interrupt(K()->x, l, true); spend(0.3); xt_interrupt(K()->x, l, false); }

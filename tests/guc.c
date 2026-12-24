@@ -553,14 +553,14 @@ static void page_faults(void) {
   // As Linux answers for a VM that isn't in fault mode: it failed (bit 1). That's a CAT error then.
   // (As Linux has it: three words.)
   TELL(2, 0x6003, 1 | 2 | 1 << 2 | 1 << 10 | 42 << 12, 3 << 13);
+  check(hear(0x6000, 0, w, 2, 1000) && w[1] == 8, "there's no CAT error");
   if (own) {
-    // How the card tells GuC of a CAT error isn't known: the context stands, and is reset once it's switched off, as Linux does after a while.
+    // Its own code leaves the context there until the host has it switched off, as Linux does then, and resets the engine if it doesn't let go.
     check(REQUEST(0x100b, 8, 0x20020001, 5000) == took(1), "context 8's policy isn't taken");
     TELL(2, 0x1001, 8, 0);
     check(hear(0x1008, 0, w, 2, 1000) && w[1] == 8, "context 8 isn't reset");
     check(hear(0x1002, 0, w, 3, 1000) && w[1] == 8 && w[2] == 0, "context 8 isn't switched off");
-  } else
-    check(hear(0x6000, 0, w, 2, 1000) && w[1] == 8, "there's no CAT error");
+  }
   check(mmio_read(c, 0x2229c) & BIT(3), "RING_MODE isn't kept through the reset: %x", mmio_read(c, 0x2229c));
   was_said("");
 }
@@ -589,6 +589,31 @@ static void faults_mended(void) {
     PUSH(&y, 0x10400002, out, 0, 5);
     TELL(2, 0x1001, id + 10, 1);
     check(becomes(out, 5), "context %u doesn't run after it", id + 10);
+  }
+  was_said("");
+}
+
+/** Two engines at once meet what the GGTT doesn't have, which is no page fault: both contexts' errors are told, with a second word, as asked for. */
+static void errors(void) {
+  static const u32 bases[] = {0x22000, 0x3ee000};
+  struct context x[2];
+  const u32 key = take(PAGE);
+  at32(key)[0] = 0x4001 << 16;
+  u32 w[4], told = 0;
+  check((REQUEST(0x550e, key, 0, 1) >> 28) == 0xf, "the errors' type can't be asked for");
+  for (u32 i = 0; i < 2; i++) {
+    x[i] = engine_context(50 + i, bases[i]);
+    check(REQUEST(0x4502, 1, 50 + i, 3, 1 + i, 0, 0, 0, 0, 0, x[i].descriptor, 0) == 0xf0000000, "context %u isn't registered", 50 + i);
+    PUSH(&x[i], 0x10400002, 0xdead0000, 0, 1);
+  }
+  for (u32 i = 0; i < 2; i++) tell(2, (const u32[]){0x1001, 50 + i, 1}, 3);
+  for (u32 i = 0; i < 2; i++)
+    if (hear(0x6000, 0, w, 3, 1000) && w[2] == 0xdeadbeef && w[1] - 50 < 2) told |= 1 << (w[1] - 50);
+  check(told == 3, "of two contexts' errors %x are told", told);
+  for (u32 i = 0; i < 2; i++) {
+    check(REQUEST(0x100b, 50 + i, 0x20020001, 5000) == took(1), "context %u's policy isn't taken", 50 + i);
+    TELL(2, 0x1001, 50 + i, 0);
+    check(hear(0x1002, 0, w, 3, 1000) && w[1] == 50 + i && w[2] == 0, "context %u isn't switched off", 50 + i);
   }
   was_said("");
 }
@@ -909,6 +934,7 @@ int main(int argc, char **argv) {
     hangs();
     page_faults();
     faults_mended();
+    errors();
     time_slices();
     // (Not parallel(): it takes the context and reads its queue, but loads no copy engine's ports, whatever it waits for. Two video engines it
     // has run at once, under Linux: tests/linux/store.c.)

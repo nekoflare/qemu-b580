@@ -154,8 +154,10 @@ static void hang(struct drm_xe_engine_class_instance e, u32 *batch, u64 batch_at
   snprintf(name, sizeof name, "%s: is given a batch that %s", who, lost ? "writes where nothing is" : "never ends");
   step(queue != 0 && run(queue, batch_at, sync), name);
   const bool gone = sync_wait_for(sync, 20);
-  snprintf(name, sizeof name, "%s: it's given up, after %.2f s", who, now() - began);
-  step(gone, name);
+  const double took = now() - began;
+  snprintf(name, sizeof name, "%s: it's given up%s, after %.2f s", who, lost ? " at once" : "", took);
+  // (What meets nothing GuC tells of, so that's not the job's timeout, less_patience().)
+  step(gone && (!lost || took < 0.5), name);
   snprintf(name, sizeof name, "%s: its queue is banned", who);
   errno = 0;
   step(banned(queue), name);

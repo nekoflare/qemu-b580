@@ -78,6 +78,8 @@ void guc_switched(struct card *c, enum engine e, u64 to, u64 away, bool fresh, u
 void guc_engine_interrupt(struct card *c, enum engine e, u32 reasons);
 /** What an engine that GuC's own code (--ucode) runs read or wrote isn't mapped: a page fault, for which it waits then. */
 void guc_page_fault(struct card *c, enum engine e, u32 asid, u64 va, bool write);
+/** A context met a catastrophic error there (its descriptor): GuC's own code (--ucode) tells the host of it. */
+void guc_context_error(struct card *c, enum engine e, u64 descriptor);
 /** A TLB's invalidation by PVC_GUC_TLB_INV_DESC0 of that GT is done; whether that was GuC's own code's. */
 bool guc_tlb_done(struct card *c, int gt);
 /** By PVC_GUC_TLB_INV_DESC0 and 1 of that GT, GuC's own code answers one, with the host's words (struct xe_guc_pagefault_reply). */
@@ -102,7 +104,7 @@ void engine_take_off(struct card *c, enum engine e);
 void engine_kill(struct card *c, enum engine e);
 /** Whoever carries out a command for an engine met an address that isn't there: GuC hears of it, and the command gives FAULTED then. */
 void engine_fault(struct card *c, enum engine e, u64 va, bool write, const char *why);
-/** Its page fault (guc_page_fault()) was answered: it goes on where it was, or, if there's no such page, doesn't until it's reset. */
+/** Its page fault (guc_page_fault()) was answered: it goes on where it was, or, if there's no such page, has a CAT error. */
 void engine_fault_over(struct card *c, enum engine e, bool failed);
 /** Descriptor of what runs there; 0: nothing. */
 u64 engine_running(struct card *c, enum engine e);
