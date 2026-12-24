@@ -9,6 +9,9 @@
 enum { SPACE = 8 << 20 };
 struct regs {
   struct reg *at[SPACE / 4];
+  /** All there are, for resets. */
+  struct reg **all;
+  u32 n;
 };
 
 /** xe/xe_gt_mcr.c: which registers have copies, and by what they're chosen. */
@@ -65,6 +68,9 @@ struct reg *reg(struct card *c, u32 at, const char *name, u32 value, u32 bits) {
   struct reg *r = calloc(1, sizeof *r);
   *r = (struct reg){.at = at, .name = name, .value = value, .reset = value, .bits = bits,
                     .domain = domain_of(at), .steering = steering_of(at)};
+  if (c->regs->n % 1024 == 0) c->regs->all = realloc(c->regs->all, (c->regs->n + 1024) * sizeof *c->regs->all);
+  if (c->regs->all == NULL) bug("no memory");
+  c->regs->all[c->regs->n++] = r;
   return c->regs->at[at / 4] = r;
 }
 struct reg *reg_find(struct card *c, u32 at) {
@@ -87,16 +93,15 @@ void poke(struct card *c, u32 at, u32 v) {
   r->copies = NULL;
 }
 void regs_reset_of(struct card *c, int gt) {
-  for (u32 i = 0; i < SPACE / 4; i++) {
-    struct reg *r = c->regs->at[i];
-    if (r != NULL && gt_of(r->at) == gt && r->bits != 0 && !r->keeps) poke(c, r->at, r->reset);
+  for (u32 i = 0; i < c->regs->n; i++) {
+    struct reg *r = c->regs->all[i];
+    if (gt_of(r->at) == gt && r->bits != 0 && !r->keeps) poke(c, r->at, r->reset);
   }
 }
 void regs_reset_gt(struct card *c) { regs_reset_of(c, 0); }
 
 void regs_reset(struct card *c) {
-  for (u32 i = 0; i < SPACE / 4; i++)
-    if (c->regs->at[i] != NULL) poke(c, i * 4, c->regs->at[i]->reset);
+  for (u32 i = 0; i < c->regs->n; i++) poke(c, c->regs->all[i]->at, c->regs->all[i]->reset);
 }
 
 static bool reachable(struct card *c, struct reg *r, const char *how) {
