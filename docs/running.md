@@ -41,7 +41,7 @@ With `--gpu` compute and pixel shaders are translated to SPIR-V, and the host's
 GPU runs many of their threads at once, if it has Vulkan 1.3. The rest stays as
 it is: vertices, triangles, tests of depth and stencil, blending, everything
 that's written to targets, and what comes out is the same but for the last bits
-of math functions. Shaders that can't be translated run on the CPU, and so do
+of math functions, and of what a texture's filter rounds. Shaders that can't be translated run on the CPU, and so do
 those that are faster there: that's measured all the time. A thread that meets
 something the GPU can't do stops there, and the CPU goes on with it.
 

@@ -10,11 +10,13 @@
 // a message to the sampler, a loop that's too long for one dispatch) is no
 // special case: the thread stops there, says where, and leaves its registers.
 // A pixel's thread ends so, too: it stops at its message to the render target,
-// which the CPU then carries out as always, with depth and blending.
+// which the CPU then carries out as always, with depth and blending. And one
+// that asks the sampler stops, too: the runtime has a shader of its own do that
+// for all threads, and another module of the program goes on (gpu_ask's `from`).
 //
-// An invocation is a thread of the EU's, with all its lanes. (Code may later
-// have one for each lane: struct gpu_made says how many make a thread. So a
-// thread's things are always found by its number, never by the invocation's.)
+// An invocation is a thread of the EU's, with all its lanes, or one lane of
+// it: struct gpu_made says how many make a thread. A thread's things are always
+// found by its number, never by the invocation's.
 //
 //   - A workgroup is one group of `group` threads, and thread t of group g is
 //     number g * group + t. Threads of no group (pixels', vertices') are
