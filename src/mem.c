@@ -163,12 +163,13 @@ int guest_unmap(struct card *c, u64 iova, u64 size, bool all) {
 }
 /** Without share=on what the guest writes is QEMU's alone, and the file it gave stays empty. */
 static void look_into(struct card *c) {
-  struct memory *m = c->mem;
+  // (Several threads that draw may come at once: it's one's.)
+  const int file = __atomic_exchange_n(&c->mem->file, -1, __ATOMIC_RELAXED);
   struct stat s;
-  if (fstat(m->file, &s) == 0 && s.st_blocks == 0)
+  if (file < 0) return;
+  if (fstat(file, &s) == 0 && s.st_blocks == 0)
     say(c, UNKNOWN, "the file QEMU shares the guest's memory by is empty, as if nothing had been written to memory yet: is share=on missing from its -object memory-backend-...?");
-  close(m->file);
-  m->file = -1;
+  close(file);
 }
 u8 *guest(struct card *c, u64 at, u64 n, bool write, who_t who) {
   if (!bus_master(c)) {
@@ -177,7 +178,7 @@ u8 *guest(struct card *c, u64 at, u64 n, bool write, who_t who) {
     return NULL;
   }
   const struct memory *m = c->mem;
-  if (m->file >= 0) look_into(c);
+  if (__atomic_load_n(&m->file, __ATOMIC_RELAXED) >= 0) look_into(c);
   const int i = piece_after(m, at);
   if (i < m->n && at >= m->pieces[i].iova && n <= m->pieces[i].size - (at - m->pieces[i].iova)) {
     const struct piece *p = &m->pieces[i];
