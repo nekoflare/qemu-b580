@@ -1,0 +1,40 @@
+#!/bin/bash
+# linux.sh NAME SECONDS [ARGUMENT...]: boots this computer's own kernel in a VM with the card, loads its xe driver, unmodified,
+# and powers off. Nothing of the computer's is passed to it, and its kernel, modules and firmware are only read; what's made of
+# them stays in tmp/. ARGUMENTs go on the kernel's command line ("xe.guc_log_level=5"; "drm.debug=0" to hear less);
+# "test=store" runs tests/linux/store.c in the end, "after=SECONDS" waits so long before it looks at what there is.
+# MODULES="mei-gsc mtd-intel-dg" loads more than xe. What came of it: tmp/NAME-serial.txt (the guest's log), tmp/NAME-card.txt
+# (what the card said), tmp/NAME-monitor.ppm (what's on the monitor in the end).
+cd "$(dirname "$0")/.." || exit 1
+[ $# -ge 2 ] || { sed -n '2,7s/^# //p' "$0"; exit 2; }
+H=$PWD N=$1 S=$2; shift 2
+K=/usr/lib/modules/$(uname -r); [ -r "$K/vmlinuz" ] || { echo "there's no kernel in $K"; exit 1; }
+R=tmp/$N-root; rm -rf "$R"; mkdir -p "$R"/{lib/firmware,modules,dev,proc,sys,tmp}
+
+for p in init store; do
+  [ -e "tests/linux/$p.c" ] || continue
+  ${CC:-clang} -O2 -g -std=gnu17 -Wall -Wextra -static -o "$R/$p" "tests/linux/$p.c" $([ $p = store ] && echo -I/usr/include/libdrm) || exit 1
+done
+# xe and what it takes, in the order modprobe would load it. (The kernel unpacks them itself.)
+for m in $MODULES xe; do modprobe --show-depends "$m" || exit 1; done | awk '$1 == "insmod" && !seen[$2]++ {print $2}' > "tmp/$N-modules.txt"
+while read -r m; do cp "$m" "$R/modules/"; echo "${m##*/}"; done < "tmp/$N-modules.txt" > "$R/modules/order"
+# What firmware there is for this card, "bmg" (GuC, HuC, DMC; GSC's is in the card's flash).
+(cd /usr/lib/firmware && find -L . -name '*bmg*' -type f) | while read -r f; do install -Dm644 "/usr/lib/firmware/$f" "$R/lib/firmware/$f"; done
+(cd "$R" && find . | cpio -o -H newc --owner 0:0 --quiet) > "tmp/$N-initrd.img" || exit 1
+
+rm -f "tmp/$N-serial.txt" "tmp/$N.sock"
+./b580 --verbose --picture "tmp/$N-monitor.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
+trap 'kill $CARD 2>/dev/null' EXIT
+for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
+VM=~/.cache/jsos-staged/tools/vm.sh; [ -x "$VM" ] || VM=
+# On a port of its own, as cards are; nothing else that could be a screen.
+$VM timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp 2 -m 4G -no-reboot -nodefaults \
+  -display none -audio none -vga none -serial "file:tmp/$N-serial.txt" \
+  -object memory-backend-memfd,id=ram,size=4G,share=on -device pcie-root-port,id=port1,chassis=1 \
+  -device "{\"driver\":\"vfio-user-pci\",\"bus\":\"port1\",\"socket\":{\"type\":\"unix\",\"path\":\"$H/tmp/$N.sock\"}}" \
+  -kernel "$K/vmlinuz" -initrd "tmp/$N-initrd.img" \
+  -append "console=ttyS0 loglevel=8 log_buf_len=8M drm.debug=0x6 panic=-1 $*"
+E=$?; [ $E != 124 ] || echo "it hadn't ended after $S s"
+kill $CARD 2>/dev/null; wait $CARD; trap - EXIT
+rm -rf "$R" "tmp/$N-initrd.img"
+grep -a '^init: ' "tmp/$N-serial.txt"
