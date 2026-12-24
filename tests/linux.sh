@@ -10,6 +10,7 @@
 #                ("only=clears,triangles,textures": those whose names begin so); test=zink: by OpenGL on Vulkan (anv);
 #   test=vulkan  tests/linux/compute.c, a compute shader on anv.
 #   test=frame   a frame as games have it, tests/mesa/frame.c, by iris; test=gl,frame,vulkan: one after the other;
+#   test=restless  tests/linux/restless.c: memory that changes meanwhile, shaders that never end, programs that are killed;
 #   test=PROGRAM another of the root's; EXTRA=FOLDER puts all that's in there into it (tests/render_linux.sh).
 # What they leave in /tmp, pictures above all, is in tmp/NAME-files then.
 # CARD_OPTIONS are the card's ("--record tmp/FOLDER"). VM_QUEUE and CARD_QUEUE, from the environment, are commands that are given the machine
@@ -35,9 +36,12 @@ own() {
 }
 case " ${*//,/ test=} " in
 *" test=store "*) cc -static -I/usr/include/libdrm -o "$R/store" tests/linux/store.c ;;&
+*" test=restless "*) cc -o "$R/restless" tests/linux/restless.c -lEGL -lOpenGL; own "$R/restless" ;;&
 *" test=gl "* | *" test=zink "* | *" test=frame "*) cc -Wno-unused-result -o "$R/gl" tests/mesa/gl.c -lEGL -lOpenGL -lm
   cc -o "$R/frame" tests/mesa/frame.c -lEGL -lOpenGL -lm
-  own "$R/gl" /usr/lib/libEGL_mesa.so.0 /usr/lib/gbm/dri_gbm.so /usr/share/glvnd/egl_vendor.d/50_mesa.json ;;&
+  own "$R/gl" ;;&
+*" test=gl "* | *" test=zink "* | *" test=frame "* | *" test=restless "*)
+  own /usr/lib/libEGL_mesa.so.0 /usr/lib/gbm/dri_gbm.so /usr/share/glvnd/egl_vendor.d/50_mesa.json ;;&
 *" test=vulkan "*) glslc -mfmt=c -o "tmp/$N-files/compute.spv.h" tests/linux/compute.comp || exit 1
   cc "-Itmp/$N-files" -o "$R/compute" tests/linux/compute.c -lvulkan; own "$R/compute" ;;&
 *" test=vulkan "* | *" test=zink "*)
@@ -82,4 +86,4 @@ grep -aE '\*ERROR\*|WARNING: |drm_WARN|BUG: |Oops|Kernel panic|failed with error
 grep -aE ' (WRONG|DANGER|unknown) |a bug of the card' "tmp/$N-card.txt" | sed 's/^ *[0-9.]* //' |
   awk '{k = $0; gsub(/[0-9a-f]*[0-9][0-9a-f]*/, "#", k); if (!(k in n)) {o[++m] = k; f[k] = $0} n[k]++}
        END {for (i = 1; i <= m && i <= 60; i++) print "card: " f[o[i]] (n[o[i]] > 1 ? " (and " n[o[i]] - 1 " more)" : "")}'
-grep -aE '^(init|store|compute): |pictures are|pixels are off|GL error|^Mesa|^llvmpipe|^zink|isn.t in both' "tmp/$N-serial.txt"
+grep -aE '^(init|store|compute|restless): |pictures are|pixels are off|GL error|^Mesa|^llvmpipe|^zink|isn.t in both' "tmp/$N-serial.txt"
