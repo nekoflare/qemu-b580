@@ -5,11 +5,6 @@ Without the media GT (`tests/linux.sh NAME 60 configfs.gt_types_allowed=primary`
 the driver goes on with the main one alone: that's the way to try the first
 half before the second is there.
 
-## The GT
-
-- The media GT's `PVC_GUC_TLB_INV_DESC0` and `1` (`0x38cf7c`, `0x38cf80`), as
-  the main one's: `xe_ggtt.c` has both GTs forget the GGTT before GuC is there.
-
 ## GuC
 
 xe has **two**: the media GT has one of its own, the same firmware file, at
@@ -75,31 +70,7 @@ And of both:
   Interrupts: `GT_INTR_DW1`, bits 0, 2, 31, 30; class 1 (decode) and 2
   (enhance), masks `0x1900a8`, `0x1900ac`, `0x1900d0`, enabled by `0x190034`.
 
-## The flash
-
-`rom` has it (`src/flash.c`). Besides what the display reads, xe tells
-`mtd_intel_dg.c` of it, if that's loaded, which reads region 0, the
-descriptor: at `0x10` `0x0ff0a55a`; at `0x18`, bits 7:0, a sixteenth of where
-the masters' rights are (`+0xc` of that: regions 0 to 11 from bit 8 on, 12 to
-15 from bit 0); the regions from `0x40` on, a word each, first and last page.
-`0x102088` erases, `0x1020b0` bits 2:0 are errors, forgotten by writing them;
-`0x102044` is the upper half of 64 bits read at once.
-
 ## The display
 
-- DMC (`intel_dmc.c`): xe loads `bmg_dmc.bin`, five programs, by writing words
-  to `0x80000...` (main), `0x90000`, `0x98000`, `0x52000`, `0x59000` (pipes A to
-  D), then registers at `0x8f000...` and `0x5f000 + 0x400 * pipe`, and reads
-  back the first word of each and all the registers (`assert_dmc_loaded`):
-  they have to be memory. `0x45250` bit `4 * pipe` lets a pipe's run.
-- `PMDEMAND_0` can't be written: `demand_write()` looks for the busy bit in
-  the register's own old value, and that one's bit 31 is set for other reasons.
-- VGACNTRL (`0x41000`) reads 0, which is "VGA is on" (`intel_vga.c`
-  `intel_vga_disable`): bit 31 set is off, as the firmware must leave it.
-- Read or written besides, and nothing has to come of them: AUX of port B
-  (`0x64110`), DSS_CTL (`0x78000` and `4`, `+ 0x200 * pipe`), `0x650c0`,
-  CMTG (`0x6fa88`, `0x6fa8c`, `+ 0x100`), `0x45250` (pipes' DMC), FBC
-  (`0x43200` to `0x43274`), PSR's interrupts (`0x60814`, `0x60818`,
-  `+ 0x1000 * transcoder`).
 - What's changed in the GGTT under a plane is told for each page: a line for
   all of them would do.

@@ -7,6 +7,9 @@ in `tmp/NAME-card.txt`. How far it gets:
 
 - The probe begins: `xe` binds to `8086:e20b`, maps BAR 0, and reads `GMD_ID`
   of graphics and display.
+- The display is read out as the firmware left it: pipe A, plane 1A, TC PLL 3,
+  HDMI-A-3 at 1920x1080, its infoframe; the VBT is found in the flash, and DMC's
+  firmware loaded.
 - GT and memory: both GTs wake up and are told apart, it finds 12 GiB of which
   11.93 are free, stolen memory, compression's state, and goes on until it
   sets up GuC.

@@ -41,5 +41,8 @@ rm -rf "$R" "tmp/$N-initrd.img"
 # What went wrong, once each, by Linux and by the card.
 grep -aE '\*ERROR\*|WARNING: |drm_WARN|BUG: |Oops|Kernel panic|failed with error|timed? ?out' "tmp/$N-serial.txt" | sed 's/^\[ *[0-9.]*\] //' |
   grep -v 'clocksource: ' | awk '!seen[$0]++' | head -40 | sed 's/^/linux: /'
-grep -aE ' (WRONG|DANGER|unknown) |a bug of the card' "tmp/$N-card.txt" | sed 's/^ *[0-9.]* /card: /' | head -40
+# (Of lines that are alike but for their numbers, the first, and how many more there are.)
+grep -aE ' (WRONG|DANGER|unknown) |a bug of the card' "tmp/$N-card.txt" | sed 's/^ *[0-9.]* //' |
+  awk '{k = $0; gsub(/[0-9a-f]*[0-9][0-9a-f]*/, "#", k); if (!(k in n)) {o[++m] = k; f[k] = $0} n[k]++}
+       END {for (i = 1; i <= m && i <= 60; i++) print "card: " f[o[i]] (n[o[i]] > 1 ? " (and " n[o[i]] - 1 " more)" : "")}'
 grep -aE '^(init|store): ' "tmp/$N-serial.txt"
