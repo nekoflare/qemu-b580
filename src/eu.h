@@ -7,6 +7,8 @@
 //   eu_slow.c    arithmetic, a lane at a time: every instruction and type
 //   eu_fast.c    the same for sixteen lanes at once, for what's usual
 //   eu_math.c    the math unit's functions, and the systolic array
+//   eu_closely.c those threads that are looked at closely: registers nobody
+//                wrote, and all that's asked of each instruction there
 //   eu_waits.c   what has to be waited for, and whether it was
 //   eu_mem.c     messages to memory (images are render.c's)
 //   eu_mem_any.c the same for sixteen lanes at once, for what's usual
@@ -255,6 +257,7 @@ struct input {
   /** Where each lane is, if they aren't equally far from each other. */
   const u16 *where;
 };
+struct facts;
 /** One that was read, made ready to be carried out many times. */
 struct step {
   struct inst i;
@@ -292,7 +295,11 @@ struct step {
   u8 rows;
   /** kernel can write where the result goes, if all lanes run. */
   bool direct;
+  /** eu_closely.c's, from when a thread that's looked at closely first came here. */
+  struct facts *facts;
 };
+/** What each lane's flag says of an instruction: lanes it's for, counted from its first. */
+u32 eu_predicated(const struct thread *t, const struct step *s);
 
 /** What float arithmetic does with small numbers and halves, as cr0 has it: from here until eu_leave(). */
 u32 eu_enter(u32 cr0, bool doubles);
@@ -316,20 +323,117 @@ void eu_memory_ready(struct step *s, u32 grfs);
  */
 void eu_memory_for(struct card *c, const struct space *s, u64 looks);
 
-// ------------------------------------------------------------------ waiting
+// ---------------------------------------------------------- looking closely
 
-struct board;
-struct board *eu_board_new(void);
-/** All that was begun is done. */
-void eu_board_clear(struct board *b);
+/** Registers, all in one row, as thread.written has them: general ones, and then the others by 64 bytes each. */
+enum { REGISTERS = GRFS + ARF_BYTES / GRF_BYTES };
+/** Bytes of one of them, a bit each. */
+struct piece {
+  u64 bytes;
+  u32 row;
+};
+struct pieces {
+  const struct piece *p;
+  u32 n;
+};
+/** The most an operand has: 32 lanes, each of which may lie across two registers. */
+enum { PIECES = 2 * LANES };
+
+/** What an operand is of, whichever lanes run. */
+struct where {
+  enum {
+    /** No register. */
+    NOWHERE,
+    /** The same for all lanes, or there's only one. */
+    SAME,
+    /** Lanes are 1, 2, 4 or 8 bytes apart: `at` is where the first is, `size` how much of that each has. */
+    EVENLY,
+    /** Each lane is where `lanes` says; -1: nowhere. */
+    ANYHOW,
+    /** Where a0 says: it's asked each time. */
+    INDIRECT,
+  } how;
+  u16 at;
+  u8 apart, size;
+  const i32 *lanes;
+  /** For all of the instruction's lanes. */
+  struct pieces all;
+};
+/** What's known of an instruction as soon as it's read, of all that's asked when it's looked at. */
+struct facts {
+  struct where src[3], dst;
+  /** Where an indirect source's address is. */
+  struct piece address[3];
+  /** Of its predicate, or its condition. */
+  struct piece flags;
+  bool reads_flags, writes_flags;
+  /** It adds to the accumulator, or writes a part of its result there (mac, mach, macl). */
+  bool sums;
+  u8 pipe;
+  /** Pipes it waits for, if it says how far back; a bit each. */
+  u8 waits;
+  /** It may have more than FEW pieces. */
+  bool large;
+  /** It only moves what's there, whatever that is. */
+  bool copies;
+  /** Nothing comes of what its sources were. */
+  bool blind;
+  /** A source of which it's enough that some of it was written. */
+  bool lenient[3];
+  /** Some lanes of a source are of no register, or it's only known when it runs which. */
+  bool unsure;
+  /** What counts as written besides what its destination is. */
+  struct piece also[2];
+  u32 also_n;
+  /** The one that was before it the last time, and what goes wrong between them. */
+  const struct step *before;
+  const char *quarrel;
+};
+enum {
+  /** Pieces an instruction writes and reads at the most: each operand's, flags', the accumulator's; and how many usually do. */
+  MOST = 4 * PIECES + 4,
+  FEW = 14,
+};
+/** One that was begun: for the lanes that ran. */
+struct begun {
+  /** Its how manieth it is of its pipe. */
+  u32 number;
+  /** What it writes, the first `dst` of which are its destination; and after those what it reads, the first `src` of which are its sources. */
+  u32 writes, dst, reads, src;
+  struct piece *p;
+  struct piece few[FEW];
+};
 /** Registers a message is of, in bytes of all registers: two payloads (how much of them the unit looks at first), and what comes back. */
 struct sent {
   u32 sfid;
   u32 from[2], bytes[2], used[2];
   u32 to, to_bytes;
 };
+
+struct closely;
+struct closely *closely_new(void);
+/** Another thread begins, or one goes on after others ran. */
+void closely_begin(struct closely *l, const struct thread *t);
+/** One's about to be carried out. before: the one that lies right before it, if that ran, too. active: the thread's lanes that are here. */
+void closely_before(struct closely *l, struct card *c, struct thread *t, struct step *s, const struct step *before, u32 mask, u32 active);
+/** The same of one that isn't arithmetic, once it's known what a message is of: whether it waits for what it has to. */
+void closely_waits(struct closely *l, struct card *c, struct thread *t, struct step *s, u32 mask, const struct sent *m);
+/** Arithmetic was carried out. */
+void closely_after(struct closely *l, struct thread *t, struct step *s, u32 mask);
+/** So many registers were to be written by a message that wasn't sent, as it was for no lane. */
+void closely_unsent(struct closely *l, u32 grf, u32 n);
+void closely_jumped(struct closely *l);
+
+// ------------------------------------------------------------------ waiting
+
+struct board;
+struct board *eu_board_new(void);
+/** All that was begun is done. */
+void eu_board_clear(struct board *b);
+/** Where what the next arithmetic touches is to be put, before eu_board_step(). */
+struct begun *eu_board_next(struct board *b, const struct facts *f);
 /** One's about to be carried out: what it doesn't wait for though it should, in words (good until the next call); NULL: all's well. */
-const char *eu_board_step(struct board *b, const struct thread *t, const struct inst *i, u32 mask, const struct sent *m);
+const char *eu_board_step(struct board *b, const struct thread *t, const struct step *s, u32 mask, const struct sent *m);
 /** A jump was taken: that waits for all but messages. */
 void eu_board_jumped(struct board *b);
 /** Where a lane's part of an operand is, among all registers; -1: nowhere. */
