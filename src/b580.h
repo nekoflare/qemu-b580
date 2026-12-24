@@ -230,6 +230,8 @@ struct options {
   bool trace;
   /** What's behind a message is said, too. */
   bool explain;
+  /** Each write of an entry of the GGTT is looked at, instead of QEMU mapping the table. */
+  bool watch_ggtt;
   /** How large BAR 2 is: 16 GiB, or a smaller power of two, as in computers whose firmware leaves it small. */
   u64 bar2;
 };

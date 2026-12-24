@@ -247,6 +247,8 @@ static void bar0_read(struct card *c, u64 at, u8 *to, u32 n) {
     }
     return;
   }
+  // What's due happens first: a driver that waits for a bit gives up after some time of its own, however busy this computer is.
+  timers_run(c);
   // (A byte of a register is that byte; few drivers want one.)
   if (at % 4 != 0 || n % 4 != 0) say(c, NOTE, "%u bytes of BAR 0 are read at %llx: registers have 4", n, (unsigned long long)at);
   for (u32 i = 0; i < n;) {
@@ -443,12 +445,20 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
     const u32 room = r.argsz;
     const u64 size = region_size(c, r.index);
     r = (struct region){sizeof r, size == 0 ? 0 : READABLE | (r.index == ROM ? 0 : WRITABLE), r.index, 0, size, 0};
-    if (r.index != BAR2) {
+    // The GGTT's table, the upper half of BAR 0, is mapped as well, since a write that QEMU has to bring here takes it 80 us, and drivers
+    // fill all of the million entries. --watch-ggtt has it so all the same.
+    const bool table = r.index == BAR0 && !c->o.watch_ggtt;
+    if (r.index != BAR2 && !table) {
       memcpy(out, &r, sizeof r);
       return answer(v, q, sizeof r, -1);
     }
     r.flags |= MAPPABLE;
-    const struct mapped part = {.id = 1, .version = 1, .areas = 1, .offset = 0, .size = mappable(c)};
+    struct mapped part = {.id = 1, .version = 1, .areas = 1, .offset = 0, .size = mappable(c)};
+    if (table) {
+      part.offset = part.size = 8 * MIB;
+      // (Where BAR 0 would begin in the file video memory is in, which has the table.)
+      r.offset = VRAM_GSM - 8 * MIB;
+    }
     if (part.size < size) {
       // (A client whose room is too small for that sees by argsz how much it takes, and asks again.)
       r.flags |= CAPABILITIES;

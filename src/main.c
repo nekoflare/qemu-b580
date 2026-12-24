@@ -44,6 +44,7 @@ static _Noreturn void usage(int e) {
           "  --vram SIZE         how much video memory there is: 1G to 12G (as it is unless said)\n"
           "  --explain           says what's behind a message, too (--messages: all of that, and ends)\n"
           "  --trace             says every access to a register, the GGTT and configuration space, in words\n"
+          "  --watch-ggtt        looks at each write of an entry of the GGTT (that enough is waited for, Wa_22019338487), 80 us each\n"
           "  --verbose           says more\n");
   exit(e);
 }
@@ -66,7 +67,7 @@ int main(int n, char **args) {
       {"explain", no_argument, NULL, 'e'},       {"messages", no_argument, NULL, 'M'},
       {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
       {"verbose", no_argument, NULL, 'v'},
-      {"help", no_argument, NULL, 'h'},
+      {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
       {NULL, 0, NULL, 0},
   };
   for (int o; (o = getopt_long(n, args, "vh", options, NULL)) != -1;) switch (o) {
@@ -74,7 +75,8 @@ int main(int n, char **args) {
     case 'w': c->o.window = true; break;
     case 'p': c->o.picture = optarg; break;
     case 'v': c->o.verbose = true; break;
-    case 't': c->o.trace = true; break;
+    case 't': c->o.trace = c->o.watch_ggtt = true; break;
+    case 'g': c->o.watch_ggtt = true; break;
     case 'o':
       if (strcmp(optarg, "hdmi") == 0) c->o.monitor = MONITOR_HDMI;
       else if (strcmp(optarg, "dp") == 0) c->o.monitor = MONITOR_DP;
