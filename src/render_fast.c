@@ -907,10 +907,17 @@ static enum packing packing_of(const struct format *f) {
   case 234:
   case 235:
   case 236:
-  case 238: return NORMALIZED;
+  case 238:
+  // (And whole ones without a sign, which are written much the same, and never blended: of 10, 8 and 16 bits.)
+  case 196:
+  case 203:
+  case 207: return NORMALIZED;
   case 211: return SMALL_FLOATS;
   case 132: return FOUR_HALVES;
-  case 0: return FOUR_FLOATS;
+  // (Whole numbers of 32 bits are put there as they are, too.)
+  case 0:
+  case 1:
+  case 2: return FOUR_FLOATS;
   case 216: return FLOAT_ALONE;
   case 320: return BYTE_ALONE;
   default: return ONE_BY_ONE;
@@ -1130,7 +1137,9 @@ static void encode(const struct format *f, enum packing kind, const struct color
         if (c->type == CH_NONE || !(mask >> i & 1)) continue;
         const u32 all = (1u << c->bits) - 1;
         const __m128i by = _mm_cvtsi32_si128(c->at);
-        const __m256i n = f->srgb && i < 3 ? srgb8(from->c[i][h]) : whole8(from->c[i][h], all);
+        const __m256i n = c->type == CH_UI        ? _mm256_min_epu32(_mm256_castps_si256(from->c[i][h]), _mm256_set1_epi32((int)all))
+                          : f->srgb && i < 3 ? srgb8(from->c[i][h])
+                                             : whole8(from->c[i][h], all);
         v = _mm256_or_si256(_mm256_andnot_si256(_mm256_sll_epi32(_mm256_set1_epi32((int)all), by), v), _mm256_sll_epi32(n, by));
       }
       _mm256_store_si256((__m256i *)(void *)(to->at + h * 32), v);

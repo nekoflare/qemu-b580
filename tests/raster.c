@@ -367,7 +367,7 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
 /** Formats that are drawn to: the usual ones, more often; and the bytes of a texel. */
 static u32 bytes_of(u32 format) { return format_of(format)->bits / 8; }
 static u32 some_format(bool whole) {
-  if (whole) return ONE_OF(2, 131, 135, 196, 203, 215, 1, 202, 209);
+  if (whole) return ONE_OF(2, 131, 135, 196, 203, 207, 215, 1, 202, 209);
   if (one_in(3)) return ONE_OF(192, 199);
   if (one_in(3)) return ONE_OF(193, 200, 132, 0, 194, 211, 216, 320, 133, 209, 233, 234, 238);
   for (;;) {
@@ -395,7 +395,7 @@ static bool random_scene(struct scene *s) {
   s->layers = one_in(5) ? 1 + below(3) : 1;
   s->level = s->samples_log2 == 0 && one_in(5) ? below(3) : 0;
   const u32 w = most(1, s->width >> s->level), h = most(1, s->height >> s->level), samples = 1u << s->samples_log2;
-  s->shader = one_in(2) ? below(2) : below(SHADERS_N);
+  s->shader = one_in(2) ? below(2) : one_in(6) ? WHOLE16 : below(SHADERS_N);
   // (A mask is only there with several samples; whole numbers aren't blended.)
   if (samples != 1 && one_in(5)) s->shader = one_in(2) ? MASK16 : MASK32;
   if ((s->shader == MASK16 || s->shader == MASK32) && samples == 1) s->shader = PLAIN16;
