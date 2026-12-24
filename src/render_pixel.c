@@ -164,6 +164,7 @@ bool pixel_state(struct worker *w, struct draw *d) {
   if (!reach_read(&w->reach, dynamic + get(bsp, BSP_BlendStatePointer), words, sizeof words)) return false;
   d->independent_alpha = on(words, BLEND_IndependentAlphaBlendEnable);
   d->alpha_to_coverage = on(words, BLEND_AlphaToCoverageEnable) && d->samples > 1 && !on(extra, PSX_PixelShaderDisablesAlphaToCoverage);
+  d->alpha_dithers = on(words, BLEND_AlphaToCoverageDitherEnable);
   d->alpha_to_one = on(words, BLEND_AlphaToOneEnable);
   d->alpha_test = on(words, BLEND_AlphaTestEnable);
   d->alpha_function = (u32)get(words, BLEND_AlphaTestFunction);
@@ -297,6 +298,20 @@ u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i3
     left |= 1u << s;
   }
   return left;
+}
+
+/**
+ * Samples a pixel keeps by its alpha: none at 0, all at 1, and never fewer for more. Which go first is as Mesa has it in the shaders it does this in
+ * by itself (brw_nir_lower_alpha_to_coverage()), of sixteen steps. By the PRM it may change from pixel to pixel ("Dither"), but not how: here it's by
+ * the four thresholds of every ordered dithering.
+ */
+static u32 alpha_covers(const struct draw *d, float alpha, i32 x, i32 y) {
+  static const u16 covers[17] = {0,      0x0100, 0x1010, 0x1110, 0x8888, 0x8988, 0x9898, 0x9998, 0xaaaa,
+                                 0xabaa, 0xbaba, 0xbbba, 0xeeee, 0xefee, 0xfefe, 0xfffe, 0xffff};
+  static const u8 more[2][2] = {{14, 6}, {2, 10}};
+  // (What isn't a number is nothing.)
+  const float held = alpha > 0 ? (alpha < 1 ? alpha : 1) : 0;
+  return covers[least((u32)(held * 16 + (d->alpha_dithers ? (float)more[y & 1][x & 1] / (float)d->samples : 0)), 16)];
 }
 
 // ---------------------------------------------------------------- blending
@@ -547,10 +562,8 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
       if (has_mask) mask &= ((const u16 *)(const void *)payload_at(m, mask_at))[lane % 32];
       const float alpha = as_float(has_alpha ? WORD(alpha_at, i) : WORD(color_at + 3 * grfs, i));
       if (d->alpha_test && !compare(d->alpha_function, alpha, d->alpha_reference)) mask = 0;
-      if (d->alpha_to_coverage) {
-        const i32 n = (i32)lrintf((alpha > 0 ? (alpha < 1 ? alpha : 1) : 0) * (float)d->samples);
-        mask &= (1u << n) - 1;
-      }
+      // (Not if the shader has a mask of its own: PRM, "Alpha Coverage".)
+      if (d->alpha_to_coverage && !has_mask) mask &= alpha_covers(d, alpha, q->x + (i32)(lane & 1), q->y + (i32)(lane >> 1 & 1));
       if (!d->tests_first) {
         const float z = has_z ? as_float(WORD(z_at, i)) : 0;
         const u8 *reference = has_stencil ? payload_at(m, stencil_at) + lane % 32 : NULL;

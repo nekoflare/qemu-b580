@@ -159,7 +159,7 @@ struct draw {
   } stencil;
   bool bounds;
   float bounds_low, bounds_high;
-  bool independent_alpha, alpha_to_coverage, alpha_to_one, alpha_test;
+  bool independent_alpha, alpha_to_coverage, alpha_dithers, alpha_to_one, alpha_test;
   u32 alpha_function;
   float alpha_reference, constant[4];
   struct blend blend[8];
