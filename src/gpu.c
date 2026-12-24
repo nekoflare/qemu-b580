@@ -333,16 +333,18 @@ struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct
 // -------------------------------------------------------- is it worth it?
 
 /**
- * Whoever was slower pays: what the GPU lost against the CPU in a draw is lent, and until the CPU has spent so many times as long on that program
- * it has it for itself. So trying costs a twentieth at the most, however slow the GPU is, and it's tried again all the same, as it may change
- * (others' threads take other ways).
+ * Whoever was slower pays: what the GPU lost against the CPU is lent, and until the CPU has spent so many times as long on that program it has it
+ * for itself. So trying costs a twentieth at the most, however slow the GPU is, and it's tried again all the same, as it may change (others'
+ * threads take other ways).
+ *
+ * A try is some draws one after the other: at first pages come one by one, and a GPU that had nothing to do for a while is slow. (An Arc B580:
+ * 7 to 8 ms for capsules4's rays after a pause of 30 ms or none, 17 to 21 after 300.)
  */
 enum {
   TIMES_LENT = 20,
-  /** Draws whose times say little yet, as pages come one by one: unless they're so many times as long, and so long in all, in ns. */
-  WARMING = 4,
-  FAR_TOO_LONG = 4,
-  TOO_LONG = 100000000,
+  /** So many draws in a row may be slower than the CPU, or it may lose so much, in ns of all workers'. */
+  TRIES = 4,
+  TOO_MUCH = 200000000,
 };
 bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 workers) {
   if (g->always) return true;
@@ -355,16 +357,15 @@ bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 wo
 }
 bool gpu_program_was(struct gpu *g, struct gpu_program *p, u64 threads, u64 ns) {
   const float now = (float)ns / (float)threads, cpu = atomic_load(&p->cpu);
-  const double by_cpu = (double)threads * (double)cpu, lost = (double)ns - by_cpu;
-  p->draws++;
-  if (g->always || cpu == 0) return true;
-  if (p->draws <= WARMING && (lost < FAR_TOO_LONG * by_cpu || lost < TOO_LONG)) return true;
+  const double lost = (double)ns - (double)threads * (double)cpu;
   p->whole = p->whole == 0 ? now : p->whole + (now - p->whole) / 4;
-  if (p->whole < cpu) return true;
-  p->lent = TIMES_LENT * (lost > GPU_TRIP ? lost : GPU_TRIP);
-  // (Its pages are known the next time, but for a few.)
-  p->draws = WARMING - 1;
-  p->whole = 0;
+  if (g->always || cpu == 0) return true;
+  p->lost = lost + p->lost > 0 ? lost + p->lost : 0;
+  p->slower = lost > 0 ? p->slower + 1 : 0;
+  if (p->slower < TRIES && p->lost < TOO_MUCH) return true;
+  p->lent = TIMES_LENT * (p->lost > GPU_TRIP ? p->lost : GPU_TRIP);
+  p->slower = 0;
+  p->lost = 0;
   return false;
 }
 
