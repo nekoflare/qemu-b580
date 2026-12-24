@@ -29,6 +29,8 @@ struct gpu_text {
   /** Its messages to the sampler: the first of them. */
   struct gpu_message messages[GPU_MESSAGES];
   u32 messages_n;
+  /** Where its first two messages to render targets are; ONES: there's none. */
+  u32 targets[2];
 };
 struct gpu_texts;
 struct gpu_texts *gpu_texts_new(void);

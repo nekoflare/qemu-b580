@@ -20,8 +20,9 @@ struct gpu {
   /** For tests: programs are waited for, and nothing's left to the CPU because that may be faster. */
   bool always;
   struct gpu_programs *programs;
-  /** gpu_batch.c's: what threads begin with; what they left, where the CPU has it; and where it is as long as they go on. */
-  struct gpu_buffer near, far, middle;
+  /** gpu_batch.c's: what threads begin with; what they leave; and that of it which the CPU wants, where it has it. */
+  struct gpu_buffer near, middle, far;
+  struct gpu_pipeline *pack;
   /** What it did: dispatches, threads that came to their end, that the CPU finished, or began anew; and the time it took, in ns. */
   u64 dispatches, ended, stopped, lost, ns;
   /** Of pixels: what the CPU's workers took to gather threads, all of the GPU's part as worker 0 saw it, and to finish them. */
@@ -43,6 +44,11 @@ struct gpu_link {
   u32 slot;
   bool wanted;
 };
+/** A place where the CPU goes on with most threads, and which of the registers that are kept are still wanted there. */
+struct gpu_final {
+  u32 ip, many;
+  u8 places[16], grfs[16];
+};
 /** A program as the GPU has it. */
 struct gpu_program {
   struct gpu_program *more;
@@ -60,6 +66,9 @@ struct gpu_program {
   u32 messages_n, links_n;
   /** How often one after the other all links are gone through in a submission, as there are loops; and batches since that was last less. */
   u32 turns, turned;
+  /** Where threads are likely to come back; and the most registers that any of these places wants. */
+  struct gpu_final finals[2];
+  u32 packed, targets[2];
   /** It changes memory by atomics, which the CPU's and the GPU's don't agree on: only one of the two may be at it at a time. */
   bool atomics;
   /** Backward jumps a thread may do before it has to stop. */
@@ -99,8 +108,12 @@ struct gpu_batch {
   const u32 *hows;
   const struct gpu_left *lefts;
   const u8 *registers, *slm;
+  /** Registers of those at one of the program's `finals`: in that place's order, `packed` for each thread. `registers` has those of others. */
+  const u8 *wanted;
   struct gpu_push push;
 };
+/** The pipeline that all batches have in the end. */
+struct gpu_pipeline *gpu_pack_new(struct gpu_device *d);
 /** How many threads fit into a batch at most. */
 u32 gpu_batch_most(const struct gpu *g, const struct gpu_program *p);
 bool gpu_batch_new(struct gpu *g, struct gpu_batch *b);

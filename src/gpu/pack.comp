@@ -1,0 +1,40 @@
+#version 460
+// What the CPU has to have of threads that are through, or go on there: how
+// each ended, what it left, and of its registers those that are still wanted
+// where it is, if it's at one of two places that most come to (the message to
+// the render target). They were left in the GPU's memory; all the way from
+// there to the CPU's is as long as the work itself.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Numbers { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Fours { uvec4 v[]; };
+/** struct packing (src/gpu_batch.c). */
+layout(push_constant, scalar) uniform Push {
+  uint64_t hows, lefts, registers, to_hows, to_lefts, to_registers;
+  uint threads, kept, packed;
+  uint ip[2], many[2], places[2][4];
+} p;
+const uint STOPPED = 2, LEFT = 15;
+
+void main() {
+  uint t = gl_GlobalInvocationID.x;
+  if (t >= p.threads) return;
+  uint how = Numbers(p.hows).v[t];
+  Numbers(p.to_hows).v[t] = how;
+  // (Lost, or ended.)
+  if (how < STOPPED) return;
+  Fours from = Fours(p.lefts + uint64_t(t) * 16 * LEFT), to = Fours(p.to_lefts + uint64_t(t) * 16 * LEFT);
+  uint ip = from.v[0].x;
+  for (uint n = 0; n < LEFT; n++) to.v[n] = from.v[n];
+  if (how != STOPPED) return;
+  uint which = ip == p.ip[0] ? 0 : 1;
+  if (ip != p.ip[which]) return;
+  for (uint n = 0; n < p.many[which]; n++) {
+    uint place = p.places[which][n >> 2] >> (n & 3) * 8 & 255;
+    Fours a = Fours(p.registers + uint64_t(t * p.kept + place) * 64), b = Fours(p.to_registers + uint64_t(t * p.packed + n) * 64);
+    for (uint k = 0; k < 4; k++) b.v[k] = a.v[k];
+  }
+}

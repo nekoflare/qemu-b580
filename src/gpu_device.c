@@ -206,6 +206,7 @@ static const char *wanted(struct features *f, struct gpu_can *can) {
 #undef NEED
 #undef LIKE
 #undef CLEAR
+  if (!h.v13.computeFullSubgroups) can->subgroup_least = can->subgroup_most = 0;
   can->float64 = h.base.features.shaderFloat64;
   can->atomics64 = h.v12.shaderBufferInt64Atomics;
   can->shared_atomics64 = h.v12.shaderSharedInt64Atomics;
