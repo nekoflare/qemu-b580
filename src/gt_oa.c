@@ -25,7 +25,12 @@ void gt_oa_new(struct card *c) {
       {0x2968, "OAR_OASTATUS", false},  {0x15114, "OAC_OACONTROL", false}, {0xd04, "RPM_CONFIG1", false},
       {0x145194, "SYS_MEM_LAT_MEASURE", false},
   };
-  for (u32 i = 0; i < COUNT(OAG); i++) reg(c, OAG[i].at, OAG[i].name, 0, OAG[i].masked ? 0xffff : ONES)->masked = OAG[i].masked;
+  // (Whichever domain they're in: xe_oa.c writes them without any of them, __xe_oa_init_oa_units().)
+  for (u32 i = 0; i < COUNT(OAG); i++) {
+    struct reg *r = reg(c, OAG[i].at, OAG[i].name, 0, OAG[i].masked ? 0xffff : ONES);
+    r->masked = OAG[i].masked;
+    r->domain = ALWAYS;
+  }
   reg_find(c, 0xdaf4)->write = control_write;
   reg_find(c, 0xdafc)->write = status_write;
   reg(c, 0xceec, "OA_TLB_INV_CR", 0, ONES)->write = done_write;
@@ -40,6 +45,7 @@ void gt_oa_new(struct card *c) {
   for (u32 u = 0; u < 3; u++)
     for (u32 i = 0; i < COUNT(OAM); i++) {
       struct reg *r = reg(c, units[u] + OAM[i].off, OAM[i].name, 0, ONES);
+      r->domain = ALWAYS;
       if (i == 0) r->write = control_write;
       if (i == 1) r->masked = true;
       if (i == 2) r->write = status_write;
