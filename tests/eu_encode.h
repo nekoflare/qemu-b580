@@ -136,6 +136,16 @@ static void eu_encode(const struct inst *i, u32 *words) {
     PUT_(121, 113, e >> 11);
     PUT_(91, 81, e);
     PUT_(103, 99, i->second_length);
+    if (i->extended_in_a0) {
+      PUT_(49, 49, 1);
+      PUT_(42, 40, i->extended_from / 4);
+      PUT_(127, 124, i->extra >> 28);
+      PUT_(97, 96, i->extra >> 26);
+      PUT_(65, 64, i->extra >> 24);
+      PUT_(47, 43, i->extra >> 19);
+      PUT_(39, 36, i->extra >> 12);
+      break;
+    }
     PUT_(127, 124, x >> 28);
     PUT_(97, 96, x >> 26);
     PUT_(65, 64, x >> 24);

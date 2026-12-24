@@ -5,7 +5,7 @@
 //   gpu_code                 all of it, on llvmpipe (which has to be there)
 //   gpu_code -d NAME         on the device that has this in its name
 //   gpu_code -n N -k K       so many programs of each kind, of so many instructions; EU_SEED=N: others
-//   gpu_code KIND            only instructions, functions, programs or wild ones
+//   gpu_code KIND            only instructions, functions, programs, wild ones or memory
 //   gpu_code -l -o N KIND    only the Nth of those programs, and what it is if it's wrong; with -m: made as small as can be
 //   gpu_code -w DIRECTORY    writes each module there, and does no more with it
 //   gpu_code -v              has spirv-val look at each
@@ -50,7 +50,14 @@ struct region {
 };
 static struct region regions[16];
 static u32 regions_n;
+/** Memory that programs have to do with, twice: 0: what eu.c alone does with it; 1: the device's, and what the CPU does for it. */
+static u32 side;
+static u8 *memory_at(u64 va, bool write);
 u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who) {
+  if (va >= 1ull << 40) {
+    *left = PAGE - va % PAGE;
+    return memory_at(va, write);
+  }
   for (u32 n = 0; n < regions_n; n++) {
     const struct region *r = &regions[n];
     if (va < r->at || va >= r->at + r->size) continue;
@@ -94,13 +101,36 @@ static u32 number(u32 type) {
   return how == 0 ? WHOLE_ONES[any(COUNT(WHOLE_ONES))] : how == 1 ? any(1000) : bits32();
 }
 
+// ------------------------------------------------------- memory of programs
+
+/**
+ * Regions of 2 MiB from GUEST on: one of pages, which lie anywhere, some of them missing, some only there to be read on the device, and
+ * which each thread has two of for itself; one in one piece; and one with a page of surfaces' states, and data that's only read.
+ */
+#define GUEST 0x7f1200200000ull
+enum { REGION = 2 << 20, WINDOW = 2 * PAGE, STATES = 2 * REGION, DATA = STATES + PAGE, DATA_BYTES = 4 * PAGE, MEMORY_BYTES = 3 * REGION };
+static struct gpu_buffer shared;
+static u8 *plain;
+/** Of each page of the first and the third region: where it is in `shared`; ONES: nowhere. Whether it can't be written there. */
+static u32 page_is[1024];
+static bool only_read[1024];
+static u8 *memory_at(u64 va, bool write) {
+  if (va < GUEST || va >= GUEST + MEMORY_BYTES) return NULL;
+  const u32 at = (u32)(va - GUEST), page = at / PAGE, n = page >= 1024 ? page - 512 : page;
+  if (page < 512 || page >= 1024) {
+    if (page_is[n] == ONES) return NULL;
+    return side == 0 ? plain + at : (u8 *)shared.map + page_is[n] * PAGE + at % PAGE;
+  }
+  return side == 0 ? plain + at : (u8 *)shared.map + at;
+}
+
 // ------------------------------------------------------------------ a device
 
 enum { CODE = 0x100000, THREADS = 64 };
 static struct gpu_device *device;
 static struct gpu_buffer near, back;
 /** Where things are in the two buffers. */
-enum { STARTS = 0, GIVEN = 0x10000, HOWS = 0, LEFTS = 0x1000, REGISTERS = 0x10000 };
+enum { STARTS = 0, TABLE = 0x4000, PAGES = 0x8000, MARKED = 0xc000, GIVEN = 0x10000, HOWS = 0, LEFTS = 0x1000, REGISTERS = 0x10000, SLM = 0x300000 };
 static const char *write_to;
 static bool validate;
 /** Instructions of a program that's made. */
@@ -110,7 +140,9 @@ static u64 gpu_time, words_made;
 
 struct shader {
   u32 code[4096], n;
-  u32 grfs, lanes, cr0;
+  u32 grfs, lanes, cr0, slm;
+  /** It has to do with memory. */
+  bool memory;
   /** How many instructions it's long, for what's said. */
   u32 steps;
   struct inst list[1024];
@@ -129,6 +161,22 @@ static const u8 *came_back(u32 thread, u32 grf) {
   return (const u8 *)back.map + REGISTERS + (thread * each + at) * 64;
 }
 
+/** Memory as gpu.h has the device find it. */
+static void make_table(void) {
+  struct gpu_region *const table = (void *)((u8 *)near.map + TABLE);
+  u64 *const pages = (void *)((u8 *)near.map + PAGES);
+  memset(table, 0, 8 * sizeof *table);
+  for (u32 n = 0; n < 1024; n++) pages[n] = page_is[n] == ONES ? 0 : (shared.at + page_is[n] * (u64)PAGE) | GPU_THERE | (only_read[n] ? 0 : GPU_WRITES);
+  for (u32 r = 0; r < 3; r++) {
+    const u32 region = (u32)(GUEST >> 21) + r + 1;
+    u32 at = region * 0x9e3779b1u >> 12;
+    while (table[at & 7].region != 0) at++;
+    table[at & 7] = (struct gpu_region){.region = region, .marks = near.at + MARKED};
+    if (r == 1) table[at & 7].to = (shared.at + REGION) | GPU_THERE | GPU_WRITES;
+    else table[at & 7].pages = near.at + PAGES + (r == 2 ? 512 * 8 : 0);
+  }
+}
+
 static double seconds(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -136,7 +184,7 @@ static double seconds(void) {
 }
 /** Has a shader's threads run there. false: it can't be (which made.why says), or was told. */
 static bool run_there(const struct shader *x, const char *name, bool all) {
-  const struct gpu_ask ask = {.code = (const u8 *)x->code, .bytes = x->n * 4, .grfs = x->grfs, .lanes = x->lanes, .cr0 = x->cr0,
+  const struct gpu_ask ask = {.code = (const u8 *)x->code, .bytes = x->n * 4, .grfs = x->grfs, .lanes = x->lanes, .cr0 = x->cr0, .slm = x->slm, .group = x->slm != 0,
                               .given = {{GPU_THREAD, 0, 128}}, .can = gpu_device_can(device)};
   if (!gc_make(&ask, &made, all)) return false;
   words_made += made.count;
@@ -165,8 +213,10 @@ static bool run_there(const struct shader *x, const char *name, bool all) {
     memcpy((u8 *)near.map + GIVEN + t * 128 * 64, before[t].grf, 128 * 64);
   }
   memset(back.map, 0, REGISTERS);
-  const struct gpu_push push = {.threads = THREADS, .budget = 1000, .starts = near.at + STARTS, .given = {near.at + GIVEN}, .hows = back.at + HOWS,
-                                .lefts = back.at + LEFTS, .registers = back.at + REGISTERS};
+  if (x->memory) make_table();
+  const struct gpu_push push = {.table = near.at + TABLE, .regions = 7, .surfaces = GUEST + STATES, .bindless = GUEST + STATES + 0x400,
+                                .binding_table = GUEST + STATES + 0x800, .general = GUEST, .instructions = CODE, .threads = THREADS, .budget = 1000, .starts = near.at + STARTS, .given = {near.at + GIVEN}, .hows = back.at + HOWS,
+                                .lefts = back.at + LEFTS, .registers = back.at + REGISTERS, .slm = back.at + SLM};
   u64 ns = 0;
   bool good = gpu_begin(device);
   if (good) gpu_dispatch(device, p, &push, sizeof push, (THREADS + made.invocations - 1) / made.invocations);
@@ -207,6 +257,7 @@ static void run_here(struct card *c, const struct shader *x, u64 most) {
   }
 }
 
+/** The same, or none both. */
 static bool same_numbers(u32 type, u32 a, u32 b) {
   if (a == b) return true;
   // (One that's none is as good as another.)
@@ -547,10 +598,12 @@ static void compute(struct writer *w) {
 /** A program goes on with nothing new after so many. */
 static u32 most_steps = 60;
 static void statements(struct writer *w, u32 many);
+static void message(struct writer *w);
 static void statement(struct writer *w) {
   const u32 how = any(w->depth < 4 ? 14 : 8), inner = w->inner, loop_end = w->loop_end;
   if (w->x->steps > most_steps) return;
-  if (how < 5) compute(w);
+  if (w->x->memory && any(3) == 0) message(w);
+  else if (how < 5) compute(w);
   else if (how < 7 && w->loop_end != ONES) {
     const u32 f = some_flag(w);
     compare(w, f);
@@ -642,9 +695,8 @@ static void statements(struct writer *w, u32 many) {
 /** What a thread sent to somebody who isn't there: that's what's compared of it. */
 static struct sent_to {
   u32 lanes, bytes, times;
-  u8 of[46 * 64];
+  _Alignas(4) u8 of[46 * 64];
 } sent[2][THREADS];
-static u32 side;
 static bool gets(struct card *c, struct thread *t, const struct message *m) {
   struct sent_to *const s = &sent[side][t->number % THREADS];
   if (m->sfid == TO_GATEWAY) return true;
@@ -668,7 +720,14 @@ static void send_it(struct shader *x, u32 from, u32 many, u32 more_from, u32 mor
   if (!add(x, &i)) bug("the test's last message isn't one");
 }
 /** Has eu.c go on with a thread to its end; false: that's too far off. */
+static u8 slm[2][THREADS][4096];
 static bool goes_on(struct card *c, struct thread *p, u32 number_of_it) {
+  p->slm = slm[side][number_of_it];
+  p->slm_bytes = sizeof slm[0][0];
+  p->surfaces = GUEST + STATES;
+  p->bindless = GUEST + STATES + 0x400;
+  p->binding_table = GUEST + STATES + 0x800;
+  p->general = GUEST;
   p->job = &job;
   p->kind = "shader";
   p->instructions = p->instruction_base = CODE;
@@ -679,8 +738,33 @@ static bool goes_on(struct card *c, struct thread *p, u32 number_of_it) {
   return r != RUNS;
 }
 static u32 stopped_for[8], ended_there;
+static void list(const struct shader *x) {
+  for (u32 k = 0; k < x->steps && loud; k++) {
+    char text[200];
+    eu_text(&x->list[k], text, sizeof text);
+    printf("%4x %s\n", k * 16, text);
+  }
+}
+/** Memory is the same on both sides; `what` it was that ran. */
+static void same_memory(const char *name) {
+  for (u32 p = 0; p < MEMORY_BYTES / PAGE; p++) {
+    const u32 n = p >= 1024 ? p - 512 : p;
+    if ((p < 512 || p >= 1024) && page_is[n] == ONES) continue;
+    const u8 *const a = plain + p * PAGE, *const b = (u8 *)shared.map + (p < 512 || p >= 1024 ? page_is[n] : p) * PAGE;
+    if (memcmp(a, b, PAGE) == 0) continue;
+    u32 at = 0;
+    // (What an atomic of floats that aren't numbers gives is none, whichever.)
+    while (at < PAGE && same_numbers(F, *(const u32 *)(const void *)(a + at), *(const u32 *)(const void *)(b + at))) at += 4;
+    if (at == PAGE) continue;
+    check(false, "%s: memory at byte %x of page %x has %02x, not %02x", name, at, p, b[at], a[at]);
+    return;
+  }
+  check(true, " ");
+}
 /** The threads of a program: on the device, whose rest the CPU does; and all on the CPU. What they send has to be the same. */
+static void fill_memory(void);
 static void whole(struct card *c, const struct shader *x, const char *name) {
+  if (x->memory) fill_memory();
   if (!run_there(x, name, false)) {
     check(false, "%s can't be: %s", name, made.why);
     return;
@@ -726,12 +810,13 @@ static void whole(struct card *c, const struct shader *x, const char *name) {
     for (u32 r = 0; r < GRFS; r++)
       if (came_back(t, r) != NULL) memcpy(p->grf[r], came_back(t, r), 64);
     side = 1;
+    memcpy(slm[1][t], (u8 *)back.map + SLM + t * x->slm, x->slm);
     const u32 ip = left->ip;
     check(goes_on(c, p, t), "%s: thread %u, which stopped at byte %x (%u), doesn't end on the CPU", name, t, ip, left->why);
     const struct sent_to *const a = &sent[0][t], *const b = &sent[1][t];
-    if (a->times == b->times && a->lanes == b->lanes && memcmp(a->of, b->of, a->bytes) == 0) continue;
     u32 at = 0;
-    while (at < a->bytes && a->of[at] == b->of[at]) at++;
+    while (at < a->bytes && same_numbers(F, *(const u32 *)(const void *)(a->of + at), *(const u32 *)(const void *)(b->of + at))) at += 4;
+    if (a->times == b->times && a->lanes == b->lanes && at == a->bytes) continue;
     check(false, "%s: thread %u of lanes %08x stopped at byte %x (%u): it sent %u times (not %u) for lanes %x (%x), and byte %u of that is %02x, not %02x", name, t,
           before[t].lanes, ip, left->why, b->times, a->times, b->lanes, a->lanes, at, b->of[at], a->of[at]);
     if (loud) {
@@ -751,17 +836,17 @@ static void whole(struct card *c, const struct shader *x, const char *name) {
       }
       putchar('\n');
     }
-    for (u32 k = 0; k < x->steps && loud; k++) {
-      char text[200];
-      eu_text(&x->list[k], text, sizeof text);
-      printf("%4x %s\n", k * 16, text);
-    }
+    list(x);
     return;
   }
+  const int failed = failures;
+  if (x->memory) same_memory(name);
+  if (failures != failed) list(x);
 }
 /** Which of them alone is done; and whether what's wrong with it is made smaller: whatever of it doesn't matter becomes nop. */
 static u32 only_one = ONES;
 static bool smaller;
+static void fill_memory(void);
 static void make_smaller(struct card *c, struct shader *x, const char *name) {
   const bool told = loud;
   loud = false;
@@ -781,7 +866,120 @@ static void make_smaller(struct card *c, struct shader *x, const char *name) {
   loud = told;
   whole(c, x, name);
 }
-static void programs(struct card *c, u32 many, bool wild) {
+/** What threads find: numbers of all sorts, states of surfaces, and pages here and there. */
+static void fill_memory(void) {
+  static u64 was;
+  if (was == 0) was = 1;
+  const u64 seed_then = seed;
+  for (u32 n = 0; n < 1024; n++) page_is[n] = ONES;
+  // (Pages of the first region lie in the device's first, in another order; the third's in its third.)
+  for (u32 n = 0; n < 2 * THREADS; n++) {
+    page_is[n] = (n * 37 + 11) % 512;
+    only_read[n] = n % 11 == 5;
+    if (n % 41 == 7) page_is[n] = ONES;
+  }
+  for (u32 n = 0; n < 8; n++) page_is[512 + n] = 1024 + (n * 5 + 3) % 512;
+  for (u32 at = 0; at < MEMORY_BYTES; at += 4) {
+    if (at >= WINDOW * THREADS && at < REGION) at = REGION;
+    if (at >= REGION + WINDOW * THREADS && at < STATES) at = STATES;
+    if (at >= DATA + DATA_BYTES) break;
+    const u32 v = number(any(2) ? D : F);
+    memcpy(plain + at, &v, 4);
+  }
+  // Buffers of sizes that end somewhere (the last isn't there), scratch memory of 512 bytes a thread, and none.
+  memset(plain + STATES, 0, PAGE);
+  for (u32 n = 0; n < 8; n++) {
+    u32 w[16] = {0};
+    const u32 bytes = n == 0 ? DATA_BYTES : 64 + n * 100 * 4;
+    u64 at = GUEST + DATA + (n & 3) * PAGE - (n == 3 ? 64 : 0);
+    w[0] = (n == 6 ? 6u : n == 5 ? 7u : 4u) << 29;
+    w[2] = ((bytes - 1) & 127) | ((bytes - 1) >> 7 & 0x3fff) << 16;
+    w[3] = (bytes - 1) >> 21 << 21;
+    if (n == 6) w[2] = 0, w[3] = 511, at = GUEST + REGION + 0x100000;
+    w[8] = (u32)at;
+    w[9] = (u32)(at >> 32);
+    memcpy(plain + STATES + n * 64, w, 64);
+    memcpy(plain + STATES + 0x400 + n * 64, w, 64);
+    const u32 slot = n * 64;
+    memcpy(plain + STATES + 0x800 + n * 4, &slot, 4);
+  }
+  seed = seed_then;
+  for (u32 p = 0; p < MEMORY_BYTES / PAGE; p++) {
+    const u32 n = p >= 1024 ? p - 512 : p;
+    if (p >= 512 && p < 1024) memcpy((u8 *)shared.map + p * PAGE, plain + p * PAGE, PAGE);
+    else if (page_is[n] != ONES) memcpy((u8 *)shared.map + page_is[n] * PAGE, plain + p * PAGE, PAGE);
+  }
+  memset(slm, 0, sizeof slm);
+}
+/** Where the registers for messages are: addresses of 64 bits, of the thread's own pages and its part of the large region; within
+ *  buffers and shared memory, of 32. */
+enum { AT_PAGES = 20, AT_REGION = 24, AT_BUFFER = 28, AT_SCRATCH, AT_SHARED };
+/** A message for memory. r8 to r15 is what's sent and what comes. */
+static void message(struct writer *w) {
+  const u32 lanes = w->x->lanes, how = any(12);
+  struct inst i = with_lanes(OP_SEND, lanes);
+  static const u8 KINDS[] = {2, 2, 2, 2, 3, 4, 5, 6, 0, 1};
+  u32 kind = KINDS[any(COUNT(KINDS))];
+  static const u8 IN_REGISTERS[8] = {1, 2, 4, 8, 4, 4, 4, 0};
+  const bool shared_one = how < 3, buffer = !shared_one && how < 6, turned = !shared_one && any(6) == 0;
+  bool store = any(2), atomics = !turned && !buffer && any(5) == 0;
+  // (Buffers but the scratch one have what all threads see: it's only read.)
+  u32 surface = any(8);
+  if (buffer && store) surface = 6;
+  if (buffer && surface == 7) surface = 0;
+  static const u8 ATOMICS[] = {8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26};
+  u32 op = atomics ? ATOMICS[any(COUNT(ATOMICS))] : any(2) ? store ? 6 : 2 : store ? 4 : 0;
+  u32 many_code = any(4), mask = 1 + any(15), many = many_code + 1;
+  if (turned) {
+    op = store ? 4 : 0;
+    kind = any(3) ? 2 : 3;
+    many_code = any(kind == 2 ? 7 : 6);
+    static const u8 NUMBERS[8] = {1, 2, 3, 4, 8, 16, 32, 64};
+    many = NUMBERS[many_code];
+    i = with_lanes(OP_SEND, 1);
+    i.no_mask = true;
+  } else if (op == 2 || op == 6) many = (u32)__builtin_popcount(mask), many_code = mask;
+  // (Sums of floats in shared memory have denormals as the program's own have them.)
+  if (shared_one && atomics && (op == 19 || op == 20)) op = 12;
+  if (atomics) {
+    kind = gpu_device_can(device)->atomics64 && !shared_one && any(4) == 0 && (op < 19 || op > 23) ? 3 : 2;
+    many = 1, many_code = 0;
+  }
+  const u32 room = IN_REGISTERS[kind], step = ((lanes > 16 ? 32 : 16) * room + 63) / 64;
+  const u32 grfs = turned ? (many * room + 63) / 64 : many * step;
+  if (grfs > 8) return;
+  const u32 given = atomics ? (op == 18 || op == 23 ? 2 : op < 11 ? 0 : 1) * step : store ? grfs : 0;
+  const bool answer = atomics ? any(3) != 0 : !store;
+  i.function = shared_one ? TO_SLM : TO_UGM;
+  i.bindless = !shared_one;
+  const u32 wide = shared_one || buffer ? 2 : 3, addresses = turned ? 1 : wide == 3 ? (lanes * 8 + 63) / 64 : (lanes * 4 + 63) / 64;
+  const u32 where = shared_one ? AT_SHARED : buffer ? surface == 6 ? AT_SCRATCH : AT_BUFFER : any(2) ? AT_PAGES : AT_REGION;
+  const u32 by = !buffer ? 0 : 1 + any(3);
+  i.descriptor = op | wide << 7 | kind << 9 | many_code << 12 | (turned ? 1u << 15 : 0) | (answer ? (atomics ? step : grfs) << 20 : 0) | addresses << 25 | by << 29;
+  if (buffer && by == 3) i.extended = surface << 24;
+  else if (buffer) {
+    // (Said by the instruction there's no room for all of it: a0 has it, as in Mesa's code.)
+    const u32 a = any(8);
+    struct inst move_it = with_lanes(OP_MOV, 1);
+    move_it.no_mask = true;
+    move_it.dst = (struct operand){.file = ARF, .nr = A_ADDRESS << 4, .sub = (u8)(4 * a), .type = UD, .hstride = 1};
+    move_it.src[0] = constant(UD, surface << 6);
+    put(w, move_it);
+    i.extended_in_a0 = true;
+    i.extended_from = (u8)(4 * a);
+    // (An offset of a few numbers.)
+    if (any(3) == 0) i.extra = (u32)any(4) << 14;
+  } else if (any(4) == 0) i.extended = (u32)(8 * any(4)) << 12;
+  if (i.no_mask == false && any(4) == 0) i.predicate = P_NORMAL, i.flag = (u8)some_flag(w), i.inverse = any(2);
+  i.dst = answer ? (struct operand){.file = GRF, .nr = 8, .type = UD} : nowhere(UD);
+  i.src[0] = (struct operand){.file = GRF, .nr = (u8)where, .type = UD};
+  i.src[1] = given == 0 ? nowhere(UD) : (struct operand){.file = GRF, .nr = (u8)(8 + any(8 - given + 1)), .type = UD};
+  i.second_length = (u8)given;
+  // (The extended descriptor's lower bits are the second length, where it isn't said by itself.)
+  if (eu_refuses(&i, 128) != NULL) return;
+  put(w, i);
+}
+static void programs(struct card *c, u32 many, bool wild, bool memory) {
   static struct shader x;
   char name[80];
   for (u32 n = 0; n < many; n++) {
@@ -789,6 +987,8 @@ static void programs(struct card *c, u32 many, bool wild) {
     x.grfs = 128;
     x.lanes = 16;
     x.cr0 = 0;
+    x.memory = memory;
+    x.slm = memory ? sizeof slm[0][0] : 0;
     struct writer w = {.x = &x, .loop_end = ONES};
     w.inner = w.end = label(&w);
     for (u32 f = 0; f < 4; f++) {
@@ -796,6 +996,7 @@ static void programs(struct card *c, u32 many, bool wild) {
       i.src[0].sub = (u8)(f * 4);
       put(&w, i);
     }
+    most_steps = memory ? 20 : 60;
     if (!wild) statements(&w, 3 + any(8));
     else {
       static const u8 JUMPS[] = {OP_IF, OP_ELSE, OP_ENDIF, OP_WHILE, OP_BREAK, OP_CONT, OP_HALT, OP_GOTO, OP_JOIN, OP_JMPI, OP_BRC, OP_BRD};
@@ -821,7 +1022,23 @@ static void programs(struct card *c, u32 many, bool wild) {
       if (before[t].lanes == 0) before[t].lanes = 1;
       for (u32 at = 0; at < 128 * 16; at++) ((u32 *)before[t].grf)[at] = at / 16 == 6 ? any(6) : any(2) ? any(8) : number(D);
     }
-    snprintf(name, sizeof name, "%s%u", wild ? "wild" : "program", n);
+    for (u32 t = 0; t < THREADS && memory; t++) {
+      // (No two lanes write to the same place in one message, as nobody knows who'd be the last.)
+      const u32 mix = any(64) * 2 + 1, first = any(128), by = any(16) * 4, orderly = any(3);
+      for (u32 lane = 0; lane < 16; lane++) {
+        // Most lie well within; now and then one goes over a page's end, or isn't at a multiple.
+        const u32 slot = (lane * mix + first) % 126, odd = any(400) == 0 ? any(8) : 0;
+        const u64 a = GUEST + t * WINDOW + (orderly == 0 ? lane : slot) * 64 + by + odd, b = GUEST + REGION + t * WINDOW + slot * 64 + by;
+        const u32 d = any(8) == 0 ? any(DATA_BYTES) & ~3u : any(120) * 4, e = lane * 256 + any(48) * 4 + (any(300) == 0 ? 4096 : 0) + (1u << 28);
+        const u32 f = (lane * mix + first) % 16 * 32;
+        memcpy(before[t].grf[AT_PAGES] + lane * 8, &a, 8);
+        memcpy(before[t].grf[AT_REGION] + lane * 8, &b, 8);
+        memcpy(before[t].grf[AT_BUFFER] + lane * 4, &d, 4);
+        memcpy(before[t].grf[AT_SCRATCH] + lane * 4, &f, 4);
+        memcpy(before[t].grf[AT_SHARED] + lane * 4, &e, 4);
+      }
+    }
+    snprintf(name, sizeof name, "%s%u", wild ? "wild" : memory ? "memory" : "program", n);
     const int failed = failures;
     if (only_one == ONES || only_one == n) whole(c, &x, name);
     if (smaller && failures != failed) make_smaller(c, &x, name);
@@ -850,13 +1067,17 @@ int main(int argc, char **args) {
     printf("gpu_code: nothing's tried, as there's no device %s: %s\n", name, why);
     return 0;
   }
-  if (!gpu_buffer_new(device, &near, 4 * MIB, GPU_FAR) || !gpu_buffer_new(device, &back, 4 * MIB, GPU_FAR)) bug("no memory of the device's");
+  if (!gpu_buffer_new(device, &near, 4 * MIB, GPU_FAR) || !gpu_buffer_new(device, &back, 4 * MIB, GPU_FAR) ||
+      !gpu_buffer_new(device, &shared, MEMORY_BYTES, GPU_FAR))
+    bug("no memory of the device's");
   regions[regions_n++] = (struct region){CODE, 16 * PAGE, aligned_alloc(PAGE, 16 * PAGE)};
+  plain = calloc(1, MEMORY_BYTES);
   eu_new(&card);
   if (only == NULL || strcmp(only, "instructions") == 0) instructions(&card, many, false);
   if (only == NULL || strcmp(only, "functions") == 0) instructions(&card, only == NULL ? 1 : many, true);
-  if (only == NULL || strcmp(only, "programs") == 0) programs(&card, many, false);
-  if (only == NULL || strcmp(only, "wild") == 0) programs(&card, many, true);
+  if (only == NULL || strcmp(only, "programs") == 0) programs(&card, many, false, false);
+  if (only == NULL || strcmp(only, "wild") == 0) programs(&card, many, true, false);
+  if (only == NULL || strcmp(only, "memory") == 0) programs(&card, many, false, true);
   u32 kinds = 0, done = 0;
   for (u32 n = 0; n < COUNT(done_of); n++) kinds += done_of[n] != 0, done += done_of[n];
   static const char *const NAMES[16] = {[M_INV] = "inv", [M_LOG] = "log", [M_EXP] = "exp", [M_SQRT] = "sqrt", [M_RSQ] = "rsq", [M_SIN] = "sin", [M_COS] = "cos"};
@@ -868,6 +1089,7 @@ int main(int argc, char **args) {
          gpu_device_name(device), done, kinds, refused_n, compiling, (double)words_made * 1e-6, (double)gpu_time * 1e-6);
   gpu_buffer_free(device, &near);
   gpu_buffer_free(device, &back);
+  gpu_buffer_free(device, &shared);
   gpu_device_close(device);
   printf("gpu_code: %d checks, %d failed\n", checks, failures);
   return failures != 0;

@@ -59,7 +59,7 @@ static const char *stops(const struct gc *g, const struct inst *i) {
   case FORM_SEND: return gc_send_cannot(g, i);
   }
   if (i->op == OP_SYNC) {
-    if (i->function == S_BAR) return "barriers aren't translated";
+    if (i->function == S_BAR) return g->a->group != 0 && g->a->barriers && i->no_mask ? NULL : "a barrier where there's no group";
     return i->function == S_NOP || i->function == S_ALLRD || i->function == S_ALLWR || i->function == S_FENCE ? NULL : "sync.host isn't translated";
   }
   return NULL;
@@ -69,6 +69,8 @@ static void begins(struct places *p, u32 ip) {
   p->begins[ip / 8] = true;
   p->todo[p->todo_n++] = ip;
 }
+/** It waits for others of its group. */
+bool gc_is_bar(const struct gc_step *s) { return s->stops == NULL && s->i.op == OP_SYNC && s->i.function == S_BAR; }
 /** It goes on with what lies behind it, here or on the CPU. */
 static bool stays(const struct gc_step *s) { return !s->lost_way && s->i.form != FORM_BRANCH && !(s->i.form == FORM_SEND && s->i.ends); }
 /** A jump whose ways are known. */
@@ -98,6 +100,7 @@ static void read_from(struct gc *g, struct places *p, u32 ip) {
     s->halves = s->stops == NULL && s->i.form != FORM_SEND && s->i.form != FORM_BRANCH && s->i.form != FORM_NOP && clobbers(g, &s->i);
     if (stays(s)) {
       ip += s->i.bytes;
+      if (gc_is_bar(s) && inside(g, ip)) begins(p, ip);
       continue;
     }
     if (!jumps(s)) return;
@@ -156,7 +159,7 @@ static void make_blocks(struct gc *g, const struct places *p) {
     while (o < out && beyond[o] < s->ip) g->blocks[b++] = (struct gc_block){.ip = beyond[o++], .ends = true, .lost_way = true};
     if (!behind || p->begins[s->ip / 8]) g->blocks[b++] = (struct gc_block){.ip = s->ip, .first = k};
     g->blocks[b - 1].count++;
-    open = stays(s);
+    open = stays(s) && !gc_is_bar(s);
   }
   while (o < out) g->blocks[b++] = (struct gc_block){.ip = beyond[o++], .ends = true, .lost_way = true};
   g->blocks_n = b;
@@ -286,9 +289,9 @@ bool gc_nobody_waits(const struct gc *g, const struct gc_block *b) {
   for (u32 w = 0; w < g->waits_n; w++) any |= b->waits[w];
   return any == 0;
 }
-/** eu.c's flow(): where a thread goes on here after a block, and where lanes may wait then besides those who did already. */
+/** eu.c's flow(): where a thread goes on after a block, here or on the CPU, and where lanes may wait then besides those who did already. */
 u32 gc_ways(const struct gc *g, const struct gc_block *b, struct gc_way *ways) {
-  if (b->ends) return 0;
+  if (b->next == GC_NONE) return 0;
   ways[0] = (struct gc_way){.to = b->next};
   if (b->jip == GC_NONE) return 1;
   const u32 op = g->steps[b->first + b->count - 1].i.op;
@@ -407,6 +410,11 @@ static void want_message(const struct gc *g, const struct inst *i, u8 *live) {
   wants_run(live, a * 64, many * 64, ANY);
   wants_run(live, b * 64, more * 64, ANY);
 }
+/** Written by an instruction's lane n: nobody wants what was there, if all of them write, or if it's only wanted by that lane. */
+static void done_with(u8 *live, u32 at, u32 bytes, const struct inst *i, u32 n) {
+  for (u32 k = 0; k < bytes && at + k < GC_BYTES; k++)
+    if (i->no_mask || live[at + k] == n + i->first + 1) live[at + k] = 0;
+}
 /** And what it writes to for sure, of what memory gives: each lane its own. */
 static void gets_message(const struct gc *g, const struct inst *i, u8 *live) {
   const u32 d = i->descriptor, op = d & 63, kind = d >> 9 & 7;
@@ -424,10 +432,7 @@ static void gets_message(const struct gc *g, const struct inst *i, u8 *live) {
   const u32 step = ((i->lanes > 16 ? 32 : 16) * size + 63) / 64 * 64;
   for (u32 k = 0; k < many; k++)
     for (u32 n = 0; n < i->lanes; n++)
-      for (u32 b = 0; b < size; b++) {
-        const u32 at = to + k * step + n * size + b;
-        if (at < end && at < ARF0 && (i->no_mask || live[at] == n + i->first + 1)) live[at] = 0;
-      }
+      if (to + k * step + (n + 1) * size <= end) done_with(live, to + k * step + n * size, size, i, n);
 }
 /** Back over a step: what was wanted after it, made what's wanted before. */
 static void back_over(const struct gc *g, const struct gc_step *s, u8 *live) {
@@ -450,12 +455,19 @@ static void back_over(const struct gc *g, const struct gc_step *s, u8 *live) {
     for (u32 n = 0; n < i->lanes && !null(&i->dst); n++) {
       const i32 at = eu_lane(g->who, i, &i->dst, false, n);
       const u32 size = type_size(i->dst.type);
-      for (u32 k = 0; k < size && at >= 0 && (u32)at + size <= GC_BYTES; k++)
-        if (i->no_mask || live[(u32)at + k] == n + i->first + 1) live[(u32)at + k] = 0;
-      if (at >= ARF0 + ACC && at < ARF0 + ACC + 128 && (i->no_mask || i->lanes > 8))
-        for (u32 k = 0; k < 4; k++) live[ARF0 + ACC_HIGH + (((u32)at - ARF0 - ACC) & ~3u) + k] = 0;
+      if (at >= 0) done_with(live, (u32)at, size, i, n);
+      if (at >= ARF0 + ACC && at < ARF0 + ACC + 128) done_with(live, ARF0 + ACC_HIGH + (((u32)at - ARF0 - ACC) & ~3u), 4, i, n);
     }
   }
+  // (Those that take an accumulator without saying so, or leave something there.)
+  const bool takes = i->op == OP_MAC || i->op == OP_MACH || i->op == OP_MACL, leaves = i->op == OP_ADDC || i->op == OP_SUBB || i->op == OP_MACH || i->op == OP_MACL;
+  const u32 each = i->op != OP_MAC || !type_float(i->src[0].type) ? 4 : type_size(i->src[0].type);
+  if (leaves && i->predicate == P_NONE)
+    for (u32 n = 0; n < i->lanes; n++) {
+      const u32 at = (n + i->first % 16) * 4 % 1024;
+      done_with(live, ARF0 + ACC + at, 4, i, n);
+      done_with(live, ARF0 + ACC_HIGH + at % 128, 4, i, n);
+    }
   if (send) {
     gets_message(g, i, live);
     want_message(g, i, live);
@@ -476,8 +488,11 @@ static void back_over(const struct gc *g, const struct gc_step *s, u8 *live) {
       if (at >= 0) wants_run(live, (u32)at, type_size(o->type), one ? ANY : n + i->first + 1);
     }
   }
-  if (i->op == OP_MAC || i->op == OP_MACH || i->op == OP_MACL)
-    for (u32 k = 0; k < ACC_HIGH + 128 - ACC; k++) want(live, ARF0 + ACC + k, ANY);
+  for (u32 n = 0; n < i->lanes && takes; n++) {
+    const u32 at = (n + i->first % 16) * each % 1024, who = i->no_mask ? ANY : n + i->first + 1;
+    wants_run(live, ARF0 + ACC + at, each, who);
+    if (each == 4) wants_run(live, ARF0 + ACC_HIGH + at % 128, 4, who);
+  }
 }
 static bool joins(u8 *to, const u8 *from) {
   if (memcmp(to, from, GC_BYTES) == 0) return false;
@@ -530,24 +545,59 @@ static void find_wanted(struct gc *g) {
   }
 }
 
+/** A thread may stop before it. (Before others it may, too, by a loop that takes long; and a block's beginning.) */
+static bool may_stop(const struct gc_step *s) { return s->stops != NULL || s->i.form == FORM_SEND || gc_is_bar(s); }
+/**
+ * Registers that come back of whoever stops: all that's wanted anywhere a thread can stop, or go on after that. It's so for a program,
+ * wherever it's asked to begin.
+ */
+static void find_kept(struct gc *g) {
+  static _Thread_local u8 live[GC_BYTES];
+  for (u32 n = 0; n < g->blocks_n; n++) {
+    const struct gc_block *const b = &g->blocks[n];
+    bool all = false;
+    for (u32 k = 0; k < g->blocks_n && !all; k++) {
+      const struct gc_block *const from = &g->blocks[k];
+      all = k >= n && (from->next == n || from->jip == n || from->uip == n);
+    }
+    for (u32 k = 0; k <= b->count; k++) {
+      const bool here = (k == 0 && all) || (k < b->count && may_stop(&g->steps[b->first + k])) || (k > 0 && may_stop(&g->steps[b->first + k - 1]));
+      if (!here) continue;
+      gc_wanted(g, b, k, live);
+      for (u32 at = 0; at < g->a->grfs * GRF_BYTES; at++)
+        if (live[at] != 0) g->kept[at / GRF_BYTES / 64] |= BIT64(at / GRF_BYTES % 64);
+    }
+  }
+}
+
 bool gc_read(struct gc *g) {
   const u32 slots = g->a->bytes / 8 + 2;
   struct places p = {room(slots * 4), room(slots), room(slots * 4), 0};
   g->steps = room((g->a->bytes / 8 + 1) * sizeof *g->steps);
   if (g->a->bytes < 8 || g->a->bytes > GC_MOST * 16) gc_fail(g, "a program of %u bytes", g->a->bytes);
-  else begins(&p, 0);
+  else {
+    begins(&p, 0);
+    // (It may be behind what a thread stops at, where nothing else begins.)
+    if (g->a->from != 0 && inside(g, g->a->from)) begins(&p, g->a->from);
+  }
   while (p.todo_n > 0 && !g->failed) read_from(g, &p, p.todo[--p.todo_n]);
   if (!g->failed) make_blocks(g, &p);
   free(p.step);
   free(p.begins);
   free(p.todo);
   if (g->failed) return false;
+  g->from = g->a->from == 0 ? 0 : block_at(g, g->a->from);
+  if (g->from == GC_NONE) {
+    gc_fail(g, "there's no instruction to go on from at byte %x", g->a->from);
+    return false;
+  }
   find_cr0(g);
   choose_cr0(g);
   choose_stops(g);
   find_waits(g);
   if (g->keep_all) find_named(g);
   find_wanted(g);
+  find_kept(g);
   return !g->failed;
 }
 void gc_forget(struct gc *g) {

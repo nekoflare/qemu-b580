@@ -405,14 +405,62 @@ void spv_poke(struct spirv *s, u32 type, u32 address, u32 value, u32 align) {
 u32 spv_label(struct spirv *s) { return s->ids++; }
 void spv_at(struct spirv *s, u32 label) { DO(s, OpLabel, label); }
 void spv_goto(struct spirv *s, u32 label) { DO(s, OpBranch, label); }
+void spv_fork(struct spirv *s, u32 c, u32 yes, u32 no, u32 merge) {
+  DO(s, OpSelectionMerge, merge, 0);
+  DO(s, OpBranchConditional, c, yes, no);
+}
 u32 spv_if(struct spirv *s, u32 c) {
   const u32 then = spv_label(s), merge = spv_label(s);
-  DO(s, OpSelectionMerge, merge, 0);
-  DO(s, OpBranchConditional, c, then, merge);
+  spv_fork(s, c, then, merge, merge);
   spv_at(s, then);
   return merge;
 }
 void spv_fi(struct spirv *s, u32 merge) {
   spv_goto(s, merge);
   spv_at(s, merge);
+}
+struct spv_for spv_for(struct spirv *s, u32 count) {
+  const u32 type = spv_type(s, U32_);
+  struct spv_for f = {.counter = spv_local(s, type), .header = spv_label(s), .more = spv_label(s), .merge = spv_label(s)};
+  const u32 test = spv_label(s), body = spv_label(s);
+  spv_store(s, f.counter, spv_u32(s, 0));
+  spv_goto(s, f.header);
+  spv_at(s, f.header);
+  // (DontUnroll: there may be hundreds of these, and what's in them is long.)
+  DO(s, OpLoopMerge, f.merge, f.more, 2);
+  spv_goto(s, test);
+  spv_at(s, test);
+  f.n = spv_load(s, type, f.counter);
+  DO(s, OpBranchConditional, spv_compare(s, OpULessThan, f.n, count), body, f.merge);
+  spv_at(s, body);
+  return f;
+}
+void spv_rof(struct spirv *s, const struct spv_for *f) {
+  spv_goto(s, f->more);
+  spv_at(s, f->more);
+  spv_store(s, f->counter, spv_add(s, f->n, spv_u32(s, 1)));
+  spv_goto(s, f->header);
+  spv_at(s, f->merge);
+}
+static void change_places(struct spirv *s) {
+  const struct words w = s->part[BODY];
+  s->part[BODY] = s->part[FUNCTIONS];
+  s->part[FUNCTIONS] = w;
+}
+u32 spv_function(struct spirv *s, u32 type, const u32 *kinds, u32 *given, u32 n) {
+  u32 w[8] = {type};
+  memcpy(w + 1, kinds, n * 4);
+  const u32 kind = spv_once(s, OpTypeFunction, 0, w, 1 + n), id = s->ids++;
+  change_places(s);
+  DO(s, OpFunction, type, id, 0, kind);
+  for (u32 k = 0; k < n; k++) {
+    given[k] = s->ids++;
+    DO(s, OpFunctionParameter, kinds[k], given[k]);
+  }
+  spv_at(s, spv_label(s));
+  return id;
+}
+void spv_function_end(struct spirv *s) {
+  spv_put(s, BODY, OpFunctionEnd, NULL, 0);
+  change_places(s);
 }
