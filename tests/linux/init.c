@@ -191,6 +191,9 @@ int main(void) {
     snprintf(path, sizeof path, "/%s", test);
     run(path);
   }
+  // (xe switches the display off when the machine goes: tests/linux.sh takes its picture now.)
+  tell("a picture, please");
+  sleep(1);
   tell("the end, after %.1f s", seconds());
   sync();
   reboot(RB_POWER_OFF);

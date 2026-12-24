@@ -66,6 +66,8 @@ void guc_fault(struct card *c, enum engine e, u64 va, bool write, const char *wh
 
 void engines_new(struct card *c);
 void engines_reset(struct card *c);
+/** Only those of the main GT (0), or the media GT (1). */
+void engines_reset_of(struct card *c, int gt);
 /** Loads a context by its descriptor (LRC_DESC, whose bits 31:12 are its GGTT address), and goes on where it was. */
 void engine_run(struct card *c, enum engine e, u64 descriptor);
 /** The tail in its context's image may have moved. (An engine whose ring is empty has saved its context, and hasn't got it any more: engine_run() then.) */
