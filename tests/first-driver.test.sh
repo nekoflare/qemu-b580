@@ -1,6 +1,9 @@
 #!/bin/bash
-# The first driver, as far as the card's parts are there.
+# The first driver, to its end, with nothing wrong said: without GuC, and with it if its firmware is installed.
+O=$($T/first-driver --no-guc 2>&1) || { echo "$O"; exit 1; }
+grep -q "^13\." <<< "$O" && grep -q "^11\. a gray" <<< "$O" || { echo "$O"; exit 1; }
+! grep -E "WRONG |DANGER |unknown a" tmp/first-driver-card.txt || exit 1
 O=$($T/first-driver 2>&1); E=$?
 echo "$O"
-# (Until GuC is: its five steps before that.)
+# (Until GuC is there: its five steps before that.)
 grep -q "^ 5\." <<< "$O" && { [ $E = 0 ] || ! grep -q "^ 6\." <<< "$O"; }

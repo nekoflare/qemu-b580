@@ -117,6 +117,7 @@ void msi_send(struct card *c) {
   const struct vfu *v = c->vfu;
   // (Without a socket, in a test that has the card in its own process, there's nobody to interrupt.)
   if (v == NULL || !msi_goes(c)) return;
+  if (c->o.trace) trace(c, "an MSI is sent");
   const u64 one = 1;
   // (It never blocks: a counter that's full has the interrupt pending as it is.)
   if (v->msi < 0 || (write(v->msi, &one, sizeof one) < 0 && errno != EAGAIN))

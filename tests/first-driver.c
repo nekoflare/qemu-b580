@@ -5,9 +5,10 @@
 // system of their own.
 //
 //   ./b580 /tmp/b580.sock &            (or --trace, to see each access)
-//   obj/tests/first-driver /tmp/b580.sock
+//   obj/tests/first-driver [--no-guc] [/tmp/b580.sock]
 //
-// Alone (without a socket) it starts a card of its own: so it's a test, too.
+// Without a socket it starts a card of its own: so it's a test, too. Without
+// GuC (step 6) it gives work to the engine itself, which is shorter.
 //
 // What a driver needs of its operating system is five things, which are
 // client.h's here, where QEMU and a kernel would be otherwise:
@@ -28,6 +29,8 @@
 #include <unistd.h>
 
 static struct client *k;
+/** Whether work goes through GuC. */
+static bool by_guc = true;
 
 /** Something's not as it should be: a driver says what, and leaves the card alone. */
 static _Noreturn void stop(const char *why) {
@@ -243,8 +246,9 @@ static void caches(void) {
 //
 // This driver only uses bcs0; but GuC is told of all of them (step 6), as it's
 // GuC that will look after them. Linux also sets some twenty bits that work
-// around mistakes of the hardware here (xe_wa.c, engine_was for 20.01). A copy
-// goes well without them; whoever draws or computes needs them.
+// around mistakes of the hardware here (xe_wa.c, engine_was for 20.01). Here
+// are the two that all engines need; whoever draws or computes needs the
+// others.
 // =========================================================================
 
 struct engine_table {
@@ -266,6 +270,10 @@ static void set_up_engines(void) {
   wr32(k, 0x14800, 0x00010001); // RCU_MODE: there are compute engines
   for (u32 i = 0; i < COUNT(engines); i++) {
     const u32 base = engines[i].base;
+    // What copy engines need of Linux's list: 16021639441, no reports of contexts in the status page; and 16023105232, a wait for a
+    // semaphore doesn't count as idle.
+    wr32(k, base + 0xd4, 0xc080c080); // CSFE_CHICKEN1
+    wr32(k, base + 0x50, 0x10001000); // RING_PSMI_CTL
     wr32(k, base + 0x98, ONES);                   // RING_HWSTAM: nothing's written to the status page unasked
     wr32(k, base + 0x29c, 0x00080008);            // GFX_MODE: work comes by contexts only
     wr32(k, base + 0x80, status.ggtt + i * PAGE); // RING_HWS_PGA: the status page
@@ -292,6 +300,12 @@ static void set_up_engines(void) {
 // there are, which registers it has to set again when it resets one, and
 // where it finds memory for itself. The offsets below are of Linux's C
 // structures (xe_guc_fwif.h: struct __guc_ads_blob).
+//
+// (The engines still have the older way, "execlists", by which a driver hands
+// contexts to them without GuC: see give_directly() in step 9. Linux keeps it
+// for debugging only, with force_execlist=1. It's a good first step: seeing an
+// engine do something needs no firmware then. But GuC can stop a context
+// that hangs, share an engine out, and look after the clock.)
 //
 // GUC_STATUS says how far it is. Bits 15:8 are the firmware's own word: f0 is
 // "running". 7:1 are the boot ROM's: 50 is "the signature is wrong", 76
@@ -354,7 +368,7 @@ static struct piece make_ads(u32 private_bytes) {
   for (u32 i = 0; i < COUNT(engines); i++) {
     const struct {
       u32 offset, flags;
-    } kept[] = {{0x98, 0}, {0x29c, 1}, {0x80, 0}, {0xa8, 0}};
+    } kept[] = {{0xd4, 1}, {0x50, 1}, {0x98, 0}, {0x29c, 1}, {0x80, 0}, {0xa8, 0}};
     const u32 header = (engines[i].kind * 32 + engines[i].instance) * 8;
     put(&ads, header, ads.ggtt + at);
     put(&ads, header + 4, COUNT(kept));
@@ -616,6 +630,9 @@ enum { CONTEXT = 1 };
 static struct piece context;
 static u32 ring_tail;
 
+/** What the context is called: the GGTT address of its status page, and of what kind it is: valid, with an address space of its own, of 48 bits. */
+static u32 descriptor(void) { return (context.ggtt + STATUS_AT) | 0x119; }
+
 static void make_context(void) {
   const u32 base = 0x22000; // bcs0
   context = take(9 * PAGE);
@@ -648,13 +665,33 @@ static void make_context(void) {
   published();
   ggtt_changed();
 
-  // HOST2GUC_REGISTER_CONTEXT: ours (bit 0), its number, a copy engine's (3), any of the first; then the descriptor. That's the GGTT
-  // address of the status page, and what kind it is: valid, with an address space of its own, of 48 bits.
-  const u32 descriptor = (context.ggtt + STATUS_AT) | 0x119;
-  TELL(0x4502, 1, CONTEXT, 3, 1, 0, 0, 0, 0, 0, descriptor, 0);
-  // HOST2GUC_UPDATE_CONTEXT_POLICIES: priority 2 (normal), 1 ms at a time, 640 ms to let go of the engine.
-  TELL(0x100b, CONTEXT, 0x2003 << 16 | 1, 2, 0x2001 << 16 | 1, 1000, 0x2002 << 16 | 1, 640000);
+  if (by_guc) {
+    // HOST2GUC_REGISTER_CONTEXT: ours (bit 0), its number, a copy engine's (3), any of the first; then the descriptor.
+    TELL(0x4502, 1, CONTEXT, 3, 1, 0, 0, 0, 0, 0, descriptor(), 0);
+    // HOST2GUC_UPDATE_CONTEXT_POLICIES: priority 2 (normal), 1 ms at a time, 640 ms to let go of the engine.
+    TELL(0x100b, CONTEXT, 0x2003 << 16 | 1, 2, 0x2001 << 16 | 1, 1000, 0x2002 << 16 | 1, 640000);
+  }
   say_so(" 9. a context for bcs0");
+}
+
+/** By GuC: that there's something new in the context's ring. */
+static void give_to_guc(bool first) {
+  if (!first) {
+    TELL(0x1000, CONTEXT); // HOST2GUC_SCHED_CONTEXT
+    return;
+  }
+  // The first time it's switched on, which GuC says when it has done it: HOST2GUC_SCHED_CONTEXT_MODE_SET.
+  TELL(0x1001, CONTEXT, 1);
+  u32 which[2];
+  hear(0x1002, which, 2);
+  if (which[0] != CONTEXT || which[1] != 1) stop("GuC switches something else on");
+}
+/** To the engine itself (__start_lrc in xe_execlist.c): the descriptor, with a number of the context's in bits 54:39, and "take it". */
+static void give_directly(void) {
+  const u32 base = 0x22000; // bcs0
+  wr32(k, base + 0x510, descriptor());
+  wr32(k, base + 0x514, CONTEXT << 7);
+  wr32(k, base + 0x550, 1);
 }
 
 /** Has the batch run, and waits until it's done. */
@@ -675,15 +712,9 @@ static void run(const u32 *batch, u32 words) {
   published();
   ring_tail = (ring_tail + sizeof commands) % RING_BYTES;
   context.words[STATE_AT / 4 + 0x07] = ring_tail;
-  if (number == 1) {
-    // The first time it's switched on, which GuC says when it has done it: HOST2GUC_SCHED_CONTEXT_MODE_SET.
-    TELL(0x1001, CONTEXT, 1);
-    u32 which[2];
-    hear(0x1002, which, 2);
-    if (which[0] != CONTEXT || which[1] != 1) stop("GuC switches something else on");
-  } else {
-    TELL(0x1000, CONTEXT); // HOST2GUC_SCHED_CONTEXT: there's more
-  }
+  published();
+  if (by_guc) give_to_guc(number == 1);
+  else give_directly();
   for (int ms = 0; *done != number; ms++) {
     if (ms == 1000) stop("the engine doesn't do it");
     usleep(1000);
@@ -768,6 +799,15 @@ static void take_an_interrupt(void) {
   // What's from before is cleared; the display's stay off.
   wr32(k, 0x44200, 0);
   wr32(k, INTR_DW, rd32(k, INTR_DW));
+  // Errors the card had before the driver came stay until they're cleared at their source, and would keep the line up, so that nothing new
+  // is ever heard (process_hw_errors in xe_hw_error.c). A real card had one, after each boot.
+  static const char *const kinds[] = {"correctable", "nonfatal", "fatal"};
+  for (u32 i = 0; i < 3; i++) {
+    const u32 at = 0x10017c - i * 4; // DEV_ERR_STAT_CORRECTABLE, _NONFATAL, _FATAL
+    const u32 errors = rd32(k, MSTR_IRQ) & BIT(26 + i) ? rd32(k, at) : 0;
+    if (errors != 0) say_so("    from before, and cleared: a %s hardware error, %08x", kinds[i], errors);
+    if (errors != 0) wr32(k, at, errors);
+  }
   wr32(k, MSTR_IRQ, ONES);
   wr32(k, 0x190030, 0x00010001);  // RENDER_COPY_INTR_ENABLE: bit 0 is the user interrupt; the lower half is the copy engines'
   wr32(k, 0x1900a0, 0xfffeffff);  // BCS_RSVD_INTR_MASK: bcs0's is the upper half here
@@ -804,11 +844,13 @@ static void take_an_interrupt(void) {
 // =========================================================================
 
 static void leave(void) {
-  u32 which[2];
-  TELL(0x1001, CONTEXT, 0);
-  hear(0x1002, which, 2);
-  TELL(0x4503, CONTEXT); // HOST2GUC_DEREGISTER_CONTEXT
-  hear(0x4600, which, 1);
+  if (by_guc) {
+    u32 which[2];
+    TELL(0x1001, CONTEXT, 0);
+    hear(0x1002, which, 2);
+    TELL(0x4503, CONTEXT); // HOST2GUC_DEREGISTER_CONTEXT
+    hear(0x4600, which, 1);
+  }
   wr32(k, MSTR_TILE, 0);
   wr32(k, GDRST, 1);
   if (!wait32(k, GDRST, 1, 0, 100)) stop("the GT's reset doesn't end");
@@ -819,17 +861,18 @@ static void leave(void) {
 }
 
 int main(int n, char **args) {
+  if (n > 1 && strcmp(args[1], "--no-guc") == 0) by_guc = false, n--, args++;
   k = n > 1 ? client_connect(args[1]) : client_start(NULL);
   find_card();
   look_at_it();
   wake();
   caches();
   set_up_engines();
-  if (!load_guc()) {
-    say_so(" 6. there's no bmg_guc_70.bin (or no zstd to unpack it): GUC=FILE says where one is. That's the end.");
-    return client_end(k);
+  if (by_guc && !load_guc()) {
+    say_so(" 6. there's no bmg_guc_70.bin (or no zstd to unpack it): GUC=FILE says where one is. It goes on without GuC");
+    by_guc = false;
   }
-  open_rings();
+  if (by_guc) open_rings();
   make_space();
   make_context();
   store_a_number();

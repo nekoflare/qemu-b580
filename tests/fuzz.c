@@ -11,6 +11,7 @@
 #define _GNU_SOURCE
 #include "../src/parts.h"
 #include "client.h"
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -253,6 +254,30 @@ static void put_back(struct card *c) {
   mmio_write(c, 0xa278, 0x00010001);
 }
 
+/**
+ * The guest's other CPUs, which write to memory at any time, also while the card reads there: whatever it looks at twice may be something
+ * else the second time.
+ */
+static void *others(void *arg) {
+  struct card *c = arg;
+  u64 r = 0x1234567;
+  u32 *words = (u32 *)vram(c, AREA_AT, AREA, "the test");
+  u64 *table = (u64 *)vram(c, VRAM_GSM + GGTT_VRAM * 8, (GGTT_END - GGTT_VRAM) * 8, "the test");
+  for (u32 i = 0;; i++) {
+    r = r * 6364136223846793005ull + 1442695040888963407ull;
+    const u32 at = (u32)(r >> 34) % (AREA / 4), n = (u32)(r >> 30) % 16;
+    // (A bit, a word of nonsense, or what's a word further on.)
+    if (n == 0) __atomic_store_n(&words[at], (u32)(r >> 32), __ATOMIC_RELAXED);
+    else if (n < 8) __atomic_fetch_xor(&words[at], BIT(r >> 40 & 31), __ATOMIC_RELAXED);
+    else if (at > 0) __atomic_store_n(&words[at], __atomic_load_n(&words[at - 1], __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    if (i % 1024 == 0) {
+      __atomic_fetch_xor(&table[at % (GGTT_END - GGTT_VRAM)], BIT64(r >> 50 & 63), __ATOMIC_RELAXED);
+      usleep(100);
+    }
+  }
+  return NULL;
+}
+
 static void run(u64 ms) {
   static struct card card;
   struct card *c = &card;
@@ -264,6 +289,8 @@ static void run(u64 ms) {
   all = calloc(2 << 20, sizeof *all);
   for (u32 at = 0; at < 8 << 20; at += 4)
     if (reg_find(c, at) != NULL) all[known++] = reg_find(c, at);
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, others, c) != 0) abort();
   const u64 end = us() + ms * 1000;
   for (u64 from = time_of(CLOCK_THREAD_CPUTIME_ID); us() < end;) {
     if (state->step % 5000 == 0) {

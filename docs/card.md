@@ -295,6 +295,11 @@ What's to come through is enabled in three places: the engine's bits (`190030`
 and those after it are enables, `190090` and those after it masks, in which a 1
 keeps it out), the tile (`DG1_MSTR_TILE_INTR`, `190008`, bit 31), and PCI's MSI.
 
+Before the first: the card may have hardware errors from before the driver, which
+keep the interrupt's line up until they're cleared. If `GFX_MSTR_IRQ` (`190010`) has
+one of its bits 26, 27 and 28, what `DEV_ERR_STAT` (`10017c`, `100178`, `100174`)
+reads is written back there. The real card had one after each boot.
+
 When one comes, in this order (`dg1_irq_handler`):
 
 1. `DG1_MSTR_TILE_INTR` = 0; it's read, and written back.
