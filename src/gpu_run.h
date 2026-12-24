@@ -39,6 +39,9 @@ struct gpu_link {
   struct gpu_pipeline *sampler;
   /** NULL: from there on it's the CPU's. */
   struct gpu_pipeline *goes_on;
+  /** The slot of its surface, if that's by the binding table, and whether any thread ever asked for it: then it's made ready beforehand. */
+  u32 slot;
+  bool wanted;
 };
 /** A program as the GPU has it. */
 struct gpu_program {
@@ -51,10 +54,12 @@ struct gpu_program {
   /** What came of the translator, but for the words. */
   struct gpu_made made;
   u32 kept;
-  /** Its messages to the sampler, by where they are in it; and whether some may come again after a later one (a loop). */
+  /** Its messages to the sampler, by where they are in it, and those that are done there. */
   struct gpu_message *messages;
   struct gpu_link *links;
   u32 messages_n, links_n;
+  /** How often one after the other all links are gone through in a submission, as there are loops; and batches since that was last less. */
+  u32 turns, turned;
   /** It changes memory by atomics, which the CPU's and the GPU's don't agree on: only one of the two may be at it at a time. */
   bool atomics;
   /** Backward jumps a thread may do before it has to stop. */

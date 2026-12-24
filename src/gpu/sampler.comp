@@ -86,7 +86,7 @@ layout(push_constant, scalar) uniform Push {
   /** Places among those that were left of the header, of 24 registers of parameters, and of 8 of the answer: a byte each, 255: none. */
   uint header, given[6], answer[2];
 } p;
-const uint WHOLE = 1, HEADER = 2, PREDICATED = 4, INVERSE = 8, NO_MASK = 16, IN_A0 = 32, FLAG_SHIFT = 8, FIRST_SHIFT = 16;
+const uint WHOLE = 1, HEADER = 2, PREDICATED = 4, INVERSE = 8, NO_MASK = 16, IN_A0 = 32, FLAG_SHIFT = 8, FIRST_SHIFT = 16, MANY_SHIFT = 24;
 const uint STOPPED = 2;
 
 /** What wasn't there: an address (a page's, a surface's state's) with bit 63, and why. */
@@ -647,7 +647,7 @@ void main() {
   here = lanes != 0;
   bool runs = here && (lanes >> of_thread & 1) != 0 && lefts.l[thread].at[of_thread] == p.ip;
   // (Lanes that the message isn't for go on with the others.)
-  bool sends = runs || (here && (p.flags & NO_MASK) != 0);
+  bool sends = (runs || (here && (p.flags & NO_MASK) != 0)) && lane < p.flags >> MANY_SHIFT;
   if ((p.flags & PREDICATED) != 0 && sends) {
     uint flag = p.flags >> FLAG_SHIFT & 7, shift = (flag & 1) * 16 + of_thread;
     sends = (shift < 32 && (lefts.l[thread].flags[flag >> 1] >> shift & 1) != 0) != ((p.flags & INVERSE) != 0);

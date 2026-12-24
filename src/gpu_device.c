@@ -505,6 +505,7 @@ struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u3
   const VkComputePipelineCreateInfo pipeline = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = subgroup != 0 ? &size : NULL,
+                .flags = subgroup != 0 ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main",
                 .pSpecializationInfo = constants_n != 0 ? &special : NULL},
       .layout = d->layout};
@@ -533,9 +534,10 @@ static void next(struct gpu_device *d) {
           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 static bool waited(struct gpu_device *d, u64 number) {
+  // (llvmpipe compiles a shader when it's first dispatched.)
   if (d->lost != NULL) return false;
   const VkSemaphoreWaitInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &d->done, .pValues = &number};
-  return fine(d, d->WaitSemaphores(d->device, &info, PATIENCE_S * 1000 * MS), "waiting for a dispatch");
+  return fine(d, d->WaitSemaphores(d->device, &info, (d->cpu ? 6 : 1) * PATIENCE_S * 1000 * MS), "waiting for a dispatch");
 }
 bool gpu_begin(struct gpu_device *d) {
   // The one that had this command buffer before has to be done.

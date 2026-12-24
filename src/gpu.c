@@ -63,6 +63,7 @@ static void make(struct gpu *g, struct gpu_program *p) {
     l->sampler = gpu_sampling_of(g->samplers, &p->messages[i], p->made.kept, &l->sampling);
     if (says) fprintf(stderr, "  its message to the sampler at byte %x (%08x): %s\n", p->messages[i].ip, p->messages[i].descriptor, l->sampler != NULL ? "made" : "the CPU's");
     if (l->sampler == NULL) continue;
+    l->slot = p->messages[i].bindless || (p->messages[i].descriptor & 255) >= 240 ? 240 : p->messages[i].descriptor & 255;
     p->links_n++;
     struct gpu_made m = {0};
     l->goes_on = module_of(g, p, p->messages[i].next, &m);

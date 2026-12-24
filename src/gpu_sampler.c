@@ -56,8 +56,7 @@ struct gpu_pipeline *gpu_sampling_of(struct gpu_samplers *a, const struct gpu_me
   if (!m->fixed || !has_kind(type) || (mode != 1 && mode != 2 && mode != 5 && mode != 6)) return NULL;
   // (Offsets as halves: sampler.c has none then, and what the card has isn't known.)
   if (small && (type == 32 || type == 56)) return NULL;
-  // (Half the lanes of a message for 32 are none that's ever sent.)
-  if (m->lanes != (wide ? 32 : 16) || m->first % 16 != 0) return NULL;
+  if (m->lanes > (wide ? 32 : 16) || m->first + m->lanes > 32) return NULL;
   const u32 grfs = small || !wide ? 1 : 2, given = m->many + m->more, back = m->back / (half_back || !wide ? 1 : 2);
   *to = (struct gpu_sampling){.ip = m->ip, .next = m->next, .descriptor = d, .extended = m->extended, .header = NONE};
   if (given < header + grfs || given > header + sizeof to->given) return NULL;
@@ -74,7 +73,7 @@ struct gpu_pipeline *gpu_sampling_of(struct gpu_samplers *a, const struct gpu_me
   // (What nobody wants of the answer isn't among them.)
   for (u32 n = 0; n < (back < 4 ? back : 4) * (half_back || !wide ? 1 : 2) && m->answers; n++) to->answer[n] = place_of(kept, m->to + n);
   to->flags = (m->bindless ? SAMPLING_WHOLE : 0) | (m->in_a0 ? SAMPLING_IN_A0 : 0) | (header ? SAMPLING_HEADER : 0) | (m->predicated ? SAMPLING_PREDICATED : 0) |
-              (m->inverse ? SAMPLING_INVERSE : 0) | (m->no_mask ? SAMPLING_NO_MASK : 0) | (u32)m->flag << 8 | m->first << 16;
-  const u32 what[5] = {m->lanes, type, mode, half_back, gpu_device_can(a->d)->cpu};
+              (m->inverse ? SAMPLING_INVERSE : 0) | (m->no_mask ? SAMPLING_NO_MASK : 0) | (u32)m->flag << 8 | (u32)m->first << 16 | (u32)m->lanes << 24;
+  const u32 what[5] = {wide ? 32 : 16, type, mode, half_back, gpu_device_can(a->d)->cpu};
   return pipeline_of(a, what);
 }

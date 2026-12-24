@@ -28,6 +28,8 @@ enum {
   FAR_MOST = 192 << 20,
   /** How often what wanted pages is begun anew. */
   ROUNDS = 16,
+  /** Times that a program's links are gone through again within one submission, at most, and batches after which it's tried with one less. */
+  TURNS_MOST = 7, TURNS_KEPT = 64,
   BUDGET_MOST = 1 << 16,
 };
 
@@ -110,14 +112,14 @@ bool gpu_batch_new(struct gpu *g, struct gpu_batch *b) {
 
 /** What's to be known of threads after a submission. */
 struct progress {
-  /** Those that are to begin anew, and those at a message to the sampler that they can go on from. */
-  u32 again, linked;
+  /** Those that are to begin anew, those at a message to the sampler that they can go on from, and all that did begin. */
+  u32 again, linked, all;
   /** Something that some wanted is there now. */
   bool more;
 };
 /** Looks at all threads: what they stopped for the want of comes to be there, if it may. */
 static struct progress look(struct gpu *g, const struct gpu_batch *b, struct worker *w) {
-  const struct gpu_program *const p = b->program;
+  struct gpu_program *const p = b->program;
   struct progress now = {0};
   struct {
     u64 what;
@@ -125,13 +127,15 @@ static struct progress look(struct gpu *g, const struct gpu_batch *b, struct wor
   } seen[64] = {0};
   for (u32 n = 0; n < b->threads; n++) {
     const u32 how = b->hows[n];
+    now.all += how != GPU_LOST;
     if (how != GPU_AGAIN && how != GPU_STOPPED) continue;
     now.again += how == GPU_AGAIN;
     const struct gpu_left *const l = &b->lefts[n];
-    bool link = false;
-    for (u32 i = 0; i < p->links_n && how == GPU_STOPPED && !link; i++) link = p->links[i].sampling.ip == l->ip;
+    struct gpu_link *link = NULL;
+    for (u32 i = 0; i < p->links_n && how == GPU_STOPPED && link == NULL; i++)
+      if (p->links[i].sampling.ip == l->ip) link = &p->links[i];
     if (l->why != GPU_PAGE && l->why != GPU_SURFACE) {
-      now.linked += link && l->why == GPU_BY_CODE;
+      now.linked += link != NULL && l->why == GPU_BY_CODE;
       continue;
     }
     const bool surface = l->why == GPU_SURFACE;
@@ -142,7 +146,8 @@ static struct progress look(struct gpu *g, const struct gpu_batch *b, struct wor
       seen[i].there = surface ? gpu_surface_want(g->surfaces, w, b->shader, l->address) : gpu_table_want(g->table, &w->x->job.space, l->address, l->more & 1);
       now.more |= seen[i].there;
     }
-    now.linked += link && seen[i].there;
+    now.linked += link != NULL && seen[i].there;
+    if (surface && link != NULL) link->wanted = true;
   }
   return now;
 }
@@ -183,13 +188,15 @@ static bool go(struct gpu *g, struct gpu_batch *b, struct worker *w, u32 groups,
   struct gpu_push *const push = &b->push;
   if (!gpu_table_ready(g->table, &w->x->job.space, push)) return false;
   gpu_surfaces_ready(g->surfaces, w, push);
+  for (u32 i = 0; i < p->links_n; i++)
+    if (p->links[i].wanted && p->links[i].slot < 240) gpu_surface_want_slot(g->surfaces, w, b->shader, p->links[i].slot);
   bool good = gpu_begin(g->d);
   if (good) {
     gpu_together(g->d);
     for (push->first = 0; begins && push->first < groups; push->first += 65535)
       gpu_dispatch(g->d, p->pipeline, push, sizeof *push, groups - push->first < 65535 ? groups - push->first : 65535);
     if (p->links_n != 0) {
-      chain(g, b, groups);
+      for (u32 n = 0; n <= p->turns; n++) chain(g, b, groups);
       gpu_in_turn(g->d);
       gpu_copy(g->d, &g->middle, 0, &g->far, 0, far);
     }
@@ -256,9 +263,12 @@ bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
       for (u32 n = 0; n < b->threads; n++) b->starts[n].lanes = lanes[n];
     // (Some few are sooner done by the CPU.)
     begins = false;
-    if (now.linked * 16ull < b->threads) break;
+    if (now.linked * 16ull < now.all || now.linked == 0) break;
+    // They're in a loop, or something came to be there: if it's the loop, the next time it's done without coming back here.
+    if (!now.more && p->turns < TURNS_MOST) p->turns++, p->turned = 0;
   }
   free(lanes);
+  if (p->turns > 0 && ++p->turned == TURNS_KEPT) p->turns--, p->turned = 0;
   u32 ended = 0, stopped = 0, longs = 0;
   for (u32 n = 0; n < b->threads; n++) {
     const u32 how = b->hows[n];

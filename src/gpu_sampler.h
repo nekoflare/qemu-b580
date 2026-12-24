@@ -18,7 +18,7 @@ struct gpu_sampling {
   u8 given[24], answer[8];
 };
 _Static_assert(sizeof(struct gpu_sampling) == 168 && offsetof(struct gpu_sampling, given) == 136, "sampler.comp counts on it");
-/** The flag's number is from bit 8 on, the first of the thread's lanes that the message is for from 16 on. */
+/** The flag's number is from bit 8 on, the first of the thread's lanes that the message is for from 16 on, and how many it's for from 24 on. */
 enum gpu_sampling_flags { SAMPLING_WHOLE = 1, SAMPLING_HEADER = 2, SAMPLING_PREDICATED = 4, SAMPLING_INVERSE = 8, SAMPLING_NO_MASK = 16, SAMPLING_IN_A0 = 32 };
 
 /** Pipelines for each kind of message, once they were made. */
