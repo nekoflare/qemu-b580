@@ -47,9 +47,18 @@ bool gt_guc_runs(struct card *c, int gt) {
   const struct reg *r = reg_find(c, (gt == 1 ? MEDIA_GT : 0) + 0xc000);
   return r != NULL && FIELD(r->value, 15, 8) == 0xf0;
 }
+/**
+ * GuC has domains woken by requests of its own, and looks at POWERGATE_DOMAIN_STATUS then, whose bits these have: a27c bit 0 is render's, a274
+ * the media slices' (bits 0 and 2; 8 and 9 come with them). Found by running its own code (--ucode); Linux has no names for them.
+ */
+enum { GUC_WAKES_MEDIA = 0xa274, GUC_WAKES_RENDER = 0xa27c };
+static bool guc_wakes(struct card *c, enum domain d) {
+  if (d == RENDER) return peek(c, GUC_WAKES_RENDER) & 1;
+  return d > MEDIA && d <= VEBOX1 && (peek(c, MEDIA_GT + GUC_WAKES_MEDIA) & (d == VDBOX0 || d == VEBOX0 ? 1 : 4)) != 0;
+}
 /** As the firmware leaves the card nothing sleeps. Once GuC runs, what nobody holds and nothing uses does, a while after. */
 bool awake(struct card *c, enum domain d) {
-  if (gt_held(c, d) || !gt_guc_runs(c, d >= MEDIA)) return true;
+  if (gt_held(c, d) || !gt_guc_runs(c, d >= MEDIA) || guc_wakes(c, d)) return true;
   for (enum engine e = 0; e < ENGINES; e++)
     if (engine_running(c, e) != 0 && (d == ENGINE[e].domain || d == (ENGINE[e].domain >= MEDIA ? MEDIA : GT))) return true;
   // (Who holds one of a GT's domains has the GT awake.)
@@ -288,6 +297,8 @@ static void both(struct card *c, int which) {
   reg(c, gt + 0xa0c4, "MEDIA_POWERGATE_IDLE_HYSTERESIS", 0, ONES);
   reg(c, gt + 0xa0c8, "RENDER_POWERGATE_IDLE_HYSTERESIS", 0, ONES);
   reg(c, gt + 0xa210, "POWERGATE_ENABLE", 0, ONES);
+  reg(c, gt + GUC_WAKES_MEDIA, "GuC's wish for the media slices", 0, ONES);
+  reg(c, gt + GUC_WAKES_RENDER, "GuC's wish for render", 0, ONES);
   reg(c, gt + 0xa2a0, "POWERGATE_DOMAIN_STATUS", 0, 0)->read = power_read;
   caches(c, gt);
 }
