@@ -55,6 +55,8 @@ void tlb_forget(struct card *c, u32 asid, u64 va, u64 size);
 
 void guc_new(struct card *c);
 void guc_reset(struct card *c, bool with_gt);
+/** As guc_reset(), by the media GT's GDRST (MEDIA_GT + 0x941c): its own GuC. */
+void guc_reset_media(struct card *c, bool with_gt);
 /** From an engine: its context has nothing left in its ring. */
 void guc_idle(struct card *c, enum engine e);
 /** It has let go of its context, saved, as engine_take_off() asked. */

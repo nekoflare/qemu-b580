@@ -145,7 +145,7 @@ static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
       tlb_forget(c, ONES, 0, ~0ull);
     }
   }
-  if ((now & 9) != 0 && gt == 0) guc_reset(c, (now & 1) != 0);
+  if ((now & 9) != 0) (gt == 0 ? guc_reset : guc_reset_media)(c, (now & 1) != 0);
   never(c, reset_ends, (void *)(uintptr_t)r->at);
   later(c, now & 1 ? 100 * US : 10 * US, reset_ends, (void *)(uintptr_t)r->at);
   return (now | old) & 0xffff;
