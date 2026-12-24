@@ -242,6 +242,10 @@ void display_new(struct card *c);
 void display_reset(struct card *c);
 /** The picture a monitor shows now: XRGB, width by height, good until the next call. NULL: it's dark. */
 const u32 *display_picture(struct card *c, u32 *width, u32 *height);
+/** The same for who shows it all the time: changed: a byte for each row, 1 if it isn't as it was at the last call; NULL: nothing has changed. */
+const u32 *display_look(struct card *c, u32 *width, u32 *height, const u8 **changed);
+/** When the first picture after `from` begins, both by now_ns(): planes have changed by then. `from` itself, if it's dark. */
+u64 display_next(struct card *c, u64 from);
 /** Why the picture is what it is, in a line: "1920x1080 at 100 Hz on HDMI", "dark: the port's PLL isn't locked". */
 const char *display_status(struct card *c);
 /** The monitor's cable is put in, or pulled; whether it's in. */
@@ -254,6 +258,8 @@ const char *display_uses(struct card *c, u32 page);
 bool window_open(struct card *c);
 /** Shows what's new, and takes the window's events: false once it was closed. */
 bool window_turn(struct card *c);
+/** Nothing is new, and it was asked for events just now: that takes longer than an access of the guest's, at each of which the main loop comes round. */
+bool window_waits(struct card *c);
 bool picture_write(struct card *c, const char *path);
 
 // ----------------------------------------------------------------- input.c

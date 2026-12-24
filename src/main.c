@@ -155,11 +155,13 @@ int main(int n, char **args) {
   while (!ends) {
     i64 next = card_turn(c);
     if (c->o.window) {
-      if (!window_turn(c)) {
-        why = "its window was closed";
-        break;
+      if (!window_waits(c)) {
+        if (!window_turn(c)) {
+          why = "its window was closed";
+          break;
+        }
+        input_turn(c);
       }
-      input_turn(c);
       if (next < 0 || next > TURN) next = TURN;
     }
     if (asked && c->o.picture != NULL) picture_write(c, c->o.picture);
