@@ -362,6 +362,18 @@ static void place(u32 at, u32 op, const struct inst *how, u32 jip, u32 uip) {
   i.uip = (i32)(uip - at) * 16;
   encode(&i, made.words[at]);
 }
+/**
+ * One that nobody writes, now and then, and which the hardware takes: jip is anywhere from an instruction on, backwards too, and isn't uip;
+ * an else has a predicate; or it's for fewer lanes than the thread has.
+ */
+static void place_any(u32 at, u32 op, const struct inst *how, u32 jip, u32 uip, u32 from) {
+  struct inst i = *how;
+  if (any(5) == 0) jip = from + any(uip + 1 - from);
+  if (any(5) == 0) i.predicate = any(6) ? P_NORMAL : (u8)(2 + any(2)), i.inverse = any(2), i.flag = (u8)(width == 32 ? any(2) * 2 : any(3));
+  if (any(12) == 0) i.lanes = (u8)(width / 2), i.first = (u8)(width > 8 && any(2) ? width / 2 : 0);
+  if (any(12) == 0) i.no_mask = true;
+  place(at, op, &i, jip, uip);
+}
 /** A comparison, most often, so that flags are what jumps want. */
 static void decide(void) {
   struct inst i;
@@ -400,7 +412,7 @@ static void statements(u32 depth, struct open *loop, u32 many) {
       place(begin, OP_IF, &how, other ? middle + 1 : end, end);
       struct inst all = jump(OP_ELSE);
       all.predicate = P_NONE;
-      if (other) place(middle, OP_ELSE, &all, end, end);
+      if (other) place_any(middle, OP_ELSE, &all, end, end, begin);
       place(end, OP_ENDIF, &all, end + 1, end + 1);
     } else if (what < 21) {
       // A loop, which ends most often: there's a limit to what's run.
@@ -419,7 +431,7 @@ static void statements(u32 depth, struct open *loop, u32 many) {
       for (u32 k = 0; k < inside.n; k++) {
         const struct inst out = jump(inside.op[k]);
         // (The next end of an if would be right for the first; that of the loop is it, too.)
-        place(inside.at[k], inside.op[k], &out, end, end);
+        place_any(inside.at[k], inside.op[k], &out, end, end, begin);
       }
     } else if (what == 21 && loop != NULL && loop->n < 60) {
       decide();
@@ -430,9 +442,10 @@ static void statements(u32 depth, struct open *loop, u32 many) {
       const u32 begin = made.n++;
       statements(depth + 1, NULL, any(5));
       const u32 end = made.n++;
-      struct inst how = jump(OP_GOTO);
-      how.branch_control = any(6) == 0;
-      place(begin, OP_GOTO, &how, end, end);
+      static const u8 FAR[] = {OP_GOTO, OP_GOTO, OP_HALT, OP_BRC};
+      struct inst how = jump(FAR[any(COUNT(FAR))]);
+      how.branch_control = how.op == OP_GOTO && any(6) == 0;
+      place_any(begin, how.op, &how, end, end, begin > 8 ? begin - 8 : 0);
       how.predicate = P_NONE;
       how.branch_control = false;
       place(end, OP_JOIN, &how, end + 1, end + 1);

@@ -389,9 +389,16 @@ static void apart(struct jit *j, struct step *s, u32 ip) {
     break;
   case OP_ELSE:
     if (uip != jip) {
-      // If nobody waits anywhere they all go on right there.
+      // If nobody waits anywhere, and it's for all of them or for none, they go on right there. Else they only wait there, and the thread
+      // goes by way of jip.
+      taken(j, i);
       gr(j, CMP, ACTIVE, G(total));
+      u8 *const others = jcc(j, NOT_EQUAL);
+      gr(j, TEST, RAX, host(RAX));
       to(j, jcc(j, EQUAL), uip, true);
+      gr(j, CMP, RAX, host(ACTIVE));
+      to(j, jcc(j, EQUAL), uip, true);
+      aim(others, j->at);
     }
     wait_at(j, ACTIVE, uip, false);
     gr(j, XOR, ACTIVE, host(ACTIVE));
@@ -451,7 +458,9 @@ static void together(struct jit *j, struct step *s, u32 ip) {
   if (i->op == OP_ENDIF || i->op == OP_JOIN) return;
   const bool far = i->op == OP_ELSE || i->op == OP_CONT || i->op == OP_HALT || i->op == OP_GOTO || i->op == OP_BRC;
   const struct place *const there = place_at(b, ip + (u32)(far ? i->uip : i->jip));
-  if (i->op == OP_ELSE || (i->predicate == P_NONE && i->op != OP_IF && i->op != OP_BREAK)) {
+  // (An else has all go to its uip, whatever its predicate says; but if that isn't the same for all, by way of jip.)
+  const bool way = i->op != OP_ELSE || i->jip != i->uip;
+  if (!way || (i->predicate == P_NONE && i->op != OP_IF && i->op != OP_BREAK)) {
     to(j, jmp(j), there, false);
     return;
   }
@@ -474,7 +483,8 @@ static void together(struct jit *j, struct step *s, u32 ip) {
   }
   to(j, jcc(j, EQUAL), there, false);
   gr(j, TEST, RAX, host(RAX));
-  seldom(j, jcc(j, NOT_EQUAL), PARTED, ip, 0, there);
+  if (i->op == OP_ELSE) to(j, jcc(j, EQUAL), there, false);
+  seldom(j, i->op == OP_ELSE ? jmp(j) : jcc(j, NOT_EQUAL), PARTED, ip, 0, there);
 }
 
 // ------------------------------------------------------------------- blocks
