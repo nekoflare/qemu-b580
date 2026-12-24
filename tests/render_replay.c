@@ -6,10 +6,14 @@
 //   render_replay FILE OUT      draws it; OUT has the pieces that may be written, as they are then
 //   render_replay FILE...       draws them, and compares memory with what they say it is then
 //   render_replay -m FILE       draws it with mistakes in it, and looks whether they're told
+//   render_replay -r FILE       draws it, and looks whether another context that's told its state, as the recorder has it, is the same then
 //   render_replay -t HOW FILE   draws it again and again, and says how long that takes (speed.sh); HOW is as --shaders has it
 //   render_replay -w FILE       draws it, and writes into the file what memory is then, but for pages that aren't the same each time
 //
-// A file is, in words of 64 bits: "B580draw", the batch's address, how many
+// RECORD=FOLDER has the card record what it draws there (src/record.c), as b580 --record does.
+//
+// A file is, in words of 64 bits: "B580draw" ("B580comp": it's for a compute
+// engine), the batch's address, how many
 // pieces there are, and for each its address, its size (whole pages), and
 // flags: 1 if it may be written, 2 if it's all 0; then the bytes of those that
 // aren't, one after the other. What there is afterwards may follow: how many
@@ -50,6 +54,8 @@ static void map(u32 top, u64 va, u64 to, bool writable) {
   *(u64 *)(void *)vram(c, table + (u32)(va >> 12) % 512 * 8, 8, "the test") = to | 0x801 | (writable ? 2 : 0);
 }
 
+/** The engine that carries it out. */
+static enum engine on = RCS0;
 enum { RING = 4 * PAGE };
 struct context {
   u32 ring, page;
@@ -61,7 +67,7 @@ static struct context new_context(u32 space) {
   struct context x = {.ring = take(RING), .page = take(4 * PAGE)};
   x.descriptor = x.page | 0x119;
   u32 *w = at32(x.page + PAGE);
-  const u32 base = ENGINE[RCS0].base;
+  const u32 base = ENGINE[on].base;
   w[1] = 0x1108101d;
   for (u32 i = 0; i < COUNT(first); i++) w[2 + 2 * i] = base + first[i];
   w[0x21] = 0x11081011;
@@ -78,8 +84,10 @@ static void set_right(void) {
   const u64 until = now_ns(c) + 2 * MS;
   while (now_ns(c) < until) card_turn(c);
   poke(c, ENGINE[RCS0].base + 0x29c, 8);
+  poke(c, ENGINE[CCS0].base + 0x29c, 8);
   poke(c, 0x14800, 3);
   gt_first_since_reset(c, RCS0);
+  gt_first_since_reset(c, CCS0);
 }
 static double seconds(void) {
   struct timespec t;
@@ -100,7 +108,9 @@ static u8 *where(u64 va, u64 size) {
 /** Reads a file's pieces into video memory, and makes an address space of them. */
 static u32 load(FILE *f, const char *name, u64 *batch) {
   u64 head[3];
-  if (fread(head, 8, 3, f) != 3 || memcmp(head, "B580draw", 8) != 0 || head[2] > 1000000) bug("%s isn't a batch with its memory", name);
+  if (fread(head, 8, 3, f) != 3 || head[2] > 1000000) bug("%s isn't a batch with its memory", name);
+  on = memcmp(head, "B580comp", 8) == 0 ? CCS0 : RCS0;
+  if (on == RCS0 && memcmp(head, "B580draw", 8) != 0) bug("%s isn't a batch with its memory", name);
   *batch = head[1];
   pieces_n = head[2];
   piece = calloc(pieces_n, sizeof *piece);
@@ -124,28 +134,28 @@ static bool draw(u32 space, u64 batch, bool kill) {
   memcpy(at32(x.ring), words, sizeof words);
   at32(x.page + PAGE)[0x07] = sizeof words;
   const double began = seconds();
-  const u32 base = ENGINE[RCS0].base;
+  const u32 base = ENGINE[on].base;
   mmio_write(c, base + 0x510, (u32)x.descriptor);
   mmio_write(c, base + 0x514, (u32)(x.descriptor >> 32));
   mmio_write(c, base + 0x550, 1);
   if (kill) {
     while (seconds() < began + 0.02) card_turn(c);
-    if (engine_running(c, RCS0) == 0) printf("it was done before it could be stopped\n");
-    engine_kill(c, RCS0);
+    if (engine_running(c, on) == 0) printf("it was done before it could be stopped\n");
+    engine_kill(c, on);
     set_right();
     return true;
   }
   const char *most = getenv("SECONDS_MOST");
   const double until = began + (most != NULL ? atof(most) : 60);
-  while (engine_running(c, RCS0) != 0 && seconds() < until) {
+  while (engine_running(c, on) != 0 && seconds() < until) {
     const i64 next = card_turn(c);
     if (next > 0) usleep(5);
   }
-  const bool done = engine_running(c, RCS0) == 0;
+  const bool done = engine_running(c, on) == 0;
   if (getenv("TIMES") != NULL) fprintf(stderr, "%s in %.1f ms\n", done ? "done" : "not done", (seconds() - began) * 1000);
   if (!done) {
     fprintf(stderr, "the batch isn't through\n");
-    engine_kill(c, RCS0);
+    engine_kill(c, on);
     set_right();
   }
   return done;
@@ -178,6 +188,36 @@ static bool compare(FILE *f, const char *name, struct off *o) {
   const bool good = wrong * 1000 <= all;
   if (!good) fprintf(stderr, "%s: %llu bytes, of which %llu are something else\n", name, (unsigned long long)all, (unsigned long long)wrong);
   return good;
+}
+
+// ---------------------------------------------------------------- state
+
+/** Where nothing of a file's is. */
+#define STATE 0x5b5900000000ull
+static u32 state_words(u32 *to, u32 room) {
+  const u32 n = render_state_commands(c, on, to, room);
+  return n + engine_reg_commands(c, state_of(c, on), to + n, room - n);
+}
+static int state_again(const char *name) {
+  FILE *f = fopen(name, "rb");
+  if (f == NULL) return fprintf(stderr, "there's no %s\n", name), 2;
+  u64 batch;
+  const u32 space = load(f, name, &batch);
+  if (!draw(space, batch, false)) return 1;
+  static u32 first[4096], second[4096];
+  const u32 n = state_words(first, COUNT(first) - 2);
+  const u32 at = take(5 * PAGE);
+  for (u32 p = 0; p < 5 * PAGE; p += PAGE) map(space, STATE + p, at + p, false);
+  memcpy(at32(at), first, n * 4);
+  at32(at)[n] = 0x05000000;
+  if (!draw(space, STATE, false)) return 1;
+  const u32 m = state_words(second, COUNT(second));
+  if (n > 20 && n == m && memcmp(first, second, n * 4) == 0) return 0;
+  for (u32 i = 0; i < n || i < m; i++)
+    if (i >= n || i >= m || first[i] != second[i])
+      return printf("%s: the state it leaves is %u words of commands, and another context has %u of them then; word %u is %08x, not %08x\n", name, n, m,
+                    i, second[i], first[i]), 1;
+  return printf("%s: it leaves only %u words of state\n", name, n), 1;
 }
 
 // ---------------------------------------------------------------- again and again
@@ -385,6 +425,11 @@ int main(int argc, char **argv) {
     set_right();
     return times(argv[3], counter);
   }
+  if (argc == 3 && strcmp(argv[1], "-r") == 0) {
+    card_new(c);
+    set_right();
+    return state_again(argv[2]);
+  }
   if (argc == 3 && strcmp(argv[1], "-w") == 0) {
     card_new(c);
     set_right();
@@ -399,6 +444,7 @@ int main(int argc, char **argv) {
   }
   const bool out = argc == 3 && access(argv[2], F_OK) != 0;
   c->o.verbose = getenv("VERBOSE") != NULL;
+  c->o.record = getenv("RECORD");
   card_new(c);
   set_right();
   bool good = true;
@@ -420,6 +466,7 @@ int main(int argc, char **argv) {
     {
       struct off o;
       good &= compare(f, argv[i], &o);
+      if (getenv("TIMES") != NULL) fprintf(stderr, "%s: %llu of %llu bytes off\n", argv[i], (unsigned long long)o.off, (unsigned long long)o.all);
     }
     fclose(f);
     free(piece);

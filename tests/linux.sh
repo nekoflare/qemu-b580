@@ -5,12 +5,14 @@
 # "configfs.gt_types_allowed=primary" has it leave the media GT alone;
 # "again=1" binds xe a second time, "after=SECONDS" waits so long before it looks at what there is; "cat=info,tile0/gt0/mocs"
 # shows files of the card's folder in debugfs. What's run in the end:
-#   test=store   tests/linux/store.c, which has only xe's own interface;
+#   test=store   tests/linux/store.c, which has only xe's own interface; hangs=1: with batches that never end, too;
 #   test=gl      the pictures of tests/mesa/gl.c, by this computer's own Mesa: iris, and its rasterizer to compare with
 #                ("only=clears,triangles,textures": those whose names begin so); test=zink: by OpenGL on Vulkan (anv);
 #   test=vulkan  tests/linux/compute.c, a compute shader on anv.
+#   test=frame   a frame as games have it, tests/mesa/frame.c, by iris; test=gl,frame,vulkan: one after the other;
 #   test=PROGRAM another of the root's; EXTRA=FOLDER puts all that's in there into it (tests/render_linux.sh).
 # What they leave in /tmp, pictures above all, is in tmp/NAME-files then.
+# CARD_OPTIONS are the card's ("--record tmp/FOLDER").
 # MODULES="mei-gsc mtd-intel-dg" loads more than xe. What came of it: tmp/NAME-serial.txt (the guest's log), tmp/NAME-card.txt
 # (what the card said), tmp/NAME-monitor.ppm (what's on the monitor in the end).
 cd "$(dirname "$0")/.." || exit 1
@@ -30,9 +32,10 @@ own() {
     done
   done
 }
-case " $* " in
+case " ${*//,/ test=} " in
 *" test=store "*) cc -static -I/usr/include/libdrm -o "$R/store" tests/linux/store.c ;;
-*" test=gl "* | *" test=zink "*) cc -Wno-unused-result -o "$R/gl" tests/mesa/gl.c -lEGL -lOpenGL -lm
+*" test=gl "* | *" test=zink "* | *" test=frame "*) cc -Wno-unused-result -o "$R/gl" tests/mesa/gl.c -lEGL -lOpenGL -lm
+  cc -o "$R/frame" tests/mesa/frame.c -lEGL -lOpenGL -lm
   own "$R/gl" /usr/lib/libEGL_mesa.so.0 /usr/lib/gbm/dri_gbm.so /usr/share/glvnd/egl_vendor.d/50_mesa.json ;;&
 *" test=vulkan "*) glslc -mfmt=c -o "tmp/$N-files/compute.spv.h" tests/linux/compute.comp || exit 1
   cc "-Itmp/$N-files" -o "$R/compute" tests/linux/compute.c -lvulkan; own "$R/compute" ;;&

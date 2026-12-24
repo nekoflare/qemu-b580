@@ -47,9 +47,18 @@ bool gt_guc_runs(struct card *c, int gt) {
   const struct reg *r = reg_find(c, (gt == 1 ? MEDIA_GT : 0) + 0xc000);
   return r != NULL && FIELD(r->value, 15, 8) == 0xf0;
 }
+/**
+ * GuC has domains woken by requests of its own, and looks at POWERGATE_DOMAIN_STATUS then, whose bits these have: a27c bit 0 is render's, a274
+ * the media slices' (bits 0 and 2; 8 and 9 come with them). Found by running its own code (--ucode); Linux has no names for them.
+ */
+enum { GUC_WAKES_MEDIA = 0xa274, GUC_WAKES_RENDER = 0xa27c };
+static bool guc_wakes(struct card *c, enum domain d) {
+  if (d == RENDER) return peek(c, GUC_WAKES_RENDER) & 1;
+  return d > MEDIA && d <= VEBOX1 && (peek(c, MEDIA_GT + GUC_WAKES_MEDIA) & (d == VDBOX0 || d == VEBOX0 ? 1 : 4)) != 0;
+}
 /** As the firmware leaves the card nothing sleeps. Once GuC runs, what nobody holds and nothing uses does, a while after. */
 bool awake(struct card *c, enum domain d) {
-  if (gt_held(c, d) || !gt_guc_runs(c, d >= MEDIA)) return true;
+  if (gt_held(c, d) || !gt_guc_runs(c, d >= MEDIA) || guc_wakes(c, d)) return true;
   for (enum engine e = 0; e < ENGINES; e++)
     if (engine_running(c, e) != 0 && (d == ENGINE[e].domain || d == (ENGINE[e].domain >= MEDIA ? MEDIA : GT))) return true;
   // (Who holds one of a GT's domains has the GT awake.)
@@ -129,11 +138,23 @@ bool gt_first_since_reset(struct card *c, enum engine e) {
   return first;
 }
 
+/** GDRST's bit for an engine (i915's get_reset_domain()): render's and compute's have one between them. GuC's own code goes by the same. */
+static const u8 RESETS[ENGINES] = {[RCS0] = 1, [CCS0] = 1, [CCS1] = 1, [BCS0] = 2, [BCS8] = 31, [VCS0] = 5, [VCS2] = 7, [VECS0] = 13, [VECS1] = 14};
+/** The bits that are known: the GT, GuC, engines, and the media engines' scalers (SFC0, SFC1), which do nothing here. */
+static u32 resets_known(int gt) {
+  u32 v = 9 | (gt == 1 ? BIT(17) | BIT(18) : 0);
+  for (enum engine e = 0; e < ENGINES; e++)
+    if ((ENGINE[e].domain >= MEDIA) == (gt == 1)) v |= BIT(RESETS[e]);
+  return v;
+}
+
 static void reset_ends(struct card *c, void *arg) { poke(c, (u32)(uintptr_t)arg, 0); }
 static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
   const int gt = gt_of(r->at) == 1;
   if (old != 0) say(c, WRONG, "GDRST (%x) is written while a reset is under way (%x): wait until its bits are 0", r->at, old);
-  if (now & ~9u) say(c, UNKNOWN, "GDRST (%x) is written %x: bit 0 is the whole GT, bit 3 GuC, others aren't known", r->at, now);
+  if (now & ~resets_known(gt))
+    say(c, UNKNOWN, "GDRST (%x) is written %x: bit 0 is the whole GT, bit 3 GuC, and %x its engines; others aren't known", r->at, now,
+        resets_known(gt) & ~9u);
   if (now & 1) {
     for (enum engine e = 0; e < ENGINES; e++)
       if ((ENGINE[e].domain >= MEDIA) == (gt == 1)) c->gt->looked_at &= ~BIT(e);
@@ -145,10 +166,13 @@ static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
       tlb_forget(c, ONES, 0, ~0ull);
     }
   }
+  else
+    for (enum engine e = 0; e < ENGINES; e++)
+      if ((ENGINE[e].domain >= MEDIA) == (gt == 1) && (now >> RESETS[e] & 1)) engine_kill(c, e);
   if ((now & 9) != 0) (gt == 0 ? guc_reset : guc_reset_media)(c, (now & 1) != 0);
   never(c, reset_ends, (void *)(uintptr_t)r->at);
   later(c, now & 1 ? 100 * US : 10 * US, reset_ends, (void *)(uintptr_t)r->at);
-  return (now | old) & 0xffff;
+  return now | old;
 }
 /** XE2_GLOBAL_INVAL, and XE2_TDF_CTRL for what's transient only: bit 0 goes off once it's done. */
 static void flush_ends(struct card *c, void *arg) {
@@ -205,11 +229,21 @@ static u32 gmd_id_write(struct card *c, struct reg *r, u32 now, u32 old) {
   return old;
 }
 static u32 tlb_write(struct card *c, struct reg *r, u32 now, u32 old) {
-  // DESC0's bit 0 has it done; DESC1's bit 6 says it's the GGTT's, all of it (xe_guc_tlb_inval.c).
+  // Its type (11:10) 1: it's an answer to a page fault, as the host gave it (xe_guc_fwif.h FAULT_RESPONSE_DESC).
+  if (FIELD(now, 11, 10) == 1) {
+    guc_page_fault_answered(c, gt_of(r->at) == 1, now, peek(c, r->at + 4));
+    return 0;
+  }
+  // DESC0's bit 0 has it done; DESC1's bit 6 says it's the GGTT's, all of it (xe_guc_tlb_inval.c). The rest is what GuC's own code writes when
+  // it's asked for others (7000): bit 1 for one address space's, whose ASID is 31:12, 4 KiB << 8:3 of it from DESC1's 31:12 and DESC2 on.
   if (now & 1) {
-    if (!(peek(c, r->at + 4) & BIT(6)))
+    const u32 how = peek(c, r->at + 4);
+    const bool by_guc = guc_tlb_done(c, gt_of(r->at) == 1);
+    if (!(how & BIT(6)) && !by_guc)
       say(c, WRONG, "PVC_GUC_TLB_INV_DESC0 is written, and DESC1 (cf80) doesn't say what's to be forgotten (bit 6: all of it)");
-    tlb_forget_ggtt(c);
+    if ((how & BIT(6)) || !by_guc) tlb_forget_ggtt(c);
+    else if (now & 2) tlb_forget(c, now >> 12, (u64)peek(c, r->at + 8) << 32 | (how & 0xfffff000), (u64)PAGE << FIELD(now, 8, 3));
+    else tlb_forget(c, ONES, 0, ~0ull);
   }
   return 0;
 }
@@ -247,6 +281,7 @@ static void both(struct card *c, int which) {
   r->keeps = true;
   // (In a steered range, and Linux writes these two without steering all the same.)
   reg(c, gt + 0xcf80, "PVC_GUC_TLB_INV_DESC1", 0, ONES)->steering = UNSTEERED;
+  reg(c, gt + 0xcf84, "PVC_GUC_TLB_INV_DESC2", 0, ONES)->steering = UNSTEERED;
   r = reg(c, gt + 0xcf7c, "PVC_GUC_TLB_INV_DESC0", 0, ONES);
   r->write = tlb_write;
   r->steering = UNSTEERED;
@@ -262,6 +297,8 @@ static void both(struct card *c, int which) {
   reg(c, gt + 0xa0c4, "MEDIA_POWERGATE_IDLE_HYSTERESIS", 0, ONES);
   reg(c, gt + 0xa0c8, "RENDER_POWERGATE_IDLE_HYSTERESIS", 0, ONES);
   reg(c, gt + 0xa210, "POWERGATE_ENABLE", 0, ONES);
+  reg(c, gt + GUC_WAKES_MEDIA, "GuC's wish for the media slices", 0, ONES);
+  reg(c, gt + GUC_WAKES_RENDER, "GuC's wish for render", 0, ONES);
   reg(c, gt + 0xa2a0, "POWERGATE_DOMAIN_STATUS", 0, 0)->read = power_read;
   caches(c, gt);
 }

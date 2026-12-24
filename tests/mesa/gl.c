@@ -558,6 +558,21 @@ static void textures(void) {
   fresh();
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
   picture();
+  // Each of eleven levels is drawn to.
+  const GLuint many = texture(GL_TEXTURE_2D, GL_RGBA8, 1024, 512, 0, 11);
+  GLuint f;
+  glGenFramebuffers(1, &f);
+  glBindFramebuffer(GL_FRAMEBUFFER, f);
+  for (int l = 0; l < 11; l++) {
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, many, l);
+    glClearColor((float)l / 11, (float)(l * 5 % 11) / 11, 1 - (float)l / 11, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+  }
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST_MIPMAP_NEAREST);
+  program(WHOLE, "#version 450\nin vec2 t; uniform sampler2D s; out vec4 o; void main(){ o = textureLod(s, t, floor(t.x * 11)); }");
+  fresh();
+  glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+  picture();
 }
 static void shapes(void) {
   static unsigned char b[64 * 64 * 4 * 24];

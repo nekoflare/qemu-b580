@@ -611,6 +611,7 @@ static void begin(void) {
   begun = true;
   tells = getenv("XE_SAYS") != NULL;
   c->o.verbose = getenv("VERBOSE") != NULL;
+  c->o.record = getenv("RECORD");
   card_new(c);
   struct stat s;
   if (syscall(SYS_fstat, memory, &s) != 0) bug("no memory");

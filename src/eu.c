@@ -855,7 +855,7 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most) {
   if (t->ended) return ENDED;
   if (t->job == NULL) bug("a thread without a job");
   free_old(own());
-  eu_memory_forget();
+  eu_memory_for(c, &t->job->space, looks);
   struct run r = {.c = c, .t = t};
   struct step *s;
   if (!t->begun) {

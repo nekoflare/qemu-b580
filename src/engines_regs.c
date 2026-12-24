@@ -162,3 +162,23 @@ void engine_set(struct card *c, struct engine_state *e, u32 at, u32 v) {
   poke(c, at, now);
   if (r->write != NULL) poke(c, at, r->write(c, r, now, old));
 }
+
+u32 engine_reg_commands(struct card *c, struct engine_state *e, u32 *to, u32 room) {
+  u32 n = 0;
+  if (e->fence[0] | e->fence[1]) to[n++] = 0x61090001, to[n++] = e->fence[0], to[n++] = e->fence[1];
+  for (u32 k = 0; k < COUNT(PROGRAMS) + COUNT(RENDERS); k++) {
+    const bool own_one = k < COUNT(PROGRAMS);
+    const struct range *range = own_one ? &PROGRAMS[k] : &RENDERS[k - COUNT(PROGRAMS)];
+    if (!range->written || (!own_one && !is_render(e))) continue;
+    for (u32 at = range->from; at <= range->to; at += 4) {
+      const u32 reg = own_one ? e->info->base + at : at;
+      const struct reg *r = reg_find(c, reg);
+      if (r == NULL || r->bits == 0 || peek(c, reg) == r->reset) continue;
+      if (n + 3 > room) bug("a context's registers are %u words of commands", n);
+      to[n++] = 0x11000001;
+      to[n++] = reg;
+      to[n++] = r->masked ? 0xffff0000 | peek(c, reg) : peek(c, reg);
+    }
+  }
+  return n;
+}
