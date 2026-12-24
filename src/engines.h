@@ -7,6 +7,7 @@
 //   engines_mi.c     the MI commands, and PIPE_CONTROL's writes
 //   engines_names.c  what commands are called, and how long they are
 //   copy.c           the copy engines' commands
+//   copy_fast.c      how they copy and fill much of it
 #pragma once
 #include "parts.h"
 
