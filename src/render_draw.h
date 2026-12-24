@@ -205,6 +205,32 @@ struct cover;
 void pixel_shade_all(struct worker *w, struct draw *d, const struct prim *p, struct cover *c);
 /** Tests of depth and stencil for a pixel's samples: which are left of them. z: a shader's own depth, or NULL. `writes`: what comes of it is kept. */
 u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i32 y, u32 cover, const float *z, const u8 *reference, bool writes);
+/** One thread's worth of pixels, while it runs. */
+struct shading {
+  struct user user;
+  struct draw *d;
+  const struct prim *p;
+  const struct square *squares;
+  u32 squares_n, kernel;
+  /** Lanes that have a pixel, and all of the squares that have one. */
+  u32 pixels, whole;
+  /** The first register after those that lanes are given; more than constants begin at: they overwrite some. */
+  u32 given;
+  /** Which halves of the thread, 16 pixels each, a message came for yet. */
+  u32 tested;
+  /** Samples of each lane's pixel; and once they were tested, those that are left. */
+  u16 cover[LANES], left[LANES];
+};
+/** Makes the worker's thread the one that shades those squares, 4 or 8 of them, by that kernel: at its start, but for what each lane is given. */
+struct thread *shade_new(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel, struct shading *s);
+/** The registers it begins with. */
+void shade_given(struct worker *w, struct thread *t, struct shading *s);
+/** Runs it to its end from wherever it is, with what it writes. */
+void shade_run(struct worker *w, struct thread *t, struct shading *s);
+/** Some tile of the draw's (the nth of its bins' list, or of all), from that primitive on; the next one, or batch.ready: it's done. */
+u32 raster_tile(struct worker *w, struct draw *d, u32 n, u32 from);
+/** What a worker counted of the draw goes to the others'. */
+void raster_count(struct worker *w, struct draw *d);
 /** The state of pixels, once for a draw. false: a fault. */
 bool pixel_state(struct worker *w, struct draw *d);
 /** The depth and stencil buffers, by their commands. */
@@ -240,6 +266,13 @@ void fast_shares(const struct prim *p, const struct square *const q[4], const u8
 u32 fast_lanes(const struct square *q, u32 n, u16 cover[LANES]);
 /** The same for those of sixteen that are in `lanes`; how many samples it is. */
 u32 fast_left(const u16 cover[16], u32 lanes, u16 left[16]);
-/** A message's colors, of four squares, to a target, with blending: for lanes in `lanes`, samples in `left`. */
-bool fast_target(struct worker *w, const struct draw *d, const struct surface *t, const struct blend *b, u32 z, const struct square *q, const u16 *left,
-                 u32 lanes, const u8 *const color[4], const u8 *const second[4]);
+/** What a message has for a target: for each sixteen lanes of up to 32 where the four components are, and those of a second color, or NULL. */
+struct paint {
+  const u8 *color[2][4], *second[2][4];
+  /** Lanes the message is for, and how many sixteens of them; squares and what's left of their samples, from its first lane on. */
+  u32 lanes, halves;
+  const struct square *q;
+  const u16 *left;
+};
+/** Writes it, with blending. Which lanes are done; those of the others' sixteen aren't by this. */
+u32 fast_target(struct worker *w, const struct draw *d, const struct surface *t, const struct blend *b, u32 z, const struct paint *p);

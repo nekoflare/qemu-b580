@@ -66,7 +66,7 @@ static inline bool view_of(struct view *v, const struct surface *s, u32 z, u32 l
 /** For squares nobody asks for: something that can be read. */
 static _Alignas(16) u8 nowhere[32];
 /** Both rows of those of up to four squares. false: one isn't in one piece, or there's no such page: the plain way finds out, and tells. */
-static inline bool all_at(const struct view *v, struct reach *r, const struct square *q, u32 squares, u32 sample, bool write, u8 *row[4][2]) {
+static bool all_at(const struct view *v, struct reach *r, const struct square *q, u32 squares, u32 sample, bool write, u8 *row[4][2]) {
   const struct tiling *const t = v->t;
   if (t == NULL) {
     for (u32 i = 0; i < 4; i++) {
@@ -735,27 +735,33 @@ bool fast_fill(struct worker *w, const struct surface *s, u32 z, u32 level, u32 
 
 // ---------------------------------------------------------------- what threads get
 
-static inline __m256d at4(const struct plane *p, __m256d x, __m256d y) {
-  return _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(_mm256_set1_pd(p->a), x), _mm256_mul_pd(_mm256_set1_pd(p->b), y)), _mm256_set1_pd(p->c));
-}
 void fast_shares(const struct prim *p, const struct square *const q[4], const u8 (*spots)[2], bool perspective, float *one, float *two) {
+  const __m256d a0 = _mm256_set1_pd(p->share[0].a), b0 = _mm256_set1_pd(p->share[0].b), c0 = _mm256_set1_pd(p->share[0].c);
+  const __m256d a1 = _mm256_set1_pd(p->share[1].a), b1 = _mm256_set1_pd(p->share[1].b), c1 = _mm256_set1_pd(p->share[1].c);
+  const __m256d a2 = _mm256_set1_pd(p->share[2].a), b2 = _mm256_set1_pd(p->share[2].b), c2 = _mm256_set1_pd(p->share[2].c);
+  const __m256d in_x = _mm256_setr_pd(0.5, 1.5, 0.5, 1.5), in_y = _mm256_setr_pd(0.5, 0.5, 1.5, 1.5);
+  const __m256d w1 = _mm256_set1_pd(p->w[1]), w2 = _mm256_set1_pd(p->w[2]);
+#pragma clang loop unroll(disable)
   for (int i = 0; i < 4; i++) {
-    __m256d px = _mm256_add_pd(_mm256_set1_pd(q[i]->x), _mm256_setr_pd(0.5, 1.5, 0.5, 1.5)),
-            py = _mm256_add_pd(_mm256_set1_pd(q[i]->y), _mm256_setr_pd(0.5, 0.5, 1.5, 1.5));
+    __m256d x = in_x, y = in_y;
     if (spots != NULL) {
       const u8(*const at)[2] = spots + i * 4;
       const double by = 1 / 16.0;
-      px = _mm256_add_pd(_mm256_set1_pd(q[i]->x), _mm256_setr_pd(at[0][0] * by, 1 + at[1][0] * by, at[2][0] * by, 1 + at[3][0] * by));
-      py = _mm256_add_pd(_mm256_set1_pd(q[i]->y), _mm256_setr_pd(at[0][1] * by, at[1][1] * by, 1 + at[2][1] * by, 1 + at[3][1] * by));
+      x = _mm256_setr_pd(at[0][0] * by, 1 + at[1][0] * by, at[2][0] * by, 1 + at[3][0] * by);
+      y = _mm256_setr_pd(at[0][1] * by, at[1][1] * by, 1 + at[2][1] * by, 1 + at[3][1] * by);
     }
-    __m256d b = at4(&p->share[1], px, py), e = at4(&p->share[2], px, py);
+    x = _mm256_add_pd(_mm256_set1_pd(q[i]->x), x);
+    y = _mm256_add_pd(_mm256_set1_pd(q[i]->y), y);
+    __m256d b = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(a1, x), _mm256_mul_pd(b1, y)), c1);
+    __m256d e = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(a2, x), _mm256_mul_pd(b2, y)), c2);
     if (perspective) {
-      const __m256d all = _mm256_add_pd(_mm256_add_pd(at4(&p->share[0], px, py), b), e);
+      const __m256d first = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(a0, x), _mm256_mul_pd(b0, y)), c0);
+      const __m256d all = _mm256_add_pd(_mm256_add_pd(first, b), e);
       b = _mm256_div_pd(b, all);
       e = _mm256_div_pd(e, all);
     } else {
-      b = _mm256_mul_pd(b, _mm256_set1_pd(p->w[1]));
-      e = _mm256_mul_pd(e, _mm256_set1_pd(p->w[2]));
+      b = _mm256_mul_pd(b, w1);
+      e = _mm256_mul_pd(e, w2);
     }
     _mm_storeu_ps(one + i * 4, _mm256_cvtpd_ps(b));
     _mm_storeu_ps(two + i * 4, _mm256_cvtpd_ps(e));
@@ -789,14 +795,22 @@ struct colors {
   __m256 c[4][2];
 };
 /** Formats that are done here; others are, a texel at a time, by surface_texel.c. */
-enum packing { ONE_BY_ONE, BYTES, BYTES_SRGB, TENS, FOUR_HALVES, FOUR_FLOATS, FLOAT_ALONE, BYTE_ALONE };
+enum packing { ONE_BY_ONE, BYTES, NORMALIZED, SMALL_FLOATS, FOUR_HALVES, FOUR_FLOATS, FLOAT_ALONE, BYTE_ALONE };
 static enum packing packing_of(const struct format *f) {
   switch (f->number) {
   case 192:
   case 199: return BYTES;
+  // Normalized numbers in 32 bits, whichever: of 8 and 10 bits, sRGB, without an alpha.
   case 193:
-  case 200: return BYTES_SRGB;
-  case 194: return TENS;
+  case 194:
+  case 200:
+  case 209:
+  case 233:
+  case 234:
+  case 235:
+  case 236:
+  case 238: return NORMALIZED;
+  case 211: return SMALL_FLOATS;
   case 132: return FOUR_HALVES;
   case 0: return FOUR_FLOATS;
   case 216: return FLOAT_ALONE;
@@ -804,8 +818,75 @@ static enum packing packing_of(const struct format *f) {
   default: return ONE_BY_ONE;
   }
 }
-/** Where a component of 32 bits begins, in formats that have all of them in there. */
-static inline u32 begins(const struct format *f, int i) { return f->c[i].at; }
+
+/**
+ * A linear color as sRGB's byte, without a power for each: where the next byte begins, for each 1/128 of an octave from 2^-13 on, in which
+ * there's never more than one such place. An entry has the byte at its beginning (bits 31:24), and how far on that place is (17:0).
+ */
+enum { SRGB_FROM = 0x39000000, SRGB_BITS = 16, SRGB_N = ((0x3f800000 - SRGB_FROM) >> SRGB_BITS) + 1 };
+static u32 srgb_bytes[SRGB_N];
+static u32 srgb_byte(u32 bits) {
+  union texel t = {.u = {bits, 0, 0, as_bits(1)}};
+  u8 to[4] = {0};
+  texel_encode(format_of(200), &t, to, 15);
+  return to[0];
+}
+/** Whether it's as it's said to be, and so is what's near to each such place: a power that's rounded might go back a step. */
+static bool srgb_made(void) {
+  static _Atomic int state;
+  int now = atomic_load_explicit(&state, memory_order_acquire);
+  if (now != 0) return now > 0;
+  bool good = srgb_byte(SRGB_FROM) == 0 && srgb_byte(0x3f800000) == 255;
+  u32 made[SRGB_N];
+  for (u32 i = 0; i < SRGB_N; i++) {
+    const u32 from = SRGB_FROM + (i << SRGB_BITS), first = srgb_byte(from), all = 1u << SRGB_BITS;
+    u32 next = 2 * all;
+    if (i + 1 < SRGB_N && srgb_byte(from + all - 1) != first) {
+      // (It's after `low`, and not after `high`.)
+      u32 low = 0, high = all - 1;
+      while (high - low > 1) *(srgb_byte(from + (low + high) / 2) == first ? &low : &high) = (low + high) / 2;
+      next = high;
+      good &= srgb_byte(from + all - 1) == first + 1;
+      for (u32 k = 1; k < 8; k++) good &= (high < k || srgb_byte(from + high - k) == first) && srgb_byte(from + high + k) == first + 1;
+    }
+    made[i] = first << 24 | next;
+  }
+  // (Whoever makes it makes the same.)
+  static _Atomic bool taken;
+  if (!atomic_exchange(&taken, true)) {
+    memcpy(srgb_bytes, made, sizeof made);
+    atomic_store_explicit(&state, good ? 1 : -1, memory_order_release);
+  } else
+    while ((now = atomic_load_explicit(&state, memory_order_acquire)) == 0) _mm_pause();
+  return good;
+}
+static inline __m256i srgb8(__m256 v) {
+  const __m256i bits = _mm256_max_epi32(_mm256_castps_si256(held8(v, 0, 1)), _mm256_set1_epi32(SRGB_FROM));
+  const __m256i entry = _mm256_i32gather_epi32((const int *)srgb_bytes, _mm256_srli_epi32(_mm256_sub_epi32(bits, _mm256_set1_epi32(SRGB_FROM)), SRGB_BITS), 4);
+  const __m256i at = _mm256_and_si256(bits, _mm256_set1_epi32((1 << SRGB_BITS) - 1)), next = _mm256_and_si256(entry, _mm256_set1_epi32(0x3ffff));
+  // (One less, which is taken away, where it's at that place or after it.)
+  return _mm256_add_epi32(_mm256_add_epi32(_mm256_srli_epi32(entry, 24), _mm256_set1_epi32(1)), _mm256_cmpgt_epi32(next, at));
+}
+
+/** small_float() of render's surface_texel.c, and what's around it: floats without a sign that have five bits of exponent. */
+static inline __m256i small8(__m256 v, u32 bits) {
+  const __m256i b = _mm256_castps_si256(v), one = _mm256_set1_epi32(1), all_bits = _mm256_set1_epi32(0x7fffffff), low = _mm256_set1_epi32(0x7fffff);
+  const __m256i a = _mm256_and_si256(b, all_bits), infinite = _mm256_set1_epi32((int)(31u << bits));
+  const __m256i to = _mm256_sub_epi32(_mm256_srli_epi32(a, 23), _mm256_set1_epi32(112)), tiny = _mm256_cmpgt_epi32(one, to);
+  // One without a leading 1 is shifted further, and has that as a bit of its own.
+  const __m256i all = _mm256_blendv_epi8(_mm256_sub_epi32(a, _mm256_set1_epi32(112 << 23)), _mm256_or_si256(_mm256_and_si256(a, low), _mm256_set1_epi32(0x800000)), tiny);
+  const __m256i down = _mm256_add_epi32(_mm256_set1_epi32((int)(23 - bits)), _mm256_and_si256(tiny, _mm256_sub_epi32(one, to)));
+  const __m256i odd = _mm256_and_si256(_mm256_srlv_epi32(all, down), one), half = _mm256_sllv_epi32(one, _mm256_sub_epi32(down, one));
+  __m256i r = _mm256_srlv_epi32(_mm256_add_epi32(all, _mm256_add_epi32(_mm256_sub_epi32(half, one), odd)), down);
+  r = _mm256_blendv_epi8(r, infinite, _mm256_cmpgt_epi32(to, _mm256_set1_epi32(30)));
+  const __m256i none = _mm256_castps_si256(_mm256_cmp_ps(v, v, _CMP_UNORD_Q));
+  r = _mm256_andnot_si256(_mm256_srai_epi32(b, 31), r);
+  return _mm256_blendv_epi8(r, _mm256_or_si256(infinite, _mm256_set1_epi32(1 << (bits - 1))), none);
+}
+static inline __m256 small_to_floats(__m256i v, int up) {
+  const __m256i h = _mm256_slli_epi32(v, up);
+  return _mm256_cvtph_ps(_mm_packus_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
+}
 
 static const float *linear_of_bytes(void) {
   static float linear[256];
@@ -848,7 +929,7 @@ static void transpose_back(const struct colors *from, u8 *to) {
     }
   }
 }
-/** v over `all`, for whole numbers up to that: the nearest float, as a division gives (it's so for each of 3, 255 and 1023). */
+/** v over `all`, for whole numbers up to that: the nearest float, as a division gives (it's so for all of up to 16 bits). */
 static inline __m256 over8(__m256i v, float all) {
   const __m256 x = _mm256_cvtepi32_ps(v), by = _mm256_set1_ps(1 / all), q = _mm256_mul_ps(x, by);
   return _mm256_fmadd_ps(_mm256_fnmadd_ps(q, _mm256_set1_ps(all), x), by, q);
@@ -857,21 +938,37 @@ static void decode(const struct format *f, enum packing kind, const struct texel
   const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1);
   switch (kind) {
   case BYTES:
-  case BYTES_SRGB:
     for (int h = 0; h < 2; h++) {
+      const int red = f->c[0].at == 0 ? 0 : 2;
       const __m256i v = _mm256_load_si256((const __m256i *)(const void *)(from->at + h * 32)), low = _mm256_set1_epi32(255);
+      to->c[red][h] = over8(_mm256_and_si256(v, low), 255);
+      to->c[1][h] = over8(_mm256_and_si256(_mm256_srli_epi32(v, 8), low), 255);
+      to->c[2 - red][h] = over8(_mm256_and_si256(_mm256_srli_epi32(v, 16), low), 255);
+      to->c[3][h] = over8(_mm256_srli_epi32(v, 24), 255);
+    }
+    return;
+  case NORMALIZED:
+    for (int h = 0; h < 2; h++) {
+      const __m256i v = _mm256_load_si256((const __m256i *)(const void *)(from->at + h * 32));
       for (int i = 0; i < 4; i++) {
-        const __m256i b = _mm256_and_si256(_mm256_srl_epi32(v, _mm_cvtsi32_si128((int)begins(f, i))), low);
-        to->c[i][h] = kind == BYTES_SRGB && i < 3 ? _mm256_i32gather_ps(linear_of_bytes(), b, 4) : over8(b, 255);
+        const struct channel *const c = &f->c[i];
+        if (c->type == CH_NONE) {
+          to->c[i][h] = one;
+          continue;
+        }
+        const u32 all = (1u << c->bits) - 1;
+        const __m256i n = _mm256_and_si256(_mm256_srl_epi32(v, _mm_cvtsi32_si128(c->at)), _mm256_set1_epi32((int)all));
+        to->c[i][h] = f->srgb && i < 3 ? _mm256_i32gather_ps(linear_of_bytes(), n, 4) : over8(n, (float)all);
       }
     }
     return;
-  case TENS:
+  case SMALL_FLOATS:
     for (int h = 0; h < 2; h++) {
-      const __m256i v = _mm256_load_si256((const __m256i *)(const void *)(from->at + h * 32)), low = _mm256_set1_epi32(1023);
-      for (int i = 0; i < 3; i++)
-        to->c[i][h] = over8(_mm256_and_si256(_mm256_srl_epi32(v, _mm_cvtsi32_si128(i * 10)), low), 1023);
-      to->c[3][h] = over8(_mm256_srli_epi32(v, 30), 3);
+      const __m256i v = _mm256_load_si256((const __m256i *)(const void *)(from->at + h * 32)), low = _mm256_set1_epi32(0x7ff);
+      to->c[0][h] = small_to_floats(_mm256_and_si256(v, low), 4);
+      to->c[1][h] = small_to_floats(_mm256_and_si256(_mm256_srli_epi32(v, 11), low), 4);
+      to->c[2][h] = small_to_floats(_mm256_srli_epi32(v, 22), 5);
+      to->c[3][h] = one;
     }
     return;
   case FOUR_HALVES: {
@@ -901,6 +998,7 @@ static void decode(const struct format *f, enum packing kind, const struct texel
   }
   transpose((const u8 *)t, to);
 }
+static inline __m256i byte8(__m256 v) { return _mm256_cvtps_epi32(_mm256_mul_ps(held8(v, 0, 1), _mm256_set1_ps(255))); }
 /** As texel_encode() does for lanes in `lanes`, into what `to` has. */
 static void encode(const struct format *f, enum packing kind, const struct colors *from, u32 lanes, u32 mask, struct texels *to) {
   switch (kind) {
@@ -910,7 +1008,7 @@ static void encode(const struct format *f, enum packing kind, const struct color
         __m256i v = _mm256_load_si256((const __m256i *)(const void *)(to->at + h * 32));
         for (int i = 0; i < 4; i++) {
           if (!(mask >> i & 1)) continue;
-          const __m128i by = _mm_cvtsi32_si128((int)begins(f, i));
+          const __m128i by = _mm_cvtsi32_si128(f->c[i].at);
           v = _mm256_or_si256(_mm256_andnot_si256(_mm256_sll_epi32(_mm256_set1_epi32(255), by), v), _mm256_sll_epi32(whole8(from->c[i][h], 255), by));
         }
         _mm256_store_si256((__m256i *)(void *)(to->at + h * 32), v);
@@ -919,24 +1017,33 @@ static void encode(const struct format *f, enum packing kind, const struct color
     }
     // (With all four components it's calculated in floats.)
     for (int h = 0; h < 2; h++) {
-      __m256i v = _mm256_setzero_si256();
+      const int red = f->c[0].at == 0 ? 0 : 2;
+      const __m256i low = _mm256_or_si256(byte8(from->c[red][h]), _mm256_slli_epi32(byte8(from->c[1][h]), 8));
+      const __m256i high = _mm256_or_si256(_mm256_slli_epi32(byte8(from->c[2 - red][h]), 16), _mm256_slli_epi32(byte8(from->c[3][h]), 24));
+      _mm256_store_si256((__m256i *)(void *)(to->at + h * 32), _mm256_or_si256(low, high));
+    }
+    return;
+  case NORMALIZED:
+    if (f->srgb && !srgb_made()) break;
+    for (int h = 0; h < 2; h++) {
+      __m256i v = _mm256_load_si256((const __m256i *)(const void *)(to->at + h * 32));
       for (int i = 0; i < 4; i++) {
-        const __m256i b = _mm256_cvtps_epi32(_mm256_mul_ps(held8(from->c[i][h], 0, 1), _mm256_set1_ps(255)));
-        v = _mm256_or_si256(v, _mm256_sll_epi32(b, _mm_cvtsi32_si128((int)begins(f, i))));
+        const struct channel *const c = &f->c[i];
+        if (c->type == CH_NONE || !(mask >> i & 1)) continue;
+        const u32 all = (1u << c->bits) - 1;
+        const __m128i by = _mm_cvtsi32_si128(c->at);
+        const __m256i n = f->srgb && i < 3 ? srgb8(from->c[i][h]) : whole8(from->c[i][h], all);
+        v = _mm256_or_si256(_mm256_andnot_si256(_mm256_sll_epi32(_mm256_set1_epi32((int)all), by), v), _mm256_sll_epi32(n, by));
       }
       _mm256_store_si256((__m256i *)(void *)(to->at + h * 32), v);
     }
     return;
-  case TENS:
+  case SMALL_FLOATS:
     for (int h = 0; h < 2; h++) {
-      __m256i v = _mm256_load_si256((const __m256i *)(const void *)(to->at + h * 32));
-      for (int i = 0; i < 4; i++) {
-        if (!(mask >> i & 1)) continue;
-        const u32 all = i == 3 ? 3 : 1023;
-        const __m128i by = _mm_cvtsi32_si128(i * 10);
-        v = _mm256_or_si256(_mm256_andnot_si256(_mm256_sll_epi32(_mm256_set1_epi32((int)all), by), v), _mm256_sll_epi32(whole8(from->c[i][h], all), by));
-      }
-      _mm256_store_si256((__m256i *)(void *)(to->at + h * 32), v);
+      const __m256i r = small8(from->c[0][h], 6), g = _mm256_slli_epi32(small8(from->c[1][h], 6), 11), b = _mm256_slli_epi32(small8(from->c[2][h], 5), 22);
+      const __m256i keep = _mm256_set1_epi32((int)((mask & 1 ? 0 : 0x7ffu) | (mask & 2 ? 0 : 0x3ff800u) | (mask & 4 ? 0 : 0xffc00000u)));
+      const __m256i old = _mm256_load_si256((const __m256i *)(const void *)(to->at + h * 32));
+      _mm256_store_si256((__m256i *)(void *)(to->at + h * 32), _mm256_or_si256(_mm256_and_si256(old, keep), _mm256_andnot_si256(keep, _mm256_or_si256(_mm256_or_si256(r, g), b))));
     }
     return;
   case FOUR_HALVES: {
@@ -969,7 +1076,6 @@ static void encode(const struct format *f, enum packing kind, const struct color
       _mm_store_si128((__m128i *)(void *)to->at, _mm_packus_epi16(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1)));
     }
     return;
-  case BYTES_SRGB:
   case ONE_BY_ONE: break;
   }
   const u32 bytes = f->bits / 8;
@@ -1039,44 +1145,39 @@ static void blend(const struct draw *d, const struct surface *target, const stru
   }
 }
 
-bool fast_target(struct worker *w, const struct draw *d, const struct surface *t, const struct blend *b, u32 z, const struct square *q, const u16 *left,
-                 u32 lanes, const u8 *const color[4], const u8 *const second[4]) {
-  const u32 level = t->levels - 1;
-  struct view v;
-  if (b->logic || w->reach.faulted || !view_of(&v, t, z, level)) return false;
-  const __m256i lefts = _mm256_loadu_si256((const __m256i *)(const void *)left), none = _mm256_cmpeq_epi16(lefts, _mm256_setzero_si256());
-  lanes &= ~(u32)_mm_movemask_epi8(_mm_packs_epi16(_mm256_castsi256_si128(none), _mm256_extracti128_si256(none, 1)));
+/** Four squares' colors, to all of their samples that are left. false: not by this. */
+static bool paint_four(struct worker *w, const struct draw *d, const struct surface *t, const struct blend *b, const struct view *v, enum packing kind,
+                       const struct square *q, __m256i left, u32 lanes, u32 inside, const u8 *const color[4], const u8 *const second[4]) {
+  // Lanes of each sample; with one there's nothing else to be known of them.
+  u32 which[SAMPLES], any = 0;
+  for (u32 s = 0; s < t->samples; s++) any |= which[s] = with_sample(left, s) & lanes;
   // (What's beyond the target's edges isn't drawn.)
-  const u32 width = minified(t->width, level), height = minified(t->height, level);
-  for (u32 m = squares_of(lanes); m != 0; m &= m - 1) {
-    const u32 i = (u32)__builtin_ctz(m), x = (u32)q[i].x, y = (u32)q[i].y;
-    if (x + 1 < width && y + 1 < height) continue;
-    const u32 in = (x < width && y < height ? 1u : 0) | (x + 1 < width && y < height ? 2u : 0) | (x < width && y + 1 < height ? 4u : 0) |
-                   (x + 1 < width && y + 1 < height ? 8u : 0);
-    lanes &= ~((15u & ~in) << i * 4);
+  if (inside != ONES) {
+    const u32 width = minified(t->width, t->levels - 1), height = minified(t->height, t->levels - 1);
+    u32 in = 0;
+    for (u32 m = squares_of(any); m != 0; m &= m - 1) {
+      const u32 i = (u32)__builtin_ctz(m), x = (u32)q[i].x, y = (u32)q[i].y;
+      const u32 column = (x < width ? 5u : 0) | (x + 1 < width ? 10u : 0), row = (y < height ? 3u : 0) | (y + 1 < height ? 12u : 0);
+      in |= (column & row) << i * 4;
+    }
+    any &= in;
+    for (u32 s = 0; s < t->samples; s++) which[s] &= in;
   }
-  if (lanes == 0) return true;
-
+  if (any == 0) return true;
   const bool blends = b->blends && t->floats, reads = b->blends || b->mask != 15;
   // Where everything is, before anything is written.
   u8 *from[SAMPLES][4][2], *to[SAMPLES][4][2];
-  u32 which[SAMPLES], samples = 0;
   for (u32 s = 0; s < t->samples; s++) {
-    which[s] = with_sample(lefts, s) & lanes;
     if (which[s] == 0) continue;
-    samples = s + 1;
     const u32 squares = squares_of(which[s]);
-    if (reads && !all_at(&v, &w->reach, q, squares, s, false, from[s])) return false;
-    if (!all_at(&v, &w->reach, q, squares, s, true, to[s])) return false;
+    if (reads && !all_at(v, &w->reach, q, squares, s, false, from[s])) return false;
+    if (!all_at(v, &w->reach, q, squares, s, true, to[s])) return false;
   }
-  const enum packing kind = packing_of(t->format);
-  struct colors c, c1;
+  struct colors c;
+  const bool swaps = !t->plain && !(t->select[0] == 4 && t->select[1] == 5 && t->select[2] == 6);
   for (int k = 0; k < 4; k++)
-    for (int h = 0; h < 2; h++) {
-      c.c[k][h] = _mm256_loadu_ps((const float *)(const void *)(color[k] + h * 32));
-      c1.c[k][h] = second[k] == NULL ? _mm256_setzero_ps() : _mm256_loadu_ps((const float *)(const void *)(second[k] + h * 32));
-    }
-  if (!t->plain && !(t->select[0] == 4 && t->select[1] == 5 && t->select[2] == 6)) {
+    for (int h = 0; h < 2; h++) c.c[k][h] = _mm256_loadu_ps((const float *)(const void *)(color[k] + h * 32));
+  if (swaps) {
     const struct colors as_they_come = c;
     for (int i = 0; i < 4; i++)
       if (t->select[i] >= 4)
@@ -1085,25 +1186,59 @@ bool fast_target(struct worker *w, const struct draw *d, const struct surface *t
   if (t->floats && d->alpha_to_one) c.c[3][0] = c.c[3][1] = _mm256_set1_ps(1);
   struct texels texels;
   if (!reads) {
-    memset(&texels, 0, sizeof texels);
-    encode(t->format, kind, &c, lanes, 15, &texels);
-    for (u32 s = 0; s < samples; s++)
-      if (which[s] != 0) store(&v, to[s], which[s], &texels);
+    // (Bits that no component has are 0.)
+    if (kind == ONE_BY_ONE || kind == NORMALIZED) memset(&texels, 0, sizeof texels);
+    encode(t->format, kind, &c, any, 15, &texels);
+    for (u32 s = 0; s < t->samples; s++)
+      if (which[s] != 0) store(v, to[s], which[s], &texels);
     return true;
   }
-  for (u32 s = 0; s < samples; s++) {
+  struct colors c1;
+  if (blends)
+    for (int k = 0; k < 4; k++)
+      for (int h = 0; h < 2; h++) c1.c[k][h] = second[k] == NULL ? _mm256_setzero_ps() : _mm256_loadu_ps((const float *)(const void *)(second[k] + h * 32));
+  // Inside of what was drawn before, a pixel's samples are mostly the same: then what comes of one does for the next.
+  struct texels was, now;
+  const u32 bytes = 16u << v->shift;
+  u32 made = 0;
+  for (u32 s = 0; s < t->samples; s++) {
     if (which[s] == 0) continue;
-    load(&v, from[s], &texels);
-    if (blends) {
-      struct colors old, out;
-      decode(t->format, kind, &texels, which[s], &old);
-      blend(d, t, b, &c, &c1, &old, &out);
-      encode(t->format, kind, &out, which[s], b->mask, &texels);
-    } else
-      encode(t->format, kind, &c, which[s], b->mask, &texels);
-    store(&v, to[s], which[s], &texels);
+    load(v, from[s], &now);
+    if ((which[s] & ~made) != 0 || memcmp(&was, &now, bytes) != 0) {
+      memcpy(&was, &now, bytes);
+      made = which[s];
+      texels = now;
+      if (blends) {
+        struct colors old, out;
+        decode(t->format, kind, &now, made, &old);
+        blend(d, t, b, &c, &c1, &old, &out);
+        encode(t->format, kind, &out, made, b->mask, &texels);
+      } else
+        encode(t->format, kind, &c, made, b->mask, &texels);
+    }
+    store(v, to[s], which[s], &texels);
   }
   return true;
+}
+u32 fast_target(struct worker *w, const struct draw *d, const struct surface *t, const struct blend *b, u32 z, const struct paint *p) {
+  const u32 level = t->levels - 1;
+  struct view v;
+  if (b->logic || w->reach.faulted || !view_of(&v, t, z, level)) return 0;
+  // (All of a thread's squares are in one tile: mostly that's wholly inside of the target.)
+  const u32 inside = ((u32)p->q->x | (TILE - 1)) < minified(t->width, level) && ((u32)p->q->y | (TILE - 1)) < minified(t->height, level) ? ONES : 0;
+  const enum packing kind = packing_of(t->format);
+  u32 done = 0;
+  for (u32 h = 0; h < p->halves; h++) {
+    const __m256i left = _mm256_loadu_si256((const __m256i *)(const void *)(p->left + h * 16));
+    const struct square *const q = p->q + h * 4;
+    const u32 lanes = p->lanes >> h * 16 & 0xffff;
+    if (lanes == 0 || _mm256_testz_si256(left, left)) {
+      done |= 0xffffu << h * 16;
+      continue;
+    }
+    if (paint_four(w, d, t, b, &v, kind, q, left, lanes, inside, p->color[h], p->second[h])) done |= 0xffffu << h * 16;
+  }
+  return done;
 }
 
 #pragma clang attribute pop
@@ -1119,8 +1254,5 @@ bool fast_fill(struct worker *w, const struct surface *s, u32 z, u32 level, u32 
 void fast_shares(const struct prim *p, const struct square *const q[4], const u8 (*spots)[2], bool perspective, float *one, float *two) {}
 u32 fast_lanes(const struct square *q, u32 n, u16 cover[LANES]) { return 0; }
 u32 fast_left(const u16 cover[16], u32 lanes, u16 left[16]) { return 0; }
-bool fast_target(struct worker *w, const struct draw *d, const struct surface *t, const struct blend *b, u32 z, const struct square *q, const u16 *left,
-                 u32 lanes, const u8 *const color[4], const u8 *const second[4]) {
-  return false;
-}
+u32 fast_target(struct worker *w, const struct draw *d, const struct surface *t, const struct blend *b, u32 z, const struct paint *p) { return 0; }
 #endif

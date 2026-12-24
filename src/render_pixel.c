@@ -428,18 +428,6 @@ static bool target_write(struct worker *w, const struct draw *d, const struct su
 
 // ---------------------------------------------------------------- threads
 
-struct shading {
-  struct user user;
-  struct draw *d;
-  const struct prim *p;
-  const struct square *squares;
-  u32 squares_n;
-  /** Samples of each lane's pixel; and once they were tested, those that are left. */
-  u16 cover[LANES], left[LANES];
-  /** Which halves of the thread, 16 pixels each, a message came for yet. */
-  u32 tested;
-};
-
 /** Gives all samples of a rectangle one texel. false: a fault. */
 static bool fill_texels(struct worker *w, const struct surface *s, u32 z, u32 level, u32 x0, u32 y0, u32 x1, u32 y1, const u8 *texel) {
   for (u32 y = y0; y < y1; y++)
@@ -602,13 +590,15 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
   }
   written_to_once(w, surface, z, level);
   u32 written = 0;
-  for (u32 h = 0; d->fast && !d->fast_clear && h < lanes; h += 16) {
-    const u8 *color[4], *second[4];
-    for (u32 k = 0; k < 4; k++) {
-      color[k] = payload_at(m, color_at + k * grfs + h / 16);
-      second[k] = two ? payload_at(m, second_at + k * grfs + h / 16) : NULL;
-    }
-    if (fast_target(w, d, surface, b, z, &s->squares[(first + h) / 4], &s->left[first + h], m->lanes >> h & 0xffff, color, second)) written |= 0xffffu << h;
+  if (d->fast && !d->fast_clear) {
+    struct paint paint = {.lanes = m->lanes, .halves = grfs, .q = &s->squares[first / 4], .left = &s->left[first]};
+    for (u32 h = 0; h < grfs; h++)
+      for (u32 k = 0; k < 4; k++) {
+        paint.color[h][k] = payload_at(m, color_at + k * grfs + h);
+        paint.second[h][k] = two ? payload_at(m, second_at + k * grfs + h) : NULL;
+      }
+    written = fast_target(w, d, surface, b, z, &paint);
+    if (written == (wide ? ~0u : 0xffffu)) return !w->reach.faulted;
   }
   for (u32 i = 0; i < lanes && first + i < LANES; i++) {
     if (i % 16 == 0 && (written >> i & 1)) {
@@ -643,25 +633,39 @@ static const u8 *spot_of(const struct draw *d, enum at how, u32 cover, u32 sampl
   return middle;
 }
 
-/** One thread's worth of squares: 4, or 8 of them. */
-static void shade(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel) {
+struct thread *shade_new(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel, struct shading *s) {
   const struct shader *ps = &d->ps[kernel];
-  const bool wide = d->ps_wide[kernel];
-  const u32 halves = wide ? 2 : 1, polygons = d->polygons[kernel];
-  struct shading s = {.user = {w, ps}, .d = d, .p = p, .squares = q, .squares_n = n};
-  u32 pixels = 0;
-  if (d->fast) pixels = fast_lanes(q, n, s.cover);
-  else
+  s->user = (struct user){w, ps};
+  s->d = d;
+  s->p = p;
+  s->squares = q;
+  s->squares_n = n;
+  s->kernel = kernel;
+  s->tested = s->given = s->pixels = 0;
+  memset(s->left, 0, sizeof s->left);
+  if (d->fast) s->pixels = fast_lanes(q, n, s->cover);
+  else {
+    memset(s->cover, 0, sizeof s->cover);
     for (u32 i = 0; i < n * 4; i++) {
-      s.cover[i] = q[i / 4].cover[i % 4];
-      if (s.cover[i] != 0) pixels |= 1u << i;
+      s->cover[i] = q[i / 4].cover[i % 4];
+      if (s->cover[i] != 0) s->pixels |= 1u << i;
     }
-  const u32 pairs = pixels | pixels >> 1, whole_squares = ((pairs | pairs >> 2) & 0x11111111) * 15;
-  struct thread *t = thread_begin(w, w->thread, ps, (u32)w->n, ps->vector_mask ? whole_squares : pixels);
+  }
+  const u32 pairs = s->pixels | s->pixels >> 1;
+  s->whole = ((pairs | pairs >> 2) & 0x11111111) * 15;
+  struct thread *t = thread_begin(w, w->thread, ps, (u32)w->n, ps->vector_mask ? s->whole : s->pixels);
   t->pixel = pixel_message;
-  t->of = &s;
-  t->sr0[2] = pixels;
-  t->sr0[3] = whole_squares;
+  t->of = s;
+  t->sr0[2] = s->pixels;
+  t->sr0[3] = s->whole;
+  return t;
+}
+void shade_given(struct worker *w, struct thread *t, struct shading *s) {
+  struct draw *const d = s->d;
+  const struct prim *const p = s->p;
+  const struct square *const q = s->squares;
+  const struct shader *const ps = s->user.shader;
+  const u32 n = s->squares_n, pixels = s->pixels, halves = d->ps_wide[s->kernel] ? 2 : 1, polygons = d->polygons[s->kernel];
   const u32 facing = p->back ? 0x800 : 0;
   const u32 info = (p->layer & 0x7ff) | facing | p->viewport << 12;
   for (u32 h = 0; h < halves; h++) {
@@ -780,6 +784,7 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
       }
     }
   }
+  s->given = at;
   // (Registers may be left out: blorp's shaders have barycentrics in mind that its state doesn't ask for, and don't look at them.)
   if (at > ps->start && ps->start > 0)
     say(d->x->c, WRONG, "%s: 3DSTATE_PS has a pixel shader's constants begin at register %u, and by the state (barycentrics, depth, w, coverage) "
@@ -793,11 +798,20 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
       for (u32 poly = 0; poly < polygons; poly++) memcpy(t->grf[at + i * polygons + poly], p->setup[i], GRF_BYTES);
     grf_given(t, at, grfs * polygons);
   }
-  w->count.shaded += (u32)__builtin_popcount(pixels);
+}
+void shade_run(struct worker *w, struct thread *t, struct shading *s) {
+  w->count.shaded += (u32)__builtin_popcount(s->pixels);
   if (!thread_run(w, t, NULL)) return;
-  if (!s.tested)
-    say(d->x->c, WRONG, "%s: a pixel shader ends without a render target write: the card hangs, as its pixels stay in the scoreboard",
-        d->x->job.who);
+  if (!s->tested)
+    say(w->x->c, WRONG, "%s: a pixel shader ends without a render target write: the card hangs, as its pixels stay in the scoreboard",
+        w->x->job.who);
+}
+/** One thread's worth of squares: 4, or 8 of them. */
+static void shade(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel) {
+  struct shading s;
+  struct thread *const t = shade_new(w, d, p, q, n, kernel, &s);
+  shade_given(w, t, &s);
+  shade_run(w, t, &s);
 }
 
 static void shade_squares(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n) {

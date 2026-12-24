@@ -477,43 +477,41 @@ static void tile_at_once(struct worker *w, struct draw *d, const struct prim *p,
   if (some < 0) tile_of(w, d, p, tx, ty);
   else if (some > 0) pixel_shade_all(w, d, p, &cover);
 }
-/** What a worker counted of the draw goes to the others'. */
-static void add_counts(struct worker *w, struct draw *d) {
+void raster_count(struct worker *w, struct draw *d) {
   if (w->count.passed != 0) atomic_fetch_add(&d->passed, w->count.passed);
   if (w->count.shaded != 0) atomic_fetch_add(&d->shaded, w->count.shaded);
   w->count.passed = w->count.shaded = 0;
 }
-/** The plain way: each tile looks at all primitives. */
-static void tiles(struct worker *w, void *arg) {
-  struct draw *d = arg;
-  const u32 across = (u32)(d->tiles[2] - d->tiles[0]), all = across * (u32)(d->tiles[3] - d->tiles[1]);
-  for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < all;) {
-    if (!pool_goes_on(w)) break;
+u32 raster_tile(struct worker *w, struct draw *d, u32 n, u32 from) {
+  if (!d->fast) {
+    // The plain way: each tile looks at all primitives.
+    const u32 across = (u32)(d->tiles[2] - d->tiles[0]);
     const i32 x = (d->tiles[0] + (i32)(n % across)) * TILE, y = (d->tiles[1] + (i32)(n / across)) * TILE;
-    for (u32 i = 0; i < d->batch.ready; i++) {
+    for (u32 i = from; i < d->batch.ready && !w->reach.faulted; i++) {
       const struct prim *p = &d->batch.prims[i];
       if (d->batch.there[i] && p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) tile_of(w, d, p, x, y);
-      if (w->reach.faulted) break;
     }
+    return d->batch.ready;
   }
-  add_counts(w, d);
-  pool_goes_on(w);
-}
-/** Each tile only at those that may have something of it. */
-static void binned_tiles(struct worker *w, void *arg) {
-  struct draw *d = arg;
   const struct bins *const b = &d->batch.bins;
-  for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < b->n;) {
-    if (!pool_goes_on(w)) break;
-    const u32 tile = b->some[n];
-    const i32 x = (b->x + (i32)(tile % b->across)) * TILE, y = (b->y + (i32)(tile / b->across)) * TILE;
-    for (u32 which = b->which[tile]; which != 0 && !w->reach.faulted; which &= which - 1) {
-      const u32 word = (u32)__builtin_ctz(which);
-      for (u64 m = b->words[tile][word]; m != 0 && !w->reach.faulted; m &= m - 1)
-        tile_at_once(w, d, &d->batch.prims[word * 64 + (u32)__builtin_ctzll(m)], x, y);
-    }
+  const u32 tile = b->some[n];
+  const i32 x = (b->x + (i32)(tile % b->across)) * TILE, y = (b->y + (i32)(tile / b->across)) * TILE;
+  for (u32 which = b->which[tile] & ~0u << from / 64; which != 0; which &= which - 1) {
+    const u32 word = (u32)__builtin_ctz(which);
+    u64 m = b->words[tile][word];
+    if (word == from / 64) m &= ~0ull << from % 64;
+    for (; m != 0 && !w->reach.faulted; m &= m - 1) tile_at_once(w, d, &d->batch.prims[word * 64 + (u32)__builtin_ctzll(m)], x, y);
   }
-  add_counts(w, d);
+  return d->batch.ready;
+}
+static void tiles(struct worker *w, void *arg) {
+  struct draw *d = arg;
+  const u32 all = d->fast ? d->batch.bins.n : (u32)(d->tiles[2] - d->tiles[0]) * (u32)(d->tiles[3] - d->tiles[1]);
+  for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < all;) {
+    if (!pool_goes_on(w)) break;
+    raster_tile(w, d, n, 0);
+  }
+  raster_count(w, d);
   pool_goes_on(w);
 }
 /** The widest and highest a target is, in tiles (cut() has pixels up to 32768, and one). */
@@ -574,6 +572,6 @@ void raster_draw(struct worker *w, struct draw *d) {
   }
   struct bins *const b = &d->batch.bins;
   bin(d);
-  pool_some(w, binned_tiles, d, area <= 256 ? 1 : b->n);
+  pool_some(w, tiles, d, area <= 256 ? 1 : b->n);
   for (u32 i = 0; i < b->n; i++) b->which[b->some[i]] = 0;
 }

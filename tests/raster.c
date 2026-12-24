@@ -341,7 +341,7 @@ static u32 bytes_of(u32 format) { return format_of(format)->bits / 8; }
 static u32 some_format(bool whole) {
   if (whole) return ONE_OF(2, 131, 135, 196, 203, 215, 1, 202, 209);
   if (one_in(3)) return ONE_OF(192, 199);
-  if (one_in(3)) return ONE_OF(193, 200, 132, 0, 194, 211, 216, 320, 133);
+  if (one_in(3)) return ONE_OF(193, 200, 132, 0, 194, 211, 216, 320, 133, 209, 233, 234, 238);
   for (;;) {
     const u32 n = below(FORMATS_COUNT);
     const struct format *f = &FORMATS[n];
@@ -718,7 +718,7 @@ static void blending(struct scene *s) {
   put(e, BE_PreBlendColorClampEnable, 1), put(e, BE_PostBlendColorClampEnable, 1), put(e, BE_ColorClampRange, 2);
 }
 static const char *const SPEED[] = {"whole", "blended", "deep", "hidden", "msaa4", "half floats", "small triangles", "tiny triangles", "many small draws", "many tiny draws",
-                                    "clears", "states"};
+                                    "clears", "states", "srgb blended", "stencil", "small floats"};
 static bool speed_scene(struct scene *s, u32 which) {
   seed = 99;
   plain_scene(s, 1280, 720);
@@ -779,6 +779,27 @@ static bool speed_scene(struct scene *s, u32 which) {
     break;
   case 11:
     for (int i = 0; i < 600; i++) add_box(s, 2000, 0, 8, 8, 0.5f), add_draw(s);
+    break;
+  case 12:
+    s->target[0].format = 193;
+    blending(s);
+    for (int i = 0; i < 4; i++) add_box(s, 0, 0, 1280, 720, 0.5f), add_draw(s);
+    s->depth_format = 0;
+    break;
+  case 13:
+    // Half of it is taken out by a triangle, whose stencils others ask for.
+    depth_less(s);
+    s->has_stencil = true;
+    put(s->dst, DST_StencilTestEnable, 1), put(s->dst, DST_StencilBufferWriteEnable, 1);
+    put(s->dst, DST_StencilTestFunction, 4), put(s->dst, DST_StencilPassDepthPassOp, 3);
+    s->dst[2] = 0xffffffff, s->dst[3] = 0x30000000;
+    for (int i = 0; i < 4; i++) add_box(s, 0, 0, 1280, 720, 0.8f - 0.1f * (float)i), add_draw(s);
+    break;
+  case 14:
+    s->target[0].format = 211;
+    blending(s);
+    for (int i = 0; i < 4; i++) add_box(s, 0, 0, 1280, 720, 0.5f), add_draw(s);
+    s->depth_format = 0;
     break;
   default: return false;
   }
