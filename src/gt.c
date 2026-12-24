@@ -382,4 +382,5 @@ void gt_new(struct card *c) {
   };
   for (u32 i = 0; i < COUNT(MASKED); i++) reg(c, MASKED[i].at, MASKED[i].name, MASKED[i].value, 0xffff)->masked = true;
   gt_ring_new(c);
+  gt_oa_new(c);
 }
