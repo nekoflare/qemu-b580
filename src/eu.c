@@ -677,8 +677,13 @@ static enum ran special(struct run *r, struct step *s, u32 mask) {
     const u32 ip = t->ip + (u32)(t->instructions - t->instruction_base);
     set_arf(t, IP, &ip, 4);
     set_arf(t, NOTIFY, &t->notified, 4);
-    const u64 now = now_ns(r->c) * 12 / 625;
-    set_arf(t, TIME, &now, 8);
+    // (What time it is takes longer to find out than the rest.)
+    for (u32 k = 0; k < i->sources; k++)
+      if (i->src[k].file == ARF && i->src[k].nr >> 4 == A_TIME) {
+        const u64 now = now_ns(r->c) * 12 / 625;
+        set_arf(t, TIME, &now, 8);
+        break;
+      }
     s->run(t, s, mask);
     if (i->dst.file == ARF && !i->dst.indirect && i->dst.nr >> 4 == A_CONTROL) {
       memcpy(&t->cr0, t->arf + CONTROL, 4);
