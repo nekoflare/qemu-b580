@@ -60,11 +60,18 @@ struct vfu {
   int msi;
   u8 *rom;
   u64 rom_size;
-  /** A message, its header first, and how much of it has come. */
+  /** Messages, each with its header first: the one it's at begins at `at`, and what has come ends at `end`. */
   u8 in[ROOM];
-  u32 have;
+  u32 at, end;
+  /** Files that came, all with one message: that which the last byte before fds_end is of. */
   int fds[FDS];
   int nfds;
+  u32 fds_end;
+  /** When the last answer went, how long it's worth to look for another message without going to sleep; and when the socket for
+   * others was last asked. */
+  u64 answered, patience, asked;
+  /** How often in a row it was looked for one in vain, and how many came quickly since. */
+  u32 vain, quick;
   /** The answer to it, and how much of that is still to be sent, from where. Until it's all gone nothing else is read. */
   u8 out[ROOM];
   u32 left, from;
@@ -153,7 +160,7 @@ static void hang_up(struct card *c) {
   shut(v);
   if (v->msi >= 0) close(v->msi);
   v->msi = v->with = -1;
-  v->have = v->left = 0;
+  v->at = v->end = v->left = 0;
   guest_unmap(c, 0, 0, true);
   fprintf(stderr, "QEMU is gone: %s\n", v->why);
   anew(c, true);
@@ -163,20 +170,32 @@ static void hang_up(struct card *c) {
 // answer.)
 
 enum how { ALL, SOME, GONE };
-/** Reads until n bytes of the message are there. */
+/**
+ * Reads until n bytes of the message are there. Where one begins all that has come is read at once: a guest's writes come in numbers, and
+ * a system call takes longer than most of them do. Of one that has begun only the rest is, so that its files aren't mixed with
+ * the next one's. (The kernel ends a read after what files came with.)
+ */
 static enum how receive(struct vfu *v, u32 n) {
-  while (v->have < n) {
+  enum { SOME_MESSAGES = 64 * KIB };
+  if (v->at == v->end) v->at = v->end = 0;
+  if (v->at + n > sizeof v->in) {
+    memmove(v->in, v->in + v->at, v->end - v->at);
+    v->fds_end -= v->at;
+    v->end -= v->at;
+    v->at = 0;
+  }
+  while (v->end - v->at < n) {
     union {
       char bytes[CMSG_SPACE(253 * sizeof(int))];
       struct cmsghdr align;
     } control;
-    struct iovec io = {v->in + v->have, n - v->have};
+    struct iovec io = {v->in + v->end, v->at == v->end && n < SOME_MESSAGES ? SOME_MESSAGES : n - (v->end - v->at)};
     struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
     const ssize_t got = recvmsg(v->client, &m, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
     if (got < 0 && errno == EINTR) continue;
     if (got < 0 && errno == EAGAIN) return SOME;
     if (got <= 0) {
-      v->why = v->have > 0 ? "it closed the socket, in the middle of a message" : "it closed the socket";
+      v->why = v->end > v->at ? "it closed the socket, in the middle of a message" : "it closed the socket";
       return GONE;
     }
     for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h != NULL; h = CMSG_NXTHDR(&m, h)) {
@@ -190,8 +209,9 @@ static enum how receive(struct vfu *v, u32 n) {
         else
           close(fd);
       }
+      v->fds_end = v->end + (u32)got;
     }
-    v->have += (u32)got;
+    v->end += (u32)got;
   }
   return ALL;
 }
@@ -213,6 +233,7 @@ static enum how send_rest(struct vfu *v) {
       one->cmsg_len = CMSG_LEN(sizeof(int));
       memcpy(CMSG_DATA(one), &v->with, sizeof(int));
     }
+    // (An answer nearly always goes as a whole.)
     const ssize_t sent = sendmsg(v->client, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (sent < 0 && errno == EINTR) continue;
     if (sent < 0 && errno == EAGAIN) return SOME;
@@ -470,6 +491,10 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
     r = (struct region){sizeof r, size == 0 ? 0 : READABLE | (r.index == ROM ? 0 : WRITABLE), r.index, 0, size, 0};
     // The GGTT's table, the upper half of BAR 0, is mapped as well, since a write that QEMU has to bring here takes it
     // 80 us, and drivers fill all of the million entries. --watch-ggtt has it so all the same.
+    // (No page of registers can be mapped: a read of any pushes the GGTT's entries, may be of one that sleeps, or that isn't
+    // there; and a write does something, or is wrong. vfio-user could have a write signal an eventfd instead of coming here
+    // (GET_REGION_IO_FDS), but QEMU 11.1 doesn't ask for that. And since it maps something of this device it waits for the
+    // answer of each write, too: hw/vfio-user/device.c.)
     const bool table = r.index == BAR0 && !c->o.watch_ggtt;
     if (r.index != BAR2 && !table) {
       memcpy(out, &r, sizeof r);
@@ -571,15 +596,21 @@ static enum how go_on(struct card *c) {
   if (how != ALL) return how;
   if ((how = receive(v, sizeof(struct header))) != ALL) return how;
   struct header q;
-  memcpy(&q, v->in, sizeof q);
+  memcpy(&q, v->in + v->at, sizeof q);
   if (q.size < sizeof q || q.size > sizeof v->in || (q.flags & 0xf) != 0) {
     v->why = "what it sends isn't vfio-user, or a message is too long";
     return GONE;
   }
   if ((how = receive(v, q.size)) != ALL) return how;
-  v->have = 0;
-  message(c, &q, v->in + sizeof q, q.size - (u32)sizeof q);
-  drop_fds(v);
+  const u8 *body = v->in + v->at + sizeof q;
+  v->at += q.size;
+  // (Files that came with a later one stay for that.)
+  const int nfds = v->nfds;
+  const bool its = v->fds_end <= v->at;
+  if (!its) v->nfds = 0;
+  message(c, &q, body, q.size - (u32)sizeof q);
+  if (its) drop_fds(v);
+  else v->nfds = nfds;
   if (guest_gone(c)) {
     v->why = "the file it shared the machine's memory by became shorter";
     return GONE;
@@ -587,21 +618,74 @@ static enum how go_on(struct card *c) {
   return send_rest(v) == GONE ? GONE : ALL;
 }
 
+/** Some messages at a time, so that what's due comes in between; false: there was none. */
+static bool several(struct card *c) {
+  for (int i = 0; i < 64; i++) {
+    const enum how how = go_on(c);
+    if (how == GONE) hang_up(c);
+    if (how != ALL) return i > 0 || how == GONE;
+  }
+  return true;
+}
+/** Messages have come: whether it's worth to stay awake for the next. */
+static void came_at(struct card *c, u64 then) {
+  enum { SOON = 50 * US };
+  struct vfu *v = c->vfu;
+  // (It's looked for in vain mostly where all CPUs have something to do: then who has to be woken by the answer waits for this one to
+  // sleep. So each time it takes twice as many quick ones until it's tried again.)
+  const bool quick = then - v->answered < SOON;
+  if (quick && v->patience > 0) v->vain = 0;
+  if (quick && v->quick < 1000) v->quick++;
+  v->patience = quick && v->quick >= 1u << v->vain ? SOON : 0;
+  v->answered = now_ns(c);
+}
+static void breathe(void) {
+#ifdef __x86_64__
+  for (int i = 0; i < 16; i++) __builtin_ia32_pause();
+#endif
+}
+/**
+ * Looks for messages without going to sleep, for a while: to fall asleep and to be woken takes longer than all else about an access. A
+ * driver that has read a register reads another one soon: if the last message came right after the answer before, it's looked for as
+ * long again, and if none comes, not until that's so again. And what the card does next is often due in some microseconds, which no
+ * sleep is as short as. Gives whether there's something to be done.
+ */
+static bool look_around(struct card *c, i64 ns) {
+  enum { SHORT = 20 * US };
+  struct vfu *v = c->vfu;
+  const u64 began = now_ns(c), due = ns < 0 ? ~0ull : began + (u64)ns;
+  const u64 until = ns >= 0 && ns <= SHORT ? due : v->answered + v->patience < due ? v->answered + v->patience : due;
+  if (until < began && v->at == v->end) return false;
+  for (u64 now = began;; now = now_ns(c)) {
+    if (several(c)) return came_at(c, now), true;
+    if (now >= until) break;
+    breathe();
+  }
+  if (v->patience > 0 && until > began && until != due) {
+    v->patience = 0;
+    v->quick = 0;
+    if (v->vain < 8) v->vain++;
+  }
+  return until == due;
+}
 void vfu_serve(struct card *c, i64 ns) {
   struct vfu *v = c->vfu;
+  // (With an answer that isn't taken there's nothing to look for.)
+  if (v->client >= 0 && v->left == 0 && look_around(c, ns)) {
+    // Others who want something, and signals, are only looked for now and then.
+    const u64 now = now_ns(c);
+    if (now - v->asked < 1 * MS) return;
+    v->asked = now;
+    ns = 0;
+  }
   struct pollfd p[2] = {{v->listening, POLLIN, 0}, {v->client, v->left > 0 ? POLLOUT : POLLIN, 0}};
   const struct timespec most = {ns / 1000000000, ns % 1000000000};
   // (Signals are only let in here: main.c.)
   sigset_t none;
   sigemptyset(&none);
   if (ppoll(p, v->client >= 0 ? 2 : 1, ns < 0 ? NULL : &most, &none) <= 0) return;
-  // (Some messages at a time, so that what's due comes in between.)
-  if (v->client >= 0 && p[1].revents != 0)
-    for (int i = 0; i < 64; i++) {
-      const enum how how = go_on(c);
-      if (how == GONE) hang_up(c);
-      if (how != ALL) break;
-    }
+  const u64 woken = now_ns(c);
+  if (v->client >= 0 && p[1].revents != 0 && several(c)) came_at(c, woken);
   if (p[0].revents == 0 || (v->client >= 0 && p[1].revents != 0)) return;
   const int came = accept4(v->listening, NULL, NULL, SOCK_CLOEXEC);
   if (came < 0) return;

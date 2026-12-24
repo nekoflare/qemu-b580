@@ -103,6 +103,7 @@ static void look_anew(struct worker *w) {
   if (w->stills == now) return;
   w->stills = now;
   memset(w->reach.seen, 0, sizeof w->reach.seen);
+  eu_memory_forget();
 }
 
 static void prepare(struct worker *w) {
@@ -258,7 +259,7 @@ enum result pool_more(struct pool *p) {
   if (atomic_load(&p->busy)) return MORE;
   atomic_store(&p->still, false);
   if (!p->faulted) return DONE;
-  guc_fault(p->c, p->x->engine, p->fault, p->writing, p->why);
+  engine_fault(p->c, p->x->engine, p->fault, p->writing, p->why);
   return FAULTED;
 }
 enum result pool_start(struct pool *p, struct context *x, work_fn *f, void *arg) {

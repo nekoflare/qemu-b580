@@ -11,7 +11,7 @@ in `tmp/NAME-card.txt`. The arguments go on the kernel's command line:
 | `drm.debug=0` | xe says less, and is faster |
 | `again=1` | xe is unbound, and bound a second time |
 | `cat=info,tile0/gt0/mocs` | shows files of the card's folder in debugfs |
-| `test=store`, `gl`, `zink`, `vulkan` | what's run in the end: see below |
+| `test=store`, `gl`, `zink`, `frame`, `vulkan` | what's run in the end: see below |
 
 `MODULES="mei-gsc mei_lb mtd-intel-dg"` in the environment loads those, too.
 
@@ -58,6 +58,12 @@ as it's installed, without windows. The pictures are in `tmp/NAME-files` then.
 - `vulkan`: `tests/linux/compute.c`, a compute shader on anv that works out
   Mandelbrot's set in whole numbers, 256x256. The CPU works out the same, and all
   65536 numbers are equal.
+
+- `frame`: `tests/mesa/frame.c`, a frame as games have it, by iris: a shadow map, a
+  landscape with 4 samples a pixel, blended sprites, and a glow by compute shaders.
+  It's there to be measured; its picture is llvmpipe's but for rounding.
+
+Several run one after the other: `test=gl,frame,vulkan`.
 
 The card finds nothing wrong with iris. Of anv's commands it tells one: on the
 compute engine it writes `00060002` to `CS_CHICKEN1` (2580), which is the render

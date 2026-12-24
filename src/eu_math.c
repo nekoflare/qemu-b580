@@ -17,11 +17,11 @@ typedef double doubles __attribute__((vector_size(128), aligned(8)));
 typedef i64 longs __attribute__((vector_size(128), aligned(8)));
 
 /** a where the mask is, b elsewhere. */
-static inline doubles pick(longs mask, doubles a, doubles b) { return (doubles)(((longs)a & mask) | ((longs)b & ~mask)); }
-static inline doubles constant(double d) { return (doubles){0} + d; }
+static inline __attribute__((always_inline)) doubles pick(longs mask, doubles a, doubles b) { return (doubles)(((longs)a & mask) | ((longs)b & ~mask)); }
+static inline __attribute__((always_inline)) doubles constant(double d) { return (doubles){0} + d; }
 
 /** Logarithm to base 2, of what's positive. */
-static inline doubles log_of(doubles x) {
+static inline __attribute__((always_inline)) doubles log_of(doubles x) {
   // x = m * 2^e, m from sqrt(1/2) to sqrt(2); log(m) is a series in (m - 1) / (m + 1).
   const longs b = (longs)x, off = b - 0x3fe6a09e667f3bcdll;
   const longs e = off >> 52;
@@ -33,7 +33,7 @@ static inline doubles log_of(doubles x) {
   return __builtin_convertvector(e, doubles) + (s + s * q * p) * 2.8853900817779268;
 }
 /** 2 to the power of it. */
-static inline doubles exp_of(doubles x) {
+static inline __attribute__((always_inline)) doubles exp_of(doubles x) {
   x = pick(x < 1100, x, constant(1100));
   x = pick(x > -1000, x, constant(-1000));
   const doubles k = __builtin_elementwise_roundeven(x), r = (x - k) * 0.6931471805599453;
@@ -46,7 +46,7 @@ static inline doubles exp_of(doubles x) {
   const longs half = __builtin_convertvector(k, longs) >> 1, rest = __builtin_convertvector(k, longs) - half;
   return p * (doubles)((half + 1023) << 52) * (doubles)((rest + 1023) << 52);
 }
-static inline doubles sine_of(doubles x, int quarter) {
+static inline __attribute__((always_inline)) doubles sine_of(doubles x, int quarter) {
   const doubles k = __builtin_elementwise_roundeven(x * 0.6366197723675814);
   const doubles r = x - k * 1.57079632673412561417 - k * 6.07710050650619224932e-11, q = r * r;
   const longs n = __builtin_convertvector(k, longs) + quarter;
@@ -63,7 +63,7 @@ static inline doubles sine_of(doubles x, int quarter) {
   return (doubles)((longs)one ^ ((n & 2) << 62));
 }
 
-void eu_math16(enum math f, float *to, const float *from) {
+static inline __attribute__((always_inline)) void math16(enum math f, float *to, const float *from) {
   floats x;
   memcpy(&x, from, 64);
   floats r = {0};
@@ -99,6 +99,21 @@ void eu_math16(enum math f, float *to, const float *from) {
   default: break;
   }
   memcpy(to, &r, 64);
+}
+#ifdef __x86_64__
+/** The same with AVX2: to the last bit, as products and sums aren't made one. */
+__attribute__((target("arch=x86-64-v3"))) static void newer_math16(enum math f, float *to, const float *from) { math16(f, to, from); }
+#endif
+void eu_math16(enum math f, float *to, const float *from) {
+#ifdef __x86_64__
+  static int newer = -1;
+  if (newer < 0) newer = __builtin_cpu_supports("x86-64-v3") != 0;
+  if (newer) {
+    newer_math16(f, to, from);
+    return;
+  }
+#endif
+  math16(f, to, from);
 }
 
 float eu_math(enum math f, float x, float y) {

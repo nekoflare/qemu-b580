@@ -44,7 +44,7 @@ cp "$VARS" "$D/vars.fd" && chmod u+w "$D/vars.fd" || exit 1
 for _ in $(seq 100); do [ -S "$D/card" ] && break; kill -0 $CARD 2>/dev/null || exit 1; sleep 0.05; done
 mkdir -p tmp
 # (No sound, and nobody's to look for a sound server.)
-PULSE_SERVER=unix:/nonexistent PIPEWIRE_REMOTE=/nonexistent qemu-system-x86_64 -name B580 -nodefaults -enable-kvm -cpu host -smp 4 -m "$MEMORY" \
+PULSE_SERVER=unix:/nonexistent PIPEWIRE_REMOTE=/nonexistent "${AROUND[@]}" qemu-system-x86_64 -name B580 -nodefaults -enable-kvm -cpu host -smp 4 -m "$MEMORY" \
   -machine q35,memory-backend=ram -object "memory-backend-memfd,id=ram,size=$MEMORY,share=on" -vga none -display none -audio none \
   -drive "if=pflash,unit=0,format=raw,readonly=on,file.filename=$CODE" -drive "if=pflash,unit=1,format=raw,file.filename=$D/vars.fd" \
   -device pcie-root-port,id=port1,chassis=1 \

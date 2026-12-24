@@ -116,6 +116,8 @@ struct display {
   struct monitor *monitor;
   u32 *picture;
   size_t picture_size;
+  /** display_picture.c's: what it was made of. */
+  struct looked *looked;
   char status[200];
   /** The firmware's picture was drawn: only once, as it's in video memory. */
   bool drawn;
@@ -194,8 +196,19 @@ u32 pointer_size(u32 control);
 // ----------------------------------------------------------- display_color.c
 
 void color_new(struct card *c, struct pipe *p);
-/** What the pipe does to its colors on their way out: its tables, and its matrix. */
-void color_out(struct card *c, const struct pipe *p, u32 *pixels, size_t n);
+/** What a pipe does to its colors on their way out: its tables, and its matrix. */
+struct colors {
+  /** Whether it does anything at all. */
+  bool any, matrix;
+  /** A color's 8 bits as they go in, and what comes out for each of 1024 steps. */
+  float in[3][256];
+  u8 out[3][1024];
+  float m[9], pre[3], post[3];
+  /** Without a matrix: what comes of each, where it is in a pixel. */
+  u32 each[3][256];
+};
+void colors_of(struct card *c, const struct pipe *p, struct colors *o);
+void color_out(const struct colors *o, u32 *pixels, size_t n);
 
 // ----------------------------------------------------------- display_port.c
 

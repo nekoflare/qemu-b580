@@ -1,6 +1,6 @@
 // Batches that draw and compute, damaged by chance: render_replay's files
 // are put into memory, some of their words are changed (commands, states,
-// shaders, vertices), and the render engine carries them out. None may end the
+// shaders, vertices), and their engine carries them out. None may end the
 // card, reach past its memory (make SAN=1 test sees that) or keep its main loop
 // busy: an engine that hangs is stopped by force, as GuC would.
 //
@@ -84,6 +84,8 @@ struct piece {
 };
 struct batch {
   const char *name;
+  /** The engine it's for. */
+  enum engine on;
   u64 at, n;
   u32 space;
   struct piece *piece;
@@ -91,8 +93,10 @@ struct batch {
 static bool load(const char *name, struct batch *b) {
   FILE *f = fopen(name, "rb");
   u64 head[3];
-  if (f == NULL || fread(head, 8, 3, f) != 3 || memcmp(head, "B580draw", 8) != 0 || head[2] > 100000) return false;
-  *b = (struct batch){name, head[1], head[2], take(PAGE), calloc(head[2], sizeof *b->piece)};
+  if (f == NULL || fread(head, 8, 3, f) != 3 || head[2] > 100000) return false;
+  const bool compute = memcmp(head, "B580comp", 8) == 0;
+  if (!compute && memcmp(head, "B580draw", 8) != 0) return false;
+  *b = (struct batch){name, compute ? CCS0 : RCS0, head[1], head[2], take(PAGE), calloc(head[2], sizeof *b->piece)};
   for (u64 i = 0; i < b->n; i++)
     if (fread(&b->piece[i], 8, 3, f) != 3) return false;
   for (u64 i = 0; i < b->n; i++) {
@@ -147,7 +151,7 @@ static void change(const struct batch *b, bool say_it) {
 // ----------------------------------------------------------------- the engine
 
 enum { RING = 4 * PAGE };
-/** A context for the render engine, in the same memory each time, whose ring calls the batch; its descriptor. */
+/** A context for its engine, in the same memory each time, whose ring calls the batch; its descriptor. */
 static u64 put_context(const struct batch *b) {
   static const u16 first[] = {0x244, 0x34,  0x30,  0x38,  0x3c,  0x168, 0x140, 0x110,
                               0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
@@ -156,7 +160,7 @@ static u64 put_context(const struct batch *b) {
   if (ring == 0) ring = take(RING), page = take(4 * PAGE);
   memset(at32(page), 0, 4 * PAGE);
   u32 *w = at32(page + PAGE);
-  const u32 base = ENGINE[RCS0].base;
+  const u32 base = ENGINE[b->on].base;
   w[1] = 0x1108101d;
   for (u32 i = 0; i < COUNT(first); i++) w[2 + 2 * i] = base + first[i];
   w[0x21] = 0x11081011;
@@ -186,8 +190,10 @@ static void set_right(void) {
   const u64 until = now_ns(c) + 2 * MS;
   while (now_ns(c) < until) turn();
   poke(c, ENGINE[RCS0].base + 0x29c, 8);
+  poke(c, ENGINE[CCS0].base + 0x29c, 8);
   poke(c, 0x14800, 3);
   gt_first_since_reset(c, RCS0);
+  gt_first_since_reset(c, CCS0);
 }
 
 /** The guest's CPUs, which write there while the card's threads read: the batch that's drawn, while it's to be so. */
@@ -207,20 +213,20 @@ static void round_of(const struct batch *b, bool say_it) {
   for (u32 n = 1 + below(12); n > 0; n--) change(b, say_it);
   // Now and then somebody writes there while the card does.
   if (below(3) == 0) atomic_store(&meanwhile, b);
-  const u32 base = ENGINE[RCS0].base;
+  const u32 base = ENGINE[b->on].base;
   const u64 descriptor = put_context(b);
   mmio_write(c, base + 0x510, (u32)descriptor);
   mmio_write(c, base + 0x514, (u32)(descriptor >> 32));
   mmio_write(c, base + 0x550, 1);
   // One that hangs has the card do nothing; and nobody waits for a second.
   const u64 end = time_of(CLOCK_MONOTONIC) + 1000000;
-  for (u32 idle = 0; engine_running(c, RCS0) != 0 && idle < 200 && time_of(CLOCK_MONOTONIC) < end;)
+  for (u32 idle = 0; engine_running(c, b->on) != 0 && idle < 200 && time_of(CLOCK_MONOTONIC) < end;)
     idle = turn() ? 0 : idle + 1;
   atomic_store(&meanwhile, NULL);
-  if (engine_running(c, RCS0) == 0) state->done++;
+  if (engine_running(c, b->on) == 0) state->done++;
   else {
     snprintf(state->doing, sizeof state->doing, "%s, stopped by force", b->name);
-    engine_kill(c, RCS0);
+    engine_kill(c, b->on);
     set_right();
     state->killed++;
   }

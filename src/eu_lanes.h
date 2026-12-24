@@ -557,6 +557,34 @@ static void run_plain(struct thread *t, const struct step *s, u32 mask) {
   s->kernel(r + s->to, from, rows, picked(t, s));
 }
 
+/**
+ * 32 bits by 32, which takes two instructions. The first multiplies by the lower half of the second factor: all 48 bits of that go to the
+ * accumulator, whose upper halves are ACC_HIGH's. The other puts the upper half's product to it, and gives the lower or the upper 32 bits.
+ */
+static void run_wide(struct thread *t, const struct step *s, u32 mask) {
+  const struct inst *const i = &s->i;
+  u8 *const r = registers(t);
+  _Alignas(64) u8 room[2][128];
+  _Alignas(64) uints low[2], up[2];
+  const uints *const a = source(r, &s->src[0], room[0], s->rows), *const b = source(r, &s->src[1], room[1], s->rows);
+  const bool first = i->op == OP_MUL, sign_a = type_signed(i->src[0].type), sign_b = type_signed(i->src[1].type);
+  const bool half = first && type_size(i->src[1].type) == 4 && i->src[1].file != IMM;
+  uints *const sum = (uints *)(r + ARF0 + ACC + s->pick), *const sum_up = (uints *)(r + ARF0 + ACC_HIGH + s->pick);
+  for (u32 k = 0; k < s->rows; k++) {
+    const uints y = half ? b[k] & 0xffff : first ? b[k] : sign_b ? (uints)((ints)b[k] >> 16) : b[k] >> 16;
+    const ulongs p = sign_a ? (ulongs)__builtin_convertvector((ints)a[k], longs) : __builtin_convertvector(a[k], ulongs);
+    const ulongs q = sign_b && !half ? (ulongs)__builtin_convertvector((ints)y, longs) : __builtin_convertvector(y, ulongs);
+    ulongs all = p * q;
+    if (!first) all = (all << 16) + (__builtin_convertvector(sum[k], ulongs) | __builtin_convertvector(sum_up[k], ulongs) << 32);
+    low[k] = __builtin_convertvector(all, uints);
+    up[k] = __builtin_convertvector(all >> 32, uints);
+    const ints m = spread(k == 0 ? mask : mask >> 16);
+    sum[k] = (uints)where(m, (ints)low[k], (ints)sum[k]);
+    sum_up[k] = (uints)where(m, (ints)up[k], (ints)sum_up[k]);
+  }
+  if (!first) s->store(r, s, i->op == OP_MACH ? up : low, mask);
+}
+
 // ------------------------------------------------------------- choosing them
 
 /** Where each lane is, if all of them are there; and whether they're equally far from each other. */
@@ -789,9 +817,46 @@ static kernel_fn *float_kernel(const struct inst *i) {
   return NULL;
 }
 
+static bool prepare_wide(struct step *s, u32 grfs) {
+  const struct inst *const i = &s->i;
+  const struct operand *const d = &i->dst;
+  const bool first = i->op == OP_MUL, null = d->file == ARF && d->nr >> 4 == A_NULL;
+  if (d->indirect || (d->type != D && d->type != UD) || i->saturate || i->cond != C_NONE) return false;
+  for (u32 k = 0; k < 2; k++) {
+    const u32 type = i->src[k].type, size = type_size(type);
+    // (What a lane puts to the accumulator the next one would read there.)
+    if (!first && i->src[k].file == ARF) return false;
+    if (type_float(type) || i->src[k].negate || i->src[k].abs || size == 8 || (size != 4 && (k == 0 || !first || size != 2))) return false;
+  }
+  s->rows = i->lanes > 16 ? 2 : 1;
+  i32 end;
+  const i32 at = null ? 0 : eu_place(d, grfs, &end);
+  if (at < 0) return false;
+  // Rows are of sixteen lanes, and only the first two accumulators have upper halves.
+  s->pick = first ? (u32)(at - ARF0 - ACC) : i->first % 16 * 4;
+  if (first && (null || d->file != ARF || d->nr >> 4 != A_ACC || (i->lanes > 1 && d->hstride != 1))) return false;
+  if (s->pick % 4 != 0 || s->pick + s->rows * 64u > 128) return false;
+  if (!first) {
+    s->to_stride = (u16)(d->hstride * 4);
+    if (null) s->store = store_nowhere;
+    else {
+      if (d->file != GRF || at + (i->lanes - 1) * s->to_stride + 4 > end || at % 4 != 0) return false;
+      s->store = i->lanes == 1 ? store_one_32 : s->to_stride == 4 && i->lanes >= 8 && at + 64 * s->rows <= end ? store_next_32 : store_4;
+    }
+    s->to = (u16)at;
+  }
+  if (!prepare_source(s, 0, WHOLE, grfs) || !prepare_source(s, 1, WHOLE, grfs)) return false;
+  s->run = run_wide;
+  s->kernel = NULL;
+  s->wide = true;
+  return true;
+}
+
 bool THIS_FAST(struct step *s, u32 grfs) {
   struct inst *const i = &s->i;
   const u32 op = i->op, type = i->dst.type;
+  s->wide = false;
+  if (op == OP_MACL || op == OP_MACH || (op == OP_MUL && i->dst.file == ARF && i->dst.nr >> 4 == A_ACC && !type_float(type))) return prepare_wide(s, grfs);
   if (i->form != FORM_ONE && i->form != FORM_TWO && i->form != FORM_THREE) return false;
   if (op == OP_SYNC || op == OP_MOVI || op == OP_SMOV || op == OP_MADM || op == OP_CMPN) return false;
   if ((op == OP_CSEL || op == OP_CMP) && i->cond == C_NONE) return false;
