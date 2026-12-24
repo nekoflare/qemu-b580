@@ -77,9 +77,10 @@ struct ucode {
   u32 log, told;
   /** What the engines of a class have to tell it, by enum engine_class' place in QUEUES. */
   struct queue { u32 words[QUEUED]; u32 first, n; } from[5];
+  struct guc_irq irq;
+  // (Up to here tests/ucprobe.c has it, too.)
   /** Contexts that met a catastrophic error and that it hasn't heard of yet (guc_context_error()). */
   u32 lost[ENGINES], lost_n;
-  struct guc_irq irq;
 };
 
 /** As the card has it: its own registers and its GT's are at the GT's place. */
