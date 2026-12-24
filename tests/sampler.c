@@ -1,5 +1,6 @@
-// The sampler: eight lanes at once against one lane after the other, on
-// surfaces, samplers and messages made at random; and how fast it is.
+// The sampler, and typed memory: eight lanes at once against one lane after
+// the other, on surfaces, samplers and messages made at random; and how fast
+// it is. Either way has memory of its own, as some messages write.
 //
 //   sampler                all of it
 //   sampler N              with N messages at random (SAMPLER_SEED=N: others)
@@ -19,7 +20,7 @@
 /** (main.c has it, which isn't in here.) */
 static struct card card;
 static struct card *const c = &card;
-static struct context x;
+static struct context x, x_fast;
 static struct user user_slow, user_fast;
 static struct worker w_slow, w_fast;
 static struct shader shader;
@@ -63,23 +64,33 @@ static void map(u32 top, u64 va, u64 to) {
 }
 static u8 *states;
 /** scattered: pages that are beside each other for a shader aren't in memory, as after a while with most drivers' small textures. */
-static void memory(bool scattered) {
+static void memory(struct context *of, u64 texels, bool scattered) {
   const u32 top = take(PAGE);
   const u64 low = 64 * MIB;
   for (u32 at = 0; at < STATES_SIZE; at += PAGE) map(top, STATES + at, low + at);
   states = vram(c, low, STATES_SIZE, "the test");
   const u32 n = TEXELS_SIZE / PAGE;
-  for (u32 i = 0; i < n; i++) map(top, TEXELS + (u64)i * PAGE, 2 * low + (u64)(scattered ? i * 2557u % n : i) * PAGE);
+  for (u32 i = 0; i < n; i++) map(top, TEXELS + (u64)i * PAGE, texels + (u64)(scattered ? i * 2557u % n : i) * PAGE);
   for (u32 i = 0; i < HOLES_SIZE / PAGE; i++)
-    if (i * 7919u % 41 != 5) map(top, HOLES + (u64)i * PAGE, 2 * low + (u64)i * PAGE);
-  u32 *p = (u32 *)(void *)vram(c, 2 * low, TEXELS_SIZE, "the test");
+    if (i * 7919u % 41 != 5) map(top, HOLES + (u64)i * PAGE, texels + (u64)i * PAGE);
+  u32 *p = (u32 *)(void *)vram(c, texels, TEXELS_SIZE, "the test");
   for (u32 i = 0; i < TEXELS_SIZE / 4; i++) {
     // Any bits; ordinary floats; ordinary halves.
     const u32 kind = i / 512 % 8;
     p[i] = kind == 6 ? as_bits(between(-2, 2)) : kind == 7 ? (u32)float_to_half(between(-2, 2)) << 16 | float_to_half(between(0, 9)) : any();
   }
-  x.job.space.root = top;
-  x.job.space.asid = 1;
+  of->job.space.root = top;
+  of->job.space.asid = 1;
+}
+static const u64 SLOW_TEXELS = 128 * MIB, FAST_TEXELS = 192 * MIB;
+/** (Everything that was written, once at the end: after each message it's only looked at where its pages are known.) */
+static void memory_compare(void) {
+  if (memcmp(vram(c, SLOW_TEXELS, TEXELS_SIZE, "the test"), vram(c, FAST_TEXELS, TEXELS_SIZE, "the test"), TEXELS_SIZE) != 0 && failures++ < 20)
+    printf("what's written isn't the same\n");
+}
+static void forget_pages(void) {
+  reach_new(&w_slow.reach, c, &x.job);
+  reach_new(&w_fast.reach, c, &x_fast.job);
 }
 
 /** Puts a field of a state. */
@@ -202,6 +213,8 @@ static struct message message_of(struct thread *t, const struct asking *a) {
   m.to_grfs = a->back;
   return m;
 }
+struct typing;
+static struct message typed_of(struct thread *t, const struct typing *a);
 /** Puts a parameter's register r (counted from the payload's first). */
 static void put_register(const struct asking *a, u32 r, const void *from) {
   memcpy(t_slow.grf[r < a->split ? PAYLOAD + r : SECOND + r - a->split], from, GRF_BYTES);
@@ -261,24 +274,47 @@ static bool same_enough(u32 a, u32 b, bool halves) {
   for (u32 i = 0; i < 32; i += 16) same &= (a >> i & 0xffff) == (b >> i & 0xffff) || ((a >> i & 0x7fff) > 0x7c00 && (b >> i & 0x7fff) > 0x7c00);
   return same;
 }
-/** Has both ways do a message, whose payload is in t_slow. */
-static void compare(const struct picture *p, const struct filter *f, const struct asking *a) {
+/** A typed message. */
+struct typing {
+  u32 op, mask, given, back, lanes, width, split, to;
+};
+static const char *describe_typed(const struct picture *p, const struct typing *a) {
+  static const struct filter none;
+  const struct asking as = {.lanes = a->lanes};
+  static char s[800];
+  snprintf(s, sizeof s, "typed op %u mask %x width %u given %u back %u split %u to r%u, not a %s", a->op, a->mask, a->width, a->given, a->back, a->split, a->to,
+           describe(p, &none, &as));
+  return s;
+}
+static struct message typed_of(struct thread *t, const struct typing *a) {
+  enum { BY_TABLE = 3 };
+  const u32 grfs = a->width / 16, parts = a->op == 6 ? (u32)__builtin_popcount(a->mask) : a->op >= 8 ? 2 : 0, all = (a->given + parts) * grfs;
+  struct message m = {.sfid = 13, .width = a->width, .lanes = a->lanes};
+  m.descriptor = a->op | 2 << 7 | 2 << 9 | a->mask << 12 | (u32)BY_TABLE << 29;
+  m.from[0] = t->grf[PAYLOAD];
+  m.from_grfs[0] = least(all, a->split);
+  m.from[1] = t->grf[SECOND];
+  m.from_grfs[1] = all - m.from_grfs[0];
+  m.to = a->back == 0 ? NULL : t->grf[a->to];
+  m.to_grfs = a->back;
+  return m;
+}
+/** Has both ways do a message, whose payload is in t_slow. (typed: or it's a sampler's, by f and a.) */
+static void compare(const struct picture *p, const struct filter *f, const struct asking *a, const struct typing *typed) {
+#define WHAT (typed != NULL ? describe_typed(p, typed) : describe(p, f, a))
   memcpy(t_fast.grf, t_slow.grf, sizeof t_fast.grf);
-  const struct message ms = message_of(&t_slow, a), mf = message_of(&t_fast, a);
+  const struct message ms = typed != NULL ? typed_of(&t_slow, typed) : message_of(&t_slow, a), mf = typed != NULL ? typed_of(&t_fast, typed) : message_of(&t_fast, a);
   // (Pages that were found are kept for a while, and then looked for again.)
-  if (one_in(4)) {
-    reach_new(&w_slow.reach, c, &x.job);
-    reach_new(&w_fast.reach, c, &x.job);
-  }
-  const bool good_slow = sampler_slow(c, &t_slow, &ms);
+  if (one_in(4)) forget_pages();
+  const bool good_slow = (typed != NULL ? typed_slow : sampler_slow)(c, &t_slow, &ms);
   char *const said_slow = what_was_said();
-  const bool good_fast = sampler_message(c, &t_fast, &mf);
+  const bool good_fast = (typed != NULL ? typed_message : sampler_message)(c, &t_fast, &mf);
   char *const said_fast = what_was_said();
   bool same = good_slow == good_fast && w_slow.reach.faulted == w_fast.reach.faulted && w_slow.reach.fault == w_fast.reach.fault &&
-              strcmp(said_slow, said_fast) == 0;
+              w_slow.reach.writing == w_fast.reach.writing && strcmp(said_slow, said_fast) == 0;
   if (!same && failures++ < 20)
     printf("it's %d (fault %llx), not %d (fault %llx): %s\n  it says \"%s\", not \"%s\"\n", good_fast, (unsigned long long)w_fast.reach.fault, good_slow,
-           (unsigned long long)w_slow.reach.fault, describe(p, f, a), said_fast, said_slow);
+           (unsigned long long)w_slow.reach.fault, WHAT, said_fast, said_slow);
   free(said_slow);
   free(said_fast);
   if (same && good_slow) {
@@ -286,30 +322,32 @@ static void compare(const struct picture *p, const struct filter *f, const struc
     for (u32 i = 0; i < sizeof t_slow.grf / 4; i++) {
       if (s[i] == n[i]) continue;
       const float was = as_float(s[i]), is = as_float(n[i]);
-      if (same_enough(s[i], n[i], a->small_back)) {
+      if (typed == NULL && same_enough(s[i], n[i], a->small_back)) {
         nans++;
         continue;
       }
-      if (failures++ < 20)
-        printf("r%u.%u is %08x (%g), not %08x (%g): %s\n", i / 16, i % 16, n[i], (double)is, s[i], (double)was, describe(p, f, a));
+      if (failures++ < 20) printf("r%u.%u is %08x (%g), not %08x (%g): %s\n", i / 16, i % 16, n[i], (double)is, s[i], (double)was, WHAT);
       same = false;
       break;
     }
   }
-  // Pages that one asked for the other did, too: TLBs remember what they were asked.
-  if (same && good_slow)
-    for (u32 i = 0; i < REACH; i++)
-      if ((w_slow.reach.seen[0][i].page != 0) != (w_fast.reach.seen[0][i].page != 0)) {
-        if (failures++ < 20)
-          printf("page %llx is asked for by only one of them (%s): %s\n",
-                 (unsigned long long)(w_slow.reach.seen[0][i].page + w_fast.reach.seen[0][i].page - 1) * PAGE, w_slow.reach.seen[0][i].page != 0 ? "the slow" : "the fast", describe(p, f, a));
-        same = false;
-        break;
-      }
-  if (!good_slow || !same) {
-    reach_new(&w_slow.reach, c, &x.job);
-    reach_new(&w_fast.reach, c, &x.job);
+  // Pages that one asked for the other did, too: TLBs remember what they were asked. And what's written in them is the same (also if
+  // one wasn't there in the end).
+  for (u32 i = 0; i < 2 * REACH && same; i++) {
+    const bool write = i >= REACH;
+    const u64 one = w_slow.reach.seen[write][i % REACH].page, other = w_fast.reach.seen[write][i % REACH].page;
+    if (good_slow && (one != 0) != (other != 0)) {
+      if (failures++ < 20)
+        printf("page %llx is asked for by only one of them (%s): %s\n", (unsigned long long)(one + other - 1) * PAGE, one != 0 ? "the slow" : "the fast", WHAT);
+      same = false;
+    }
+    if (write && one != 0 && one == other && memcmp(w_slow.reach.seen[1][i % REACH].at, w_fast.reach.seen[1][i % REACH].at, PAGE) != 0) {
+      if (failures++ < 20) printf("page %llx isn't the same any more: %s\n", (unsigned long long)(one - 1) * PAGE, WHAT);
+      same = false;
+    }
   }
+  if (!good_slow || !same) forget_pages();
+#undef WHAT
 }
 
 // ---------------------------------------------------------------- at random
@@ -493,10 +531,64 @@ static void at_random(u32 n) {
       for (u32 j = 0; j < 4; j++) {
         struct asking a;
         any_asking(&a, &p, &f);
-        compare(&p, &f, &a);
+        compare(&p, &f, &a, NULL);
       }
     }
   }
+}
+
+/** A number of any kind that somebody may write. */
+static u32 any_number(void) {
+  switch (below(8)) {
+  case 0: return any();
+  case 1: return below(70000);
+  case 2: return -below(70000);
+  case 3: return as_bits(between(-70000, 70000));
+  case 4: return (u32[]){0x7fc00000, 0xffc12345, 0x7f812345, 0x7f800000, 0xff800000, 0x80000000, 0, 0x80000001}[below(8)];
+  case 5: return as_bits((float)below(511) / 510);
+  default: return as_bits(between(-0.5f, 1.5f));
+  }
+}
+static void typed_at_random(u32 n) {
+  // (Those that shaders write to most, and then any.)
+  static const u16 often[] = {0, 1, 2, 131, 132, 135, 136, 192, 193, 194, 199, 200, 202, 203, 204, 205, 206, 208, 209, 211, 214, 215, 216, 320, 321, 322, 323, 262, 263, 256, 269, 270, 237};
+  for (u32 i = 0; i < n && failures < 20; i++) {
+    struct picture p;
+    any_picture(&p);
+    if (!one_in(8)) p.samples = 1, p.interleaved = false;
+    if (one_in(2)) p.format = often[below(COUNT(often))];
+    if (format_of(p.format) == NULL) continue;
+    p.pitch = p.layer = 0;
+    lay(&p);
+    if (one_in(30)) p.pitch += below(64);
+    put_picture(&p);
+    const bool there = format_of(p.format) != NULL;
+    for (u32 k = 0; k < 16 && there; k++) {
+      const u32 op = one_in(12) ? 8 + below(19) : one_in(2) ? 6 : 2, width = one_in(2) ? 16 : 32, parts = op == 6 || op == 2 ? 15 : 1;
+      struct typing a = {.op = op, .mask = one_in(3) ? 1 + below(15) : parts, .width = width, .given = one_in(6) ? 1 + below(4) : 3, .lanes = one_in(2) ? ONES : any()};
+      a.split = one_in(2) ? 1 + below(12) : 31;
+      a.to = one_in(3) ? PAYLOAD : BACK;
+      a.back = op == 6 || one_in(9) ? 0 : (op == 2 ? (u32)__builtin_popcount(a.mask) : 1) * width / 16;
+      const u32 past = one_in(3) ? 3 : 0, x0 = below(p.width), y0 = below(p.height), z0 = below(p.depth);
+      const bool square = one_in(2), as_1d = p.type == TYPE_1D;
+      // (Atomics' data are two, a value for each of their registers, which are what's in them anyway.)
+      for (u32 g = 0; g < 8 * width / 16; g++) {
+        u32 v[16];
+        const u32 which = g / (width / 16), from = g % (width / 16) * 16;
+        for (u32 l = 0; l < 16; l++) {
+          const u32 at = from + l;
+          if (which >= a.given) v[l] = any_number();
+          else if (which == 0) v[l] = square ? x0 + at % 4 : below(p.width + past);
+          else if (which == 1) v[l] = as_1d ? below(p.depth + past) : square ? y0 + at / 4 : below(p.height + past);
+          else v[l] = square ? z0 : below(p.depth * (p.type == TYPE_CUBE ? 6 : 1) + past);
+          if (which < a.given && past > 0 && one_in(40)) v[l] = any();
+        }
+        memcpy(t_slow.grf[g < a.split ? PAYLOAD + g : SECOND + g - a.split], v, GRF_BYTES);
+      }
+      compare(&p, NULL, NULL, &a);
+    }
+  }
+  memory_compare();
 }
 
 /** Compressed blocks, all of one at once against one texel after the other. */
@@ -654,7 +746,12 @@ static void speed(const char *only, bool timed) {
 int main(int n, char **args) {
   const bool fast = n >= 2 && strcmp(args[1], "speed") == 0;
   card_new(c);
-  memory(!fast);
+  memory(&x, SLOW_TEXELS, !fast);
+  memory(&x_fast, FAST_TEXELS, !fast);
+  memcpy(vram(c, FAST_TEXELS, TEXELS_SIZE, "the test"), vram(c, SLOW_TEXELS, TEXELS_SIZE, "the test"), TEXELS_SIZE);
+  x_fast.c = c;
+  x_fast.job.engine = RCS0;
+  x_fast.job.who = "rcs0";
   x.c = c;
   x.job.engine = RCS0;
   x.job.who = "rcs0";
@@ -662,15 +759,15 @@ int main(int n, char **args) {
                            .dynamic = STATES, .slots = 1};
   *(u32 *)(void *)(states + TABLE_AT) = SURFACE_AT;
   w_slow = (struct worker){.x = &x, .surfaces = calloc(1, sizeof(struct surfaces))};
-  w_fast = (struct worker){.x = &x, .surfaces = calloc(1, sizeof(struct surfaces))};
+  w_fast = (struct worker){.x = &x_fast, .surfaces = calloc(1, sizeof(struct surfaces))};
   user_slow = (struct user){&w_slow, &shader};
   user_fast = (struct user){&w_fast, &shader};
   t_slow.of = &user_slow;
   t_fast.of = &user_fast;
-  t_slow.job = t_fast.job = &x.job;
+  t_slow.job = &x.job;
+  t_fast.job = &x_fast.job;
   t_slow.kind = t_fast.kind = "pixel shader";
-  reach_new(&w_slow.reach, c, &x.job);
-  reach_new(&w_fast.reach, c, &x.job);
+  forget_pages();
   if (fast) {
     speed(n > 2 ? args[2] : NULL, true);
     return 0;
@@ -678,9 +775,10 @@ int main(int n, char **args) {
   if (getenv("SAMPLER_SEED") != NULL) seed = strtoull(getenv("SAMPLER_SEED"), NULL, 0) * 0x9e3779b97f4a7c15u | 1;
   FILE *const was = stderr;
   stderr = open_memstream(&said, &said_n);
-  if (__builtin_cpu_supports("x86-64-v3")) speed(NULL, false), reach_new(&w_fast.reach, c, &x.job);
+  if (__builtin_cpu_supports("x86-64-v3")) speed(NULL, false), forget_pages();
   blocks(2000);
   at_random(n >= 2 ? (u32)atoi(args[1]) : 4000);
+  typed_at_random(n >= 2 ? (u32)atoi(args[1]) : 4000);
   fclose(stderr);
   stderr = was;
   printf("sampler: %d failed, %llu numbers that are none are others\n", failures, (unsigned long long)nans);

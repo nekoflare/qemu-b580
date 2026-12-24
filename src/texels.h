@@ -166,7 +166,7 @@ static inline const u8 *page_at(struct pages *k, u32 page) {
   const u64 va = k->in->base + (u64)page * PAGE, number = (va & 0xffffffffffffull) / PAGE;
   const u32 i = (u32)(number ^ number >> 8) % REACH;
   if (k->r->seen[false][i].page == number + 1) return k->r->seen[false][i].at;
-  const u8 *p = reach_look(k->r, va);
+  const u8 *p = reach_look(k->r, va, false);
   if (p == NULL) k->missing = true;
   return p;
 }
@@ -250,6 +250,14 @@ INLINE floats from_halves(uints h) {
   const ints odd = (ints)(h & 0x7c00) == 0x7c00;
   if (none(odd)) return f;
   return choose(odd, (floats)((h & 0x8000) << 16 | 0x7f800000 | (h & 0x3ff) << 13), f);
+}
+/** Halves of floats: float_to_half(), which has one kind of number that's none. */
+INLINE __m128i to_halves(floats x) {
+  const __m128i h = _mm256_cvtps_ph((__m256)x, _MM_FROUND_TO_NEAREST_INT);
+  const ints odd = x != x;
+  if (none(odd)) return h;
+  const __m128i mask = _mm_packs_epi32(_mm256_castsi256_si128((__m256i)odd), _mm256_extracti128_si256((__m256i)odd, 1));
+  return _mm_blendv_epi8(h, _mm_or_si128(_mm_and_si128(h, _mm_set1_epi16((short)0x8000)), _mm_set1_epi16(0x7e00)), mask);
 }
 /** x / 255, of x from 0 to 255: to the nearest float. */
 INLINE floats part_of(floats x, float by, float rest) {

@@ -35,7 +35,7 @@ u8 *reach_page(struct reach *r, u64 va, bool write) {
   }
   return p;
 }
-u8 *reach_look(struct reach *r, u64 va) { return look(r, va, false); }
+u8 *reach_look(struct reach *r, u64 va, bool write) { return look(r, va, write); }
 bool reach_read(struct reach *r, u64 va, void *to, u64 n) {
   for (u8 *out = to; n > 0;) {
     const u64 part = n < PAGE - va % PAGE ? n : PAGE - va % PAGE;

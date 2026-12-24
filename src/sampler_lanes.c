@@ -1187,14 +1187,6 @@ static void ways(struct plan *p) {
   if (!p->cube && p->in.one_level && !p->leveled && !p->probes && !p->moves && p->r_bits == 0 && !p->small) p->run = WAY[!p->quick][how].flat;
 }
 
-/** Halves of floats: sampler.c's, which has one kind of number that's none. */
-INLINE __m128i to_halves(floats x) {
-  const __m128i h = _mm256_cvtps_ph((__m256)x, _MM_FROUND_TO_NEAREST_INT);
-  const ints odd = x != x;
-  if (none(odd)) return h;
-  const __m128i mask = _mm_packs_epi32(_mm256_castsi256_si128((__m256i)odd), _mm256_extracti128_si256((__m256i)odd, 1));
-  return _mm_blendv_epi8(h, _mm_or_si128(_mm_and_si128(h, _mm_set1_epi16((short)0x8000)), _mm_set1_epi16(0x7e00)), mask);
-}
 INLINE void give(const struct plan *p, u8 *to, u32 from, u32 lanes, answer out) {
   if (p->gives_numbers) out[4] = all(0), out[5] = (floats)word_all(p->in.one);
   const u8 *const answers = (const u8 *)out;
@@ -1246,7 +1238,7 @@ bool sampler_lanes(struct card *c, struct thread *t, const struct message *m, co
   __m128i state = _mm_setzero_si128();
   if (work <= GATHER && work != FETCH) {
     at = (head != NULL ? user->shader->dynamic + (head[3] & ~31u) : user->shader->samplers) + FIELD(desc, 11, 8) * 16;
-    const u8 *const p = at % 16 != 0 ? NULL : reach_look_at(&w->reach, at);
+    const u8 *const p = at % 16 != 0 ? NULL : reach_look_at(&w->reach, at, false);
     if (p == NULL) return false;
     state = _mm_loadu_si128((const __m128i *)(const void *)p);
   }
@@ -1270,7 +1262,7 @@ bool sampler_lanes(struct card *c, struct thread *t, const struct message *m, co
   if (!p->good) return false;
   if (p->frame) {
     const u64 border = user->shader->dynamic + p->border_at;
-    const u8 *b = border % 16 != 0 ? NULL : reach_look_at(&w->reach, border);
+    const u8 *b = border % 16 != 0 ? NULL : reach_look_at(&w->reach, border, false);
     if (b == NULL) return false;
     memcpy(&p->border, b, 16);
   }

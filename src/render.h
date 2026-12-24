@@ -84,8 +84,8 @@ struct reach {
 void reach_new(struct reach *r, struct card *c, const struct job *j);
 /** Finds a page that isn't in `seen`. */
 u8 *reach_page(struct reach *r, u64 va, bool write);
-/** The same for reading, but that one that isn't there is no fault yet. */
-u8 *reach_look(struct reach *r, u64 va);
+/** The same, but that one that isn't there is no fault yet. */
+u8 *reach_look(struct reach *r, u64 va, bool write);
 /** Where va is; what's asked for doesn't go over the end of its page. NULL: nowhere, which `faulted` says then. */
 static inline u8 *reach_at(struct reach *r, u64 va, bool write) {
   const u64 page = (va & 0xffffffffffffull) / PAGE;
@@ -93,11 +93,11 @@ static inline u8 *reach_at(struct reach *r, u64 va, bool write) {
   if (r->seen[write][i].page == page + 1) return r->seen[write][i].at + va % PAGE;
   return reach_page(r, va, write);
 }
-static inline u8 *reach_look_at(struct reach *r, u64 va) {
+static inline u8 *reach_look_at(struct reach *r, u64 va, bool write) {
   const u64 page = (va & 0xffffffffffffull) / PAGE;
   const u32 i = (u32)(page ^ page >> 8) % REACH;
-  if (r->seen[false][i].page == page + 1) return r->seen[false][i].at + va % PAGE;
-  return reach_look(r, va);
+  if (r->seen[write][i].page == page + 1) return r->seen[write][i].at + va % PAGE;
+  return reach_look(r, va, write);
 }
 bool reach_read(struct reach *r, u64 va, void *to, u64 n);
 bool reach_write(struct reach *r, u64 va, const void *from, u64 n);
@@ -414,7 +414,7 @@ static inline const struct surface *surface_seen(struct worker *w, const struct 
   if (slot == BINDLESS || m->bindless) at = s->bindless + (m->bindless ? m->extended & ~63u : m->extended >> 12 << 6);
   else {
     const u64 table = s->binding_table + slot * 4;
-    const u8 *const p = slot >= 240 || table % 4 != 0 ? NULL : reach_look_at(&w->reach, table);
+    const u8 *const p = slot >= 240 || table % 4 != 0 ? NULL : reach_look_at(&w->reach, table, false);
     if (p == NULL) return NULL;
     u32 offset;
     memcpy(&offset, p, 4);
@@ -436,6 +436,21 @@ struct user {
 };
 bool sampler_message(struct card *c, struct thread *t, const struct message *m);
 bool typed_message(struct card *c, struct thread *t, const struct message *m);
+/** The same, a lane after the other: this one is right. */
+bool typed_slow(struct card *c, struct thread *t, const struct message *m);
+/** What a typed load or store comes to. */
+struct typed {
+  struct worker *w;
+  const struct surface *s;
+  /** Coordinates, which there are always three of, and what's written of each component that's in `mask`: a word for each lane. */
+  const u8 *at[3], *from[4];
+  /** Where what's read goes: one component after the other, so many bytes apart. */
+  u8 *to;
+  u32 apart, width, lanes, mask;
+  bool store;
+};
+/** Eight lanes at once, for x86-64 CPUs with AVX2, FMA and halves (x86-64-v3). false: that's nothing for it, or a page isn't there; nothing was done. */
+bool typed_lanes(const struct typed *t);
 
 // ------------------------------------------- draws: render_draw.c, render_raster.c, render_pixel.c
 

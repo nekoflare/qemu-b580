@@ -32,7 +32,7 @@ static u32 changed(u32 op, u32 was, u32 a, u32 b) {
   }
 }
 
-bool typed_message(struct card *c, struct thread *t, const struct message *m) {
+static bool typed(struct card *c, struct thread *t, const struct message *m, bool at_once) {
   const struct user *user = t->of;
   struct worker *w = user->w;
   const char *who = t->job->who;
@@ -89,6 +89,14 @@ bool typed_message(struct card *c, struct thread *t, const struct message *m) {
     there = false;
   }
   if (there && (store || atomic)) written_to_once(w, s, s->type == TYPE_3D ? 0 : s->first_layer, s->first_level);
+  if (at_once && there && !atomic && (store || m->to != NULL) && m->width % 8 == 0) {
+    static const u8 nothing[2 * GRF_BYTES];
+    struct typed all = {.w = w, .s = s, .to = m->to, .apart = grfs * GRF_BYTES, .width = m->width, .lanes = m->lanes, .mask = mask, .store = store};
+    for (u32 k = 0; k < 3; k++) all.at[k] = k < given ? at_grf[k] : nothing;
+    for (u32 k = 0, n = 0; k < 4; k++)
+      if (store && (mask >> k & 1)) all.from[k] = at_grf[given + n++];
+    if (typed_lanes(&all)) return true;
+  }
   for (u32 l = 0; l < m->width; l++) {
     if (!(m->lanes >> l & 1)) continue;
     u32 at[3] = {0};
@@ -113,7 +121,8 @@ bool typed_message(struct card *c, struct thread *t, const struct message *m) {
         u32 a = 0, b = 0;
         if (parts > 0) memcpy(&a, at_grf[given] + l * 4, 4);
         if (parts > 1) memcpy(&b, at_grf[given + wide] + l * 4, 4);
-        u32 *here = (u32 *)(void *)reach_at(&w->reach, to, true);
+        // (Of an address that's no multiple of four, which a state may have by mistake, the lowest bits don't count.)
+        u32 *here = (u32 *)(void *)reach_at(&w->reach, to & ~3ull, true);
         if (here == NULL) return false;
         u32 old = __atomic_load_n(here, __ATOMIC_SEQ_CST);
         while (!__atomic_compare_exchange_n(here, &old, changed(op, old, a, b), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
@@ -140,4 +149,15 @@ bool typed_message(struct card *c, struct thread *t, const struct message *m) {
       if (mask >> k & 1) memcpy(m->to + n++ * grfs * GRF_BYTES + l * 4, &e.u[k], 4);
   }
   return !w->reach.faulted;
+}
+
+bool typed_slow(struct card *c, struct thread *t, const struct message *m) { return typed(c, t, m, false); }
+bool typed_message(struct card *c, struct thread *t, const struct message *m) {
+#ifdef __x86_64__
+  static int newer = -1;
+  if (newer < 0) newer = __builtin_cpu_supports("x86-64-v3") != 0;
+  return typed(c, t, m, newer);
+#else
+  return typed(c, t, m, false);
+#endif
 }
