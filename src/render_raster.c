@@ -104,7 +104,8 @@ static bool cut(const struct draw *d, struct prim *p) {
   // (The viewport's ends are pixels that are in it: so the state has them.)
   const float ends[4] = {vp[12], vp[14], vp[13], vp[15]};
   i32 box[4];
-  for (int i = 0; i < 4; i++) box[i] = ends[i] > 32768 ? 32768 : ends[i] < -32768 ? -32768 : (i32)floorf(ends[i]) + (i >= 2);
+  // (One that's no number is as one that's far to the left.)
+  for (int i = 0; i < 4; i++) box[i] = ends[i] > 32768 ? 32768 : ends[i] >= -32768 ? (i32)floorf(ends[i]) + (i >= 2) : -32768;
   if (!d->transforms) box[0] = box[1] = 0, box[2] = box[3] = 32768;
   const i32 x0 = s[0] > r[0] ? s[0] : r[0], y0 = s[1] > r[1] ? s[1] : r[1], x1 = s[2] < r[2] ? s[2] : r[2], y1 = s[3] < r[3] ? s[3] : r[3];
   if (box[0] < x0) box[0] = x0;

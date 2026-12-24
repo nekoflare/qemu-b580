@@ -94,6 +94,12 @@ struct job {
 /** DONE; MORE: it isn't finished, and is to be asked again with the same words; or it can't be (guc_fault() has been called). */
 enum result { DONE, MORE, FAULTED };
 
+// ----------------------------------------------------------------- record.c
+
+void record_new(struct card *c);
+/** Somebody comes to the page va is in, which is there now: while c->recording is on. may_write: its entry lets it be written. */
+void record_page(struct card *c, const struct space *s, u64 va, const u8 *at, bool may_write, bool write);
+
 // ------------------------------------------------------------------- copy.c
 
 /** A command of client 2 (the blitter's). */
@@ -118,6 +124,10 @@ void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1);
 extern const u32 RENDER_STATE_BYTES;
 void render_save(struct card *c, enum engine e, void *to);
 void render_load(struct card *c, enum engine e, const void *from);
+/** Commands that say all of an engine's state as it is now, for record.c; how many words. */
+u32 render_state_commands(struct card *c, enum engine e, u32 *to, u32 room);
+/** Draws and dispatches so far. */
+u64 render_draws(struct card *c, enum engine e);
 
 // --------------------------------------------------------------------- eu.c
 

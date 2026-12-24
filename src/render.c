@@ -207,6 +207,105 @@ static bool keep(struct context *x, const u32 *w, u32 n) {
   return true;
 }
 
+/** The other way round from get(). */
+static void put(u32 *w, u32 field, u64 v) {
+  const u32 at = field & 0x1fff, bits = (field >> 13 & 63) + 1;
+  if ((field >> 19 & 7) == 3) v >>= at % 32;
+  for (u32 i = 0; i < bits; i++)
+    if (v >> i & 1) w[(at + i) / 32] |= 1u << (at + i) % 32;
+    else w[(at + i) / 32] &= ~(1u << (at + i) % 32);
+}
+u32 render_state_commands(struct card *c, enum engine e, u32 *to, u32 room) {
+  const struct state *s = &c->render->contexts[e].state;
+  u32 n = 0;
+  // (The first two choose the pipeline, and where states are.)
+  for (u32 k = 0; k < PACKETS_COUNT + 2; k++) {
+    const u32 op = k == 0 ? OP_PSEL : k == 1 ? OP_SBA : PACKETS[k - 2].opcode;
+    const int p = place_of(op);
+    if (!was_sent(s, op) || (k > 1 && (op == OP_PSEL || op == OP_SBA))) continue;
+    if (n + 300 > room) bug("a context's state is %u words of commands", n);
+    u32 *const w = to + n;
+    u32 many = PACKETS[p].words;
+    if (word_places[p] >= 0) memcpy(w, packet(s, op), many * 4);
+    switch (op) {
+    case OP_DST: w[0] = 0; break;
+    case OP_DBT: w[0] = 0; break;
+    case OP_WMHZ: w[0] = w[1] = 0; break; // (It would clear once more.)
+    case OP_MODE:
+    case OP_SCM:
+      for (u32 i = 1; i < many; i++) w[i] |= 0xffff0000;
+      break;
+    case OP_VBS:
+      many = 1;
+      for (u32 b = 0; b < VERTEX_BUFFERS; b++) {
+        if ((s->buffers[b][0] | s->buffers[b][1] | s->buffers[b][2] | s->buffers[b][3]) == 0) continue;
+        memcpy(&w[many], s->buffers[b], 16);
+        put(&w[many], VB_AddressModifyEnable, 1);
+        many += 4;
+      }
+      w[0] = 0;
+      if (many == 1) continue;
+      break;
+    case OP_VES:
+      w[0] = 0;
+      memcpy(&w[1], s->elements, s->elements_n * 8);
+      many = 1 + 2 * s->elements_n;
+      if (many == 1) continue;
+      break;
+    case OP_VFI:
+      for (u32 i = 0; i < VERTEX_ELEMENTS; i++) {
+        w[3 * i] = OP_VFI << 16 | 1;
+        memcpy(&w[3 * i + 1], s->instancing[i], 8);
+        put(&w[3 * i], VFI_VertexElementIndex, i);
+      }
+      n += 3 * VERTEX_ELEMENTS;
+      continue;
+    case OP_CALL: {
+      static const u8 order[STAGES] = {VERTEX, HULL, DOMAIN_, GEOMETRY, PIXEL};
+      for (u32 i = 0; i < STAGES; i++) {
+        u32 *const v = w + 10 * i;
+        memset(v, 0, 40);
+        v[0] = OP_CALL << 16 | 8;
+        put(v, CALL_ShaderUpdateEnable, 1u << i);
+        put(v, CALL_PointerBufferMask, 15);
+        for (u32 b = 0; b < 4; b++) {
+          put(&v[2 + 2 * b], CAD_ConstantBufferReadLength, s->push[order[i]].units[b]);
+          put(&v[2 + 2 * b], CAD_PointerToConstantBuffer, s->push[order[i]].at[b]);
+        }
+      }
+      n += 10 * STAGES;
+      continue;
+    }
+    case OP_CON:
+    case OP_CON + 1:
+    case OP_CON + 2:
+    case OP_CON + 4:
+    case OP_CON + 5: {
+      static const u8 stages[] = {VERTEX, GEOMETRY, PIXEL, 0, HULL, DOMAIN_};
+      static const u32 lengths[] = {CB_ReadLength_0, CB_ReadLength_1, CB_ReadLength_2, CB_ReadLength_3};
+      static const u32 buffers[] = {CB_Buffer_0, CB_Buffer_1, CB_Buffer_2, CB_Buffer_3};
+      memset(w, 0, many * 4);
+      for (u32 b = 0; b < 4; b++) {
+        put(&w[1], lengths[b], s->push[stages[op - OP_CON]].units[b]);
+        put(&w[1], buffers[b], s->push[stages[op - OP_CON]].at[b]);
+      }
+      break;
+    }
+    case OP_SOD:
+      w[0] = 0;
+      many = 1 + COUNT(s->decls);
+      memcpy(&w[1], s->decls, sizeof s->decls);
+      break;
+    default:
+      if (word_places[p] < 0) continue;
+    }
+    if (many > 1) w[0] = (w[0] & 0xff00) | op << 16 | (many - 2);
+    n += many;
+  }
+  return n;
+}
+u64 render_draws(struct card *c, enum engine e) { return c->render->contexts[e].draws; }
+
 // ---------------------------------------------------------------- caches
 
 /** For what's drawn to and read by several workers at once. */

@@ -242,6 +242,8 @@ struct options {
   bool watch_ggtt;
   /** GuC's own code is run, instead of what's done here in its place. */
   bool ucode;
+  /** A folder: as long as it's there, batches are written into it (record.c). NULL: they aren't. */
+  const char *record;
   /** How large BAR 2 is: 16 GiB, or a smaller power of two, as in computers whose firmware leaves it small. */
   u64 bar2;
 };
@@ -295,6 +297,9 @@ struct card {
   struct display *display;
   struct window *window;
   struct input *input;
+  struct recorder *recorder;
+  /** A batch is being recorded: every page that's come to is told. */
+  bool recording;
   /** Work that goes on whenever there's nothing else: each gives whether it has more. */
   bool (*work[8])(struct card *c);
   int works;

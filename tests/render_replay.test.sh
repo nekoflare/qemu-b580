@@ -5,3 +5,8 @@ set -e
 export ASAN_OPTIONS=detect_leaks=0  # (The card is never taken apart.)
 $T/render_replay tests/render_replay/*.b580
 $T/render_replay -m tests/render_replay/windows.b580
+# What the card records of them draws the same, and a context's state is all in the commands that say it again.
+rm -rf tmp/recorded; mkdir -p tmp/recorded
+RECORD=tmp/recorded $T/render_replay tests/render_replay/*.b580 2> tmp/recorded.txt
+$T/render_replay tmp/recorded/*.b580
+for f in tests/render_replay/*.b580; do $T/render_replay -r "$f"; done

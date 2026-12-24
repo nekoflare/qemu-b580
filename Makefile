@@ -20,6 +20,8 @@ OBJ = $(patsubst src/%.c,$(O)/%.o,$(wildcard src/*.c))
 # A test is tests/NAME.c, or tests/NAME.test.sh, which may run $T/NAME; or both. One in C has the client (client.h), and of
 # the card's own parts what it uses.
 TESTS = $(patsubst tests/%.c,$(O)/tests/%,$(filter-out tests/client.c,$(wildcard tests/*.c)))
+# Some of them once more, with their shaders looked at in two ways: tests/closely.c.
+TESTS += $(patsubst %,$(O)/tests/closely-%,eu render_replay)
 
 $(B580): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
@@ -33,6 +35,8 @@ $(O)/parts.a: $(filter-out $(O)/main.o,$(OBJ))
 	@rm -f $@
 	ar rcs $@ $^
 $(O)/tests/%: $(O)/tests/%.o $(O)/tests/client.o $(O)/parts.a
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+$(O)/tests/closely-%: $(O)/tests/%.o $(O)/tests/closely.o $(O)/tests/client.o $(O)/parts.a
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 .PRECIOUS: $(O)/tests/%.o
 clean:
