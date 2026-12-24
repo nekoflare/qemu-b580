@@ -450,8 +450,8 @@ xe_guc_ads_populate(), guc_ctl_ads_flags().
 
 **... has its private data at ...**
 
-GuC wants memory of its own at the end of the ADS. How much the firmware's
-header says (private_data_size, its word 30), and it begins with a page.
+GuC wants memory of its own at the end of the ADS, from the beginning of a
+page on. The firmware's header says how much (private_data_size, its word 30).
 Linux: guc_ads_private_data_size().
 
 **... has class N's first context at ...**
@@ -546,8 +546,9 @@ isl_null_fill_state().
 
 **... names slot N of the binding table ...**
 
-A message's descriptor has the slot in its lowest 8 bits. Above 239 they mean
-something else: shared local memory, or memory by its address.
+The sampler's and the render target's messages have the slot in their
+descriptor's lowest 8 bits, those that load and store in the highest 8 of the
+extended one. From 240 on it's no slot. Mesa: lsc_bti_ex_desc().
 
 **... isn't a multiple of its tiles' size ...**
 

@@ -241,8 +241,8 @@ static const struct entry ENTRIES[] = {
      "The additional data structure is how GuC is told about the card: engines, policies, registers to set again after a reset, first "
      "contexts, and memory of its own. GUC_CTL_ADS has its page's number in bits 21:1. Linux: xe_guc_ads_populate(), guc_ctl_ads_flags()."},
     {"has its private data at",
-     "GuC wants memory of its own at the end of the ADS. How much the firmware's header says (private_data_size, its word 30), and it "
-     "begins with a page. Linux: guc_ads_private_data_size()."},
+     "GuC wants memory of its own at the end of the ADS, from the beginning of a page on. The firmware's header says how much "
+     "(private_data_size, its word 30). Linux: guc_ads_private_data_size()."},
     {"has class %u's first context at",
      "After GuC has reset an engine it begins again with a context's image as it is at first, one for each class of engine. "
      "Linux: guc_golden_lrc_init()."},
@@ -288,8 +288,8 @@ static const struct entry ENTRIES[] = {
      "A binding table is a list of offsets of surfaces' states, from the binding tables' and surface states' base. One that's all zeroes "
      "says nothing useful, not even that it's a null surface: that has type 7. Mesa: isl_null_fill_state()."},
     {"names slot %u of the binding table",
-     "A message's descriptor has the slot in its lowest 8 bits. Above 239 they mean something else: shared local memory, or memory "
-     "by its address."},
+     "The sampler's and the render target's messages have the slot in their descriptor's lowest 8 bits, those that load and store in "
+     "the highest 8 of the extended one. From 240 on it's no slot. Mesa: lsc_bti_ex_desc()."},
     {"isn't a multiple of its tiles' size",
      "A picture in tiles of 4 KiB begins at one, one in tiles of 64 KiB at such a one. Mesa: isl_surf_fill_state()."},
     {"doesn't end: the card hangs",
