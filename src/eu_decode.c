@@ -425,5 +425,8 @@ const char *eu_decode(const u32 *words, struct inst *i) {
     }
     break;
   }
+  // (Of these the bits where a byte would be are numbers of special accumulators.)
+  if (i->op == OP_MADM || (i->op == OP_MATH && (i->function == M_INVM || i->function == M_RSQRTM)))
+    i->dst.sub = s[0].sub = s[1].sub = s[2].sub = 0;
   return NULL;
 }

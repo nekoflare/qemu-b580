@@ -191,7 +191,8 @@ enum {
   FLAGS = ACC_HIGH + 128,
   ADDRESS = FLAGS + 16,
   MASK = ADDRESS + 32,
-  STATE = MASK + 16,
+  STACK = MASK + 16,
+  STATE = STACK + 16,
   CONTROL = STATE + 16,
   NOTIFY = CONTROL + 16,
   IP = NOTIFY + 16,
@@ -302,6 +303,7 @@ struct board *eu_board_new(void);
 void eu_board_clear(struct board *b);
 /** Registers a message is of, in bytes of all registers: two payloads (how much of them the unit looks at first), and what comes back. */
 struct sent {
+  u32 sfid;
   u32 from[2], bytes[2], used[2];
   u32 to, to_bytes;
 };

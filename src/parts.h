@@ -161,11 +161,13 @@ struct thread {
   const char *kind;
   /** Instruction Base Address and the kernel's start pointer: where its instruction 0 is. */
   u64 instructions;
+  /** Instruction Base Address alone: where calls by address (calla) count from. */
+  u64 instruction_base;
   /** Registers it has: 128 or 256. 0: 128. */
   u32 grfs;
   /** Lanes that run from the start: the dispatch mask, or the vector mask where the state says so. */
   u32 lanes;
-  /** sr0: where it runs and what it is, its priority, the dispatch mask (0: as lanes), the vector mask (0: as lanes). */
+  /** sr0: where it runs and what it is (0: by its number), its priority, the dispatch mask (0: as lanes), the vector mask (0: as lanes). */
   u32 sr0[4];
   /** cr0.0 at the start: rounding (5:4), which denormals are kept (6: doubles, 7: floats, 10: halves), alternative floats (0). */
   u32 cr0;
@@ -173,6 +175,8 @@ struct thread {
   u32 number;
   /** Surface State Base Address, Bindless Surface State Base Address, and where its binding table is (all of the address). */
   u64 surfaces, bindless, binding_table;
+  /** General State Base Address: surface 255 is all of memory from there on ("stateless"). */
+  u64 general;
   /** Shared local memory of its group. */
   u8 *slm;
   u32 slm_bytes;

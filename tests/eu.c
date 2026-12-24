@@ -254,6 +254,28 @@ static void both_ways(u32 many) {
   for (u32 n = 0; n < COUNT(WANTED); n++) check(of[WANTED[n]] > 0, "%s was never done sixteen lanes at once", eu_opcode_name(WANTED[n]));
 }
 
+/** The functions of the math unit against the C library's, which are right to the last place but for a few numbers in a billion. */
+static void functions(void) {
+  static const u32 AT[] = {0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000, 0x00800000, 0x7f7fffff, 0x4b000001, 0x3f000000};
+  for (u32 n = 0; n < 20000; n++) {
+    float x;
+    const u32 bits = n < COUNT(AT) ? AT[n] : n % 4 == 0 ? bits32() : (0x36000000 + any(0x10000000)) | any(2) << 31;
+    memcpy(&x, &bits, 4);
+    // (Smaller ones are 0 to it.)
+    if (fabsf(x) < 0x1p-126f && x != 0) continue;
+    const double d = x;
+    const double right[8] = {0, 1 / d, log2(fabs(d)), exp2(d), sqrt(d), 1 / sqrt(d), sin(d), cos(d)};
+    for (u32 f = M_INV; f <= M_COS; f++) {
+      const float good = (float)right[f], r = eu_math((enum math)f, x, 0);
+      const bool same = r == good || (isnan(r) && isnan(good));
+      // (Results that small are nobody's business.)
+      check(same || fabsf(good) < 0x1p-126f || (f != M_INV && f != M_SQRT && fabsf(r - good) <= 0x1p-23f * fabsf(good)),
+            "math function %u of %a is %a, not %a", f, (double)x, (double)r, (double)good);
+    }
+  }
+  check(eu_math(M_POW, 3, 4) == 81 && eu_math(M_POW, 0, 2) == 0 && eu_math(M_POW, 5, 0) == 1, "powers are wrong");
+}
+
 // ------------------------------------------------------------ whole shaders
 
 /** What eu_code.txt says of one; the text itself says how it's written. */
@@ -335,6 +357,7 @@ static void run_one(struct card *c, const struct shader *s, u64 most, bool close
   t.job = &job;
   t.kind = "shader";
   t.instructions = CODE;
+  t.instruction_base = CODE - 0x1000;
   t.grfs = s->grfs;
   t.lanes = s->lanes;
   t.surfaces = t.bindless = SURFACES;
@@ -488,6 +511,7 @@ int main(int n, char **args) {
   else {
     const u32 many = n > 1 ? (u32)atol(args[1]) : 60000;
     shaders(&card, NULL);
+    functions();
     both_ways(many);
     wild(&card, many / 10);
   }

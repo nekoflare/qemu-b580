@@ -40,6 +40,8 @@ enum {
 };
 /** How an address is told: all of it, in a surface by its state's place, or by a slot of the binding table. */
 enum { FLAT, BINDLESS, STATE_AT, SLOT };
+/** The slot of a binding table that is none. */
+enum { STATELESS = 255 };
 
 /** A buffer, or scratch memory. */
 struct place {
@@ -74,6 +76,8 @@ struct access {
   /** The memory it's to: bytes that are here (SLM, the URB), or a place in the context's memory. */
   u8 *bytes;
   bool flat;
+  /** What's added to each address. */
+  u64 base;
   struct place place;
 };
 
@@ -103,6 +107,8 @@ static bool copy(const struct access *a, u64 at, void *reg, u32 n, bool write) {
   if (a->bytes != NULL) {
     // Beyond the end of shared memory nothing is read, and nothing written.
     if (at + n > a->place.size || at + n < at) {
+      eu_say(a->c, a->t, a->s, WRONG, "%s 0x%llx, which is beyond %s: it has %llu bytes", write ? "it writes to" : "it reads",
+             (unsigned long long)at, a->m->sfid == TO_SLM ? "the group's shared memory" : "the URB", (unsigned long long)a->place.size);
       if (!write) memset(reg, 0, n);
       return true;
     }
@@ -304,8 +310,12 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
     if (how != FLAT) eu_say(c, t, s, WRONG, "shared memory and the URB have no surfaces: the address has to be flat");
   } else if (how == FLAT) a.flat = true;
   else {
-    u64 state;
-    if (how == SLOT) {
+    u64 state = 0;
+    if (how == SLOT && m->extended >> 24 == STATELESS) {
+      // (Intel's compiler asks for its arguments so.)
+      a.flat = true;
+      a.base = t->general;
+    } else if (how == SLOT) {
       more = signed_bits(m->extended >> 12 & 4095, 12);
       u32 entry;
       u64 at = t->binding_table + 4ull * (m->extended >> 24);
@@ -316,7 +326,7 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
       more = signed_bits((m->extra >> 19) << 4 | (m->extra >> 12 & 15), 17);
       state = (how == STATE_AT ? t->surfaces : t->bindless) + (m->extended & ~63u);
     }
-    if (!read_place(&a, state)) return false;
+    if (!a.flat && !read_place(&a, state)) return false;
   }
 
   // Its numbers: how large in memory and in registers, which of a vector, and how they lie.
@@ -369,10 +379,15 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
     u64 at = 0;
     memcpy(&at, m->from[0] + n * address, address);
     at = a.flat && address < 8 ? (u32)(at + (u64)more) : at + (u64)more;
-    if (a.flat) at &= 0xffffffffffffull;
+    if (a.flat) at = (at + a.base) & 0xffffffffffffull;
     else if (address == 4) at = (u32)at;
-    if (at % size != 0) {
-      eu_say(c, t, s, WRONG, "address 0x%llx isn't a multiple of %u: such numbers have to be read in smaller ones", (unsigned long long)at, size);
+    // (Intel's compiler sets bit 28 of addresses of shared memory, so that none is 0, and counts on that being left out. What of the
+    // bits between isn't known.)
+    if (sfid == TO_SLM) at &= 0xffffff;
+    // (Of lanes any address will do: Intel's compiler makes one word of two bytes, wherever they are.)
+    if (at % size != 0 && (turned || atomics)) {
+      eu_say(c, t, s, WRONG, "address 0x%llx isn't a multiple of %u, as it has to be for %s", (unsigned long long)at, size,
+             atomics ? "atomics" : "a block");
       at -= at % size;
     }
     if (atomics) {

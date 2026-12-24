@@ -26,7 +26,10 @@ struct board {
   struct {
     /** What it will write, and what it reads: from, to. */
     u32 to[2], from[3][2];
+    /** Of a message: to whom, and its how manieth it was of all. */
+    u32 sfid, order;
   } tokens[TOKENS];
+  u32 messages;
   char words[160];
 };
 /** So many instructions of a pipe back one is surely done, though nobody waited: brw goes by it (jay by 11, 11, 15 and 18, as IGC). */
@@ -59,7 +62,8 @@ static u32 unsaid(const struct inst *i) {
   for (u32 k = 0; k < i->sources; k++) {
     const u32 t = i->src[k].type;
     if (i->src[k].file == ARF && i->src[k].nr == 0) continue;
-    all |= type_size(t) == 8 ? BIT(LONGS) : type_float(t) ? BIT(FLOATS) : BIT(INTS);
+    // (Of q brw means the pipe for 64 bits, Intel's compiler the one for integers, where it's done.)
+    all |= t == DF ? BIT(LONGS) : type_float(t) ? BIT(FLOATS) : type_size(t) == 8 ? BIT(LONGS) | BIT(INTS) : BIT(INTS);
   }
   return all;
 }
@@ -68,8 +72,13 @@ static bool pending(const struct board *b, u32 at) {
   const u32 w = b->writer[at];
   return w != NO_PIPE && b->wrote[at] > b->done[w] && b->wrote[at] + SURE[w] > b->begun[w];
 }
-/** Of accumulators and flags the hardware knows itself what's under way in one pipe. */
-static bool known(u32 at) { return at >= ARF0 + ACC && at < ARF0 + ADDRESS; }
+/** Of accumulators and address registers the hardware knows itself what's under way in one pipe. */
+static bool known(u32 at) { return at >= ARF0 + ACC && at < ARF0 + MASK; }
+/**
+ * And of flags in all of them, says Intel's compiler: it never waits for one that a comparison of floats makes. Mesa's two do, and
+ * jay says that has to be. As that can't be told from here, nothing's said of it.
+ */
+static bool flag(u32 at) { return at >= ARF0 + FLAGS && at < ARF0 + ADDRESS; }
 
 static bool read_early(struct board *b, u32 at, u32 pipe, const char *who, u32 n) {
   char what[40];
@@ -78,7 +87,7 @@ static bool read_early(struct board *b, u32 at, u32 pipe, const char *who, u32 n
     if (within(b->tokens[k].to, at)) snprintf(what, sizeof what, "{$%u.dst}", k);
   if (what[0] == 0) {
     const u32 w = b->writer[at];
-    if (!pending(b, at) || (w == pipe && known(at))) return false;
+    if (!pending(b, at) || flag(at) || (w == pipe && known(at))) return false;
     snprintf(what, sizeof what, "{%c@%u}", NAMES[w], b->begun[w] + 1 - b->wrote[at]);
   }
   snprintf(b->words, sizeof b->words, who, n);
@@ -112,6 +121,15 @@ static bool written_early(struct board *b, u32 at, u32 pipe) {
   return false;
 }
 
+/**
+ * What messages are made of is read in their order, by each unit: whoever knows that one was read, or answered, knows it of all
+ * those before it to the same. (Intel's compiler counts on it.)
+ */
+static void read_until(struct board *b, u32 token) {
+  const u32 sfid = b->tokens[token].sfid, order = b->tokens[token].order;
+  for (u32 k = 0; k < TOKENS && sfid != TO_NULL; k++)
+    if (b->tokens[k].sfid == sfid && b->tokens[k].order < order) memset(b->tokens[k].from, 0, sizeof b->tokens[k].from);
+}
 static void waited(struct board *b, const struct inst *i) {
   const struct wait *const w = &i->wait;
   if (w->distance != 0) {
@@ -120,12 +138,14 @@ static void waited(struct board *b, const struct inst *i) {
       if (which >> p & 1 && b->begun[p] + 1 > b->done[p] + w->distance) b->done[p] = b->begun[p] + 1 - w->distance;
   }
   // (Who has a token again waits for who had it.)
+  if (w->mode != T_NONE) read_until(b, w->token);
   if (w->mode == T_DST || w->mode == T_SET) memset(&b->tokens[w->token], 0, sizeof b->tokens[0]);
   if (w->mode == T_SRC) memset(b->tokens[w->token].from, 0, sizeof b->tokens[0].from);
   if (i->op != OP_SYNC || (i->function != S_ALLWR && i->function != S_ALLRD)) return;
   const u32 mask = i->src[0].file == IMM ? (u32)i->src[0].imm : ONES;
   for (u32 k = 0; k < TOKENS; k++) {
     if (!(mask >> k & 1)) continue;
+    read_until(b, k);
     if (i->function == S_ALLWR) memset(&b->tokens[k], 0, sizeof b->tokens[0]);
     else memset(b->tokens[k].from, 0, sizeof b->tokens[0].from);
   }
@@ -170,20 +190,22 @@ const char *eu_board_step(struct board *b, const struct thread *t, const struct 
   u16 from[3][256], to[256], flags[8];
   u32 many[3] = {0}, written = 0, flagged = 0;
 
-  // Flags that are read, and address registers.
+  // Flags it writes, or reads as its predicate.
   const u32 f = ARF0 + FLAGS + i->flag * 2 + i->first / 8, bytes = i->lanes > 8 ? i->lanes / 8 : 1;
-  if (i->predicate != P_NONE)
-    for (u32 k = 0; k < bytes && !early; k++) early = read_early(b, f + k, pipe, "its predicate", 0);
   if (m != NULL) {
-    if (i->descriptor_in_a0) early |= !early && read_early(b, ARF0 + ADDRESS, NO_PIPE, "its descriptor", 0);
-    if (i->extended_in_a0)
-      early |= !early && read_early(b, ARF0 + ADDRESS + i->extended_from, NO_PIPE, "its extended descriptor", 0);
+    // (For a0, where its descriptors may be, brw waits; jay never does, and Intel's compiler not always.)
     for (u32 k = 0; k < 2; k++)
       for (u32 at = m->from[k]; at < m->from[k] + m->used[k] && !early; at += 2)
         early = read_early(b, at, NO_PIPE, "its payload %u", k);
+    // (So what the ones before it are made of has been read before this one's answer comes.)
+    for (u32 k = 0; k < TOKENS; k++)
+      for (u32 n = 0; n < 2 && b->tokens[k].sfid == m->sfid; n++)
+        if (b->tokens[k].from[n][0] < m->to + m->to_bytes && m->to < b->tokens[k].from[n][1]) memset(b->tokens[k].from[n], 0, sizeof b->tokens[k].from[n]);
     for (u32 at = m->to; at < m->to + m->to_bytes && !early; at += 2) early = written_early(b, at, NO_PIPE);
     for (u32 at = m->to; at < m->to + m->to_bytes; at++) b->writer[at] = NO_PIPE;
     if (i->wait.mode == T_SET && i->wait.token < TOKENS) {
+      b->tokens[i->wait.token].sfid = m->sfid;
+      b->tokens[i->wait.token].order = ++b->messages;
       b->tokens[i->wait.token].to[0] = m->to;
       b->tokens[i->wait.token].to[1] = m->to + m->to_bytes;
       for (u32 k = 0; k < 2; k++) {

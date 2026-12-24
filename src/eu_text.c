@@ -21,7 +21,7 @@ static const char *type_name(u32 t) {
   return t == UV ? "uv" : t == V ? "v" : t == VF ? "vf" : t < COUNT(NAMES) ? NAMES[t] : "?";
 }
 static void name(struct text *t, const struct operand *o) {
-  static const char *const KINDS[] = {"null", "a", "acc", "f", "mask", "sp", "s", "sr", "cr", "n", "ip", "tdr", "tm"};
+  static const char *const KINDS[] = {"null", "a", "acc", "f", "mask", "msg", "s", "sr", "cr", "n", "ip", "tdr", "tm"};
   if (o->file == GRF) add(t, "r%u", o->nr);
   else if (o->nr >> 4 < COUNT(KINDS)) add(t, "%s", KINDS[o->nr >> 4]);
   else add(t, "arf%u", o->nr);

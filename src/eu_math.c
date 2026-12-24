@@ -71,8 +71,9 @@ void eu_math16(enum math f, float *to, const float *from) {
   switch (f) {
   case M_INV: r = 1 / x; break;
   case M_SQRT: r = __builtin_elementwise_sqrt(x); break;
-  case M_RSQ:
-  case M_RSQRTM: r = __builtin_convertvector(1 / __builtin_elementwise_sqrt(__builtin_convertvector(x, doubles)), floats); break;
+  case M_RSQ: r = __builtin_convertvector(1 / __builtin_elementwise_sqrt(__builtin_convertvector(x, doubles)), floats); break;
+  // (For lanes that have nothing left to be done it gives the root itself: that's how Intel's compiler goes on.)
+  case M_RSQRTM: r = __builtin_elementwise_sqrt(x); break;
   case M_LOG: {
     const doubles d = __builtin_elementwise_abs(__builtin_convertvector(x, doubles));
     doubles l = log_of(d);

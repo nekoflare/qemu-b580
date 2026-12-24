@@ -62,7 +62,7 @@ i32 eu_place(const struct operand *o, u32 grfs, i32 *end) {
   static const struct {
     int16_t at, each, many;
   } KINDS[16] = {
-      [A_ADDRESS] = {ADDRESS, 32, 1}, [A_ACC] = {ACC, 64, 16},     [A_FLAG] = {FLAGS, 4, 4}, [A_MASK] = {MASK, 16, 1},
+      [A_ADDRESS] = {ADDRESS, 32, 1}, [A_ACC] = {ACC, 64, 16},     [A_FLAG] = {FLAGS, 4, 4}, [A_MASK] = {MASK, 16, 1}, [A_STACK] = {STACK, 16, 1},
       [A_STATE] = {STATE, 16, 1},     [A_CONTROL] = {CONTROL, 16, 1}, [A_NOTIFY] = {NOTIFY, 16, 1},
       [A_IP] = {IP, 16, 1},           [A_TDR] = {TDR, 16, 1},      [A_TIME] = {TIME, 32, 1},
   };
@@ -443,7 +443,7 @@ static struct number compute(struct thread *t, const struct inst *i, const struc
   case OP_MATH:
     // (Of doubles there are only the two that begin a division or a root: they say here that they're through with it.)
     if (i->function == M_INVM) return doubles ? of_double(twice(a) / twice(b)) : of_single((float)(twice(a) / twice(b)));
-    if (i->function == M_RSQRTM && doubles) return of_double(1 / sqrt(twice(a)));
+    if (i->function == M_RSQRTM && doubles) return of_double(sqrt(twice(a)));
     return of_single(eu_math(i->function, single(a), i->sources > 1 ? single(b) : 0));
   }
   return of_integer(0);

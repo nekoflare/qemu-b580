@@ -96,7 +96,7 @@ static const char *types(const struct inst *i) {
     all &= s[k].type == BF;
   }
   if (!mixed_halves(i) && !(brains && !all) && e > size) {
-    if (!(byte(d) && raw) && h * size != e) return "results have to be as far apart as what it computes with is large";
+    if (!(byte(d) && raw) && h * size < e) return "results have to be as far apart as what it computes with is large";
     if (!i->dst.indirect && i->dst.sub % e != 0 && !(byte(d) && i->dst.sub % e == 1))
       return "its destination doesn't lie at a multiple of the size it computes with";
   }
@@ -149,6 +149,8 @@ static const char *lanes_stay(const struct inst *i) {
     const struct operand *const o = &s[k];
     if (o->file == IMM || null(o)) continue;
     const u32 size = type_size(o->type);
+    // (Mesa's validator doesn't let packed halves become floats, or the other way round. Intel's own compiler does it all the time.)
+    if (i->op == OP_MOV && ((d == F && o->type == HF) || (d == HF && o->type == F)) && !o->indirect && linear(o)) continue;
     if (o->indirect && o->vstride == VXH && (type_float(o->type) || size == 8))
       return "floats and 64 bits can't be read by an address for each lane";
     if (!(type_float(d) && d != BF) && !twice) continue;
@@ -157,7 +159,7 @@ static const char *lanes_stay(const struct inst *i) {
       if (!linear(o) || (i->lanes > 1 && (step != to || o->sub != i->dst.sub)))
         return "of floats and of 64 bits a source's lanes have to lie as the destination's do (or be one for all)";
     }
-    if ((o->file == ARF && !o->indirect && !acc(o)) || (i->dst.file == ARF && !null(&i->dst) && !acc(&i->dst)))
+    if ((o->file == ARF && !o->indirect && !acc(o)) || (i->dst.file == ARF && !null(&i->dst) && !acc(&i->dst) && i->dst.nr >> 4 != A_ADDRESS))
       return "with floats and 64 bits only accumulators can be used of the special registers";
   }
   return NULL;
@@ -217,7 +219,7 @@ static const char *small_floats(const struct inst *i) {
   if (sources == 3 || !mixed_halves(i)) return NULL;
   if (i->src[0].indirect || (sources > 1 && i->src[1].indirect)) return "f and hf together can't be read by an address register";
   if (d != HF || h != 1) return NULL;
-  if (i->lanes > 8) return "f and hf that become packed hf can be 8 lanes";
+  if (i->lanes > (i->op == OP_MOV ? 16 : 8)) return "f and hf that become packed hf can be 8 lanes, or 16 of a mov";
   if (i->lanes > 1 && i->dst.sub % 16 != 0) return "f and hf that become packed hf have to go to a sixteenth byte";
   return NULL;
 }
@@ -270,7 +272,7 @@ static const char *own(const struct inst *i, u32 grfs) {
   }
   case OP_BFN:
     for (u32 k = 0; k < 3; k++)
-      if (s[k].type != UD && s[k].type != UW) return "bfn is of ud and uw";
+      if (s[k].type != UD && s[k].type != UW && s[k].type != D && s[k].type != W) return "bfn is of dwords and words";
     break;
   case OP_AVG:
     if (type_float(d) || type_float(a) || type_float(b) || type_size(d) == 8 || type_size(a) == 8 || type_size(b) == 8)
@@ -281,7 +283,7 @@ static const char *own(const struct inst *i, u32 grfs) {
     break;
   case OP_ROL:
   case OP_ROR:
-    if (d != a || (d != UD && d != UW)) return "rol and ror are of ud and uw";
+    if (d != a || (d != UD && d != UW && d != UQ)) return "rol and ror are of uw, ud and uq";
     break;
   case OP_AND:
   case OP_OR:
@@ -366,7 +368,8 @@ const char *eu_refuses(const struct inst *i, u32 grfs) {
     if (o->file == GRF && !o->indirect && o->nr >= grfs) return "a source is beyond the last register";
     if (o->file == ARF && o->nr >> 4 != A_NULL && eu_place(o, grfs, &end) < 0) return "a source is no register of Xe2's";
     const bool needed = k == 0 || i->sources == 3 || second(i);
-    if (needed && null(o) && i->form != FORM_DPAS && i->form != FORM_THREE) return "a source is null";
+    // (Intel's compiler has an add of null to null, which is only there to be waited for.)
+    if (needed && null(o) && !(k == 0 && null(&i->dst)) && i->form != FORM_DPAS && i->form != FORM_THREE) return "a source is null";
     if (o->file != IMM || !vector(o->type) || i->form == FORM_THREE) continue;
     if (i->dst.sub % 16 != 0) return "a vector immediate has to go to a sixteenth byte";
     if (type_size(i->dst.type) * i->dst.hstride != (o->type == VF ? 4u : 2u))

@@ -57,6 +57,8 @@ struct eu {
   struct board *board;
   /** Whose waits the board has. */
   const struct thread *watched;
+  /** Bytes of the registers that an instruction was to write, a bit each, though maybe not for any lane that ran. */
+  u64 meant[GRFS + ARF_BYTES / 64];
 };
 /** How often eu_look() and eu_invalidate() were called: by the main thread, while no other is in here. */
 static u64 looks = 1, invalidations;
@@ -213,9 +215,6 @@ static struct step *make_step(struct card *c, struct thread *t, struct code_page
     return NULL;
   }
   s->all = i->lanes == 32 ? ONES : BIT(i->lanes) - 1;
-  // (Of these the bits where a byte would be are numbers of special accumulators.)
-  if (i->op == OP_MADM || (i->op == OP_MATH && (i->function == M_INVM || i->function == M_RSQRTM)))
-    i->dst.sub = i->src[0].sub = i->src[1].sub = i->src[2].sub = 0;
   const char *const refused = eu_refuses(i, t->grfs);
   if (refused != NULL) eu_say(c, t, s, WRONG, "%s", refused);
   // (What's below counts on that.)
@@ -241,9 +240,11 @@ static struct step *make_step(struct card *c, struct thread *t, struct code_page
   p->steps[slot] = s;
   return s;
 }
+/** (Another program may lie before the thread's own.) */
+static u64 place_of(const struct thread *t, u32 ip) { return t->instructions + (u64)(i64)(i32)ip; }
 /** The instruction at a place; NULL if there's none, which was said. */
 static struct step *step_at(struct card *c, struct thread *t, u32 ip) {
-  const u64 at = t->instructions + ip;
+  const u64 at = place_of(t, ip);
   if (at % 8 != 0) {
     eu_say(c, t, NULL, WRONG, "it goes on at 0x%llx, which isn't a multiple of 8", (unsigned long long)at);
     return NULL;
@@ -311,12 +312,18 @@ static void set_arf(struct thread *t, u32 at, const void *from, u32 n) { memcpy(
 static void begin(struct thread *t) {
   t->begun = true;
   if (t->grfs == 0) t->grfs = 128;
+  if (t->sr0[0] == 0) t->sr0[0] = (t->number & 7) | (t->number >> 3 & 7) << 4;
   if (t->sr0[2] == 0) t->sr0[2] = t->lanes;
   if (t->sr0[3] == 0) t->sr0[3] = t->lanes;
   const u32 zero[8] = {0};
   set_arf(t, STATE, t->sr0, 16);
   set_arf(t, CONTROL, zero, 16);
   set_arf(t, CONTROL, &t->cr0, 4);
+  // (Intel's compiler makes the thread's number again of sr0 and msg0, by which it finds private memory: eight threads to an
+  // execution unit, eight of those to an Xe core.)
+  const u32 core = t->number >> 6;
+  set_arf(t, STACK, zero, 16);
+  set_arf(t, STACK, &core, 1);
   set_arf(t, NOTIFY, zero, 16);
   set_arf(t, TDR, zero, 16);
   mark(t, ARF0 + MASK, ARF_END - MASK);
@@ -362,14 +369,17 @@ static void look_at_sources(struct run *r, struct step *s, u32 mask) {
   u16 at[256];
   if (mask == 0) return;
   for (u32 k = 0; k < i->sources; k++) {
-    // (Something xor itself is 0, whatever it was.)
-    if (i->op == OP_XOR && k == 0 && i->src[0].file == GRF && memcmp(&i->src[0], &i->src[1], sizeof i->src[0]) == 0) return;
+    // (Something xor itself is 0, whatever it was, and is itself.)
+    if ((i->op == OP_XOR || (i->op == OP_CMP && !type_float(i->src[0].type))) && k == 0 && i->src[0].file == GRF &&
+        memcmp(&i->src[0], &i->src[1], sizeof i->src[0]) == 0)
+      return;
     const u32 n = eu_bytes(t, i, &i->src[k], true, mask, at);
     if (i->src[k].file != IMM && (i->src[k].indirect || i->src[k].nr >> 4 != A_NULL || i->src[k].file == GRF) && n == 0)
       eu_say(r->c, t, s, WRONG, "source %u is of no register", k);
-    // Whichever lanes run ("NoMask") one may read what those that don't left out, and nothing comes of it: some has to be there.
+    // One for whichever lanes ("NoMask") may read what those that don't run left out, and nothing comes of that.
     bool any = false;
-    for (u32 b = 0; b < n && i->no_mask && i->lanes > 1 && !any; b++) any = written(t, at[b]);
+    for (u32 b = 0; b < n && i->no_mask && i->lanes > 1 && !any; b++)
+      any = written(t, at[b]) || (mine->meant[at[b] / 64] >> (at[b] % 64) & 1);
     for (u32 b = 0; b < n && !any; b++) {
       if (written(t, at[b])) continue;
       if (at[b] < ARF0) eu_say(r->c, t, s, WRONG, "source %u: nothing was ever written to r%u.%u (byte)", k, at[b] / 64, at[b] % 64);
@@ -381,7 +391,12 @@ static void look_at_sources(struct run *r, struct step *s, u32 mask) {
 static void look_at_result(struct run *r, const struct step *s, u32 mask) {
   const struct inst *const i = &s->i;
   u16 at[256];
-  const u32 n = eu_bytes(r->t, i, &i->dst, false, mask, at);
+  u32 n;
+  if (mask != s->all) {
+    n = eu_bytes(r->t, i, &i->dst, false, s->all, at);
+    for (u32 b = 0; b < n; b++) mine->meant[at[b] / 64] |= BIT64(at[b] % 64);
+  }
+  n = eu_bytes(r->t, i, &i->dst, false, mask, at);
   for (u32 b = 0; b < n; b++) r->t->written[at[b] / 64] |= BIT64(at[b] % 64);
   if (i->cond != C_NONE && i->op != OP_SEL && i->op != OP_CSEL)
     mark(r->t, ARF0 + FLAGS + i->flag * 2 + i->first / 8, i->lanes > 8 ? i->lanes / 8 : 1);
@@ -396,6 +411,8 @@ static bool flow(struct run *r, struct step *s, u32 mask) {
   struct thread *const t = r->t;
   const struct inst *const i = &s->i;
   const u32 ip = t->ip, next = ip + i->bytes;
+  // What the hardware calls an address counts from the instructions' base.
+  const u32 start = (u32)(t->instructions - t->instruction_base);
   // Lanes of the thread, not of the instruction.
   const u32 taken = mask << i->first & r->active;
   u32 jip = ip + (u32)i->jip, uip = ip + (u32)i->uip;
@@ -429,14 +446,15 @@ static bool flow(struct run *r, struct step *s, u32 mask) {
     return true;
   case OP_CALL:
   case OP_CALLA: {
-    if (i->op == OP_CALLA) jip -= ip;
+    // (Of an address: v[0], as it was in the register.)
+    if (i->op == OP_CALLA) jip = jip - ip - start;
     i32 end;
     const i32 at = eu_place(&i->dst, t->grfs, &end);
     if (i->dst.file != GRF || at < 0 || at + 8 > end) {
       eu_say(r->c, t, s, WRONG, "a call needs a register for where it comes back to");
       return false;
     }
-    const u32 back[2] = {next, taken};
+    const u32 back[2] = {next + start, taken};
     memcpy(registers(t) + at, back, 8);
     mark(t, (u32)at, 8);
     for (u32 m = r->active; m != 0; m &= m - 1) {
@@ -458,6 +476,7 @@ static bool flow(struct run *r, struct step *s, u32 mask) {
     }
     u32 back[2];
     memcpy(back, registers(t) + at, 8);
+    back[0] -= start;
     for (u32 m = r->active; m != 0; m &= m - 1) {
       const u32 n = (u32)__builtin_ctz(m);
       t->at[n] = taken >> n & 1 ? back[0] : next;
@@ -588,7 +607,7 @@ static bool send(struct run *r, struct step *s, u32 mask) {
   const bool memory = m.sfid == TO_UGM || m.sfid == TO_SLM || m.sfid == TO_TGM || m.sfid == TO_URB;
 
   if (r->close) {
-    struct sent sent = {{a->nr * 64u, more != 0 ? b->nr * 64u : 0}, {many * 64, more * 64}, {many * 64, more * 64}, m.to != NULL ? d->nr * 64u : 0, m.to_grfs * 64};
+    struct sent sent = {m.sfid, {a->nr * 64u, more != 0 ? b->nr * 64u : 0}, {many * 64, more * 64}, {many * 64, more * 64}, m.to != NULL ? d->nr * 64u : 0, m.to_grfs * 64};
     if (fence || m.sfid == TO_GATEWAY) sent.used[0] = sent.used[1] = 0;
     else if (memory && m.sfid != TO_TGM && (m.descriptor >> 15 & 1) && (m.descriptor & 63) != 2 && (m.descriptor & 63) != 6) {
       // A block: one address, and its numbers one after the other.
@@ -604,8 +623,9 @@ static bool send(struct run *r, struct step *s, u32 mask) {
     const char *const early = eu_board_step(mine->board, t, i, mask, &sent);
     if (early != NULL) eu_say(r->c, t, s, WRONG, "%s", early);
     // Of a payload only what lanes that run have is looked at, where that's known: of memory's.
+    // (But for blocks that are saved, as the registers of who called: that may be nothing.)
     if (memory && !fence && mask != 0)
-      for (u32 k = 0; k < 2; k++) {
+      for (u32 k = 0; k < (i->no_mask && i->lanes == 1 ? 1 : 2); k++) {
         const u32 first = (u32)__builtin_ctz(mask) * ((m.descriptor >> 7 & 3) == 3 && k == 0 ? 8 : 4);
         if (sent.bytes[k] == 0 || first + 4 > sent.bytes[k] || (k == 1 && sent.used[1] == 0)) continue;
         if (!written(t, sent.from[k] + first))
@@ -672,6 +692,8 @@ static enum ran special(struct run *r, struct step *s, u32 mask) {
   case FORM_SEND: {
     // (A message for no lanes isn't sent, but the last one is what ends the thread.)
     if (mask == 0 && !i->ends) {
+      if (r->close && i->dst.file == GRF)
+        for (u32 n = i->dst.nr; n < i->dst.nr + (i->descriptor_in_a0 ? 31u : i->descriptor >> 20 & 31) && n < GRFS; n++) mine->meant[n] = ~0ull;
       t->ip += i->bytes;
       return RUNS;
     }
@@ -708,7 +730,8 @@ static enum ran special(struct run *r, struct step *s, u32 mask) {
     }
     // Registers that say how things are now.
     set_arf(t, MASK, &r->active, 4);
-    set_arf(t, IP, &t->ip, 4);
+    const u32 ip = t->ip + (u32)(t->instructions - t->instruction_base);
+    set_arf(t, IP, &ip, 4);
     set_arf(t, NOTIFY, &t->notified, 4);
     const u64 now = now_ns(r->c) * 12 / 625;
     set_arf(t, TIME, &now, 8);
@@ -729,7 +752,7 @@ static enum ran special(struct run *r, struct step *s, u32 mask) {
 static struct step *after(struct run *r, struct step *s) {
   if (s->next != NULL) return s->next;
   // (Of another page it's asked each time whether that's as it was.)
-  const u64 at = r->t->instructions + r->t->ip, thrown = mine->thrown;
+  const u64 at = place_of(r->t, r->t->ip), thrown = mine->thrown;
   const u32 bytes = s->i.bytes;
   struct step *const next = step_at(r->c, r->t, r->t->ip);
   if (mine->thrown != thrown) r->before = NULL;
@@ -740,9 +763,9 @@ static struct step *after(struct run *r, struct step *s) {
 static struct step *there(struct run *r, struct step *s, u32 from) {
   const u32 ip = r->t->ip;
   if (s->far != NULL && s->far_ip == ip - from) return s->far;
-  const u64 thrown = mine->thrown, base = r->t->instructions;
+  const u64 thrown = mine->thrown;
   struct step *const next = step_at(r->c, r->t, ip);
-  if (mine->thrown == thrown && next != NULL && (base + ip) / PAGE == (base + from) / PAGE) {
+  if (mine->thrown == thrown && next != NULL && place_of(r->t, ip) / PAGE == place_of(r->t, from) / PAGE) {
     s->far = next;
     s->far_ip = ip - from;
   }
@@ -794,6 +817,8 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most) {
   if (r.close && (mine->watched != t || t->ran == 0)) {
     // (Between two turns all that was begun gets done.)
     eu_board_clear(mine->board);
+    // (And what was meant isn't known any more: it may be anything.)
+    memset(mine->meant, t->ran == 0 ? 0 : 0xff, sizeof mine->meant);
     mine->watched = t;
   }
   r.floats = eu_enter(t->cr0, false);
