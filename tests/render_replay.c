@@ -185,8 +185,9 @@ static bool compare(FILE *f, const char *name, struct off *o) {
   free(there);
   o->all = all;
   o->far = wrong;
-  // (When it was drawn is in there, too.)
-  const bool good = wrong * 1000 <= all;
+  // (When it was drawn is in there, too. And 1/x on a GPU may differ in its last place: rays that graze an edge meet something else then, which
+  // a filter against noise spreads. The CPU's own, one up in the last place, has 4.9 % of doom's bytes off, a GPU 0.8.)
+  const bool good = wrong * (c->o.gpu ? 100 : 1000) <= all;
   if (!good) fprintf(stderr, "%s: %llu bytes, of which %llu are something else\n", name, (unsigned long long)all, (unsigned long long)wrong);
   return good;
 }

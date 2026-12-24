@@ -107,6 +107,8 @@ static struct gpu_target target(const struct inst *i, u32 ip) {
 /** How long a program is: to its last message, or past the furthest that's jumped to. 0: it isn't one that ends, or it's not known where it goes. */
 static u32 length_of(struct card *c, const struct space *s, struct gpu_text *k) {
   u32 furthest = 0;
+  // The target whose message began a row of nothing else, if there's one at hand: what follows it there is read, too, and the thread may end with it.
+  struct gpu_target *row = NULL;
   struct replaced other = {.read = ONES};
   k->n = 0;
   k->atomics = k->scratch = k->numbered = false;
@@ -140,7 +142,16 @@ static u32 length_of(struct card *c, const struct space *s, struct gpu_text *k) 
       k->atomics |= i.descriptor_in_a0 || (op >= 8 && op < 31);
     }
     if (i.form == FORM_SEND && i.function == TO_SAMPLER && k->messages_n < GPU_MESSAGES) k->messages[k->messages_n++] = message(&i, at);
-    if (i.form == FORM_SEND && i.function == TO_RENDER && k->targets[1].ip == ONES) k->targets[k->targets[0].ip != ONES] = target(&i, at);
+    if (i.form == FORM_SEND && i.function == TO_RENDER) {
+      const struct gpu_target t = target(&i, at);
+      if (row != NULL) {
+        for (int n = 0; n < 4; n++) row->reads[n] |= t.reads[n];
+        row->ends = t.ends;
+      } else if (k->targets[1].ip == ONES) {
+        row = &k->targets[k->targets[0].ip != ONES];
+        *row = t;
+      }
+    } else if (i.op != OP_SYNC) row = NULL;
     at += i.bytes;
     if (i.form == FORM_SEND && i.ends && at > furthest) return at;
   }

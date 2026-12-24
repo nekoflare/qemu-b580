@@ -31,7 +31,8 @@ struct gpu_text {
   /** Its messages to the sampler: the first of them. */
   struct gpu_message messages[GPU_MESSAGES];
   u32 messages_n;
-  /** Its first two messages to render targets: where they are (ONES: there's none), and if the thread ends with it, all that's read of its registers. */
+  /** Its first two rows of messages to render targets: where they are (ONES: there's none), and if the thread ends with the row, all that's read of
+   *  its registers from there on. */
   struct gpu_target {
     u32 ip;
     bool ends;
