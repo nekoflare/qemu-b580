@@ -4,6 +4,7 @@
 # them stays in tmp/. ARGUMENTs go on the kernel's command line ("xe.guc_log_level=5"; "drm.debug=0" to hear less);
 # "configfs.gt_types_allowed=primary" has it leave the media GT alone;
 # "test=store" runs tests/linux/store.c in the end, "again=1" binds xe a second time, "after=SECONDS" waits so long before it looks at what there is.
+# EXTRA=FOLDER puts all that's in there into the guest's root (tests/render_linux.sh), so test=PROGRAM may be one of its.
 # MODULES="mei-gsc mtd-intel-dg" loads more than xe. What came of it: tmp/NAME-serial.txt (the guest's log), tmp/NAME-card.txt
 # (what the card said), tmp/NAME-monitor.ppm (what's on the monitor in the end).
 cd "$(dirname "$0")/.." || exit 1
@@ -21,6 +22,8 @@ for m in $MODULES xe; do modprobe --show-depends "$m" || exit 1; done | awk '$1 
 while read -r m; do cp "$m" "$R/modules/"; echo "${m##*/}"; done < "tmp/$N-modules.txt" > "$R/modules/order"
 # What firmware there is for this card, "bmg" (GuC, HuC, DMC; GSC's is in the card's flash).
 (cd /usr/lib/firmware && find -L . -name '*bmg*' -type f) | while read -r f; do install -Dm644 "/usr/lib/firmware/$f" "$R/lib/firmware/$f"; done
+# What else is to be there: all of a folder's.
+[ -z "$EXTRA" ] || cp -a "$EXTRA"/. "$R"/ || exit 1
 (cd "$R" && find . | cpio -o -H newc --owner 0:0 --quiet) > "tmp/$N-initrd.img" || exit 1
 
 rm -f "tmp/$N-serial.txt" "tmp/$N-monitor.ppm" "tmp/$N.sock"

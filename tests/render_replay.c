@@ -139,7 +139,11 @@ static bool draw(u32 space, u64 batch, bool kill) {
   }
   const bool done = engine_running(c, RCS0) == 0;
   if (getenv("TIMES") != NULL) fprintf(stderr, "%s in %.1f ms\n", done ? "done" : "not done", (seconds() - began) * 1000);
-  if (!done) fprintf(stderr, "the batch isn't through\n");
+  if (!done) {
+    fprintf(stderr, "the batch isn't through\n");
+    engine_kill(c, RCS0);
+    set_right();
+  }
   return done;
 }
 /** Whether memory is as the file says it is afterwards. A byte may be off by one, and one in a thousand by more: where edges and rounding meet. */
@@ -206,6 +210,9 @@ static int mistakes(const char *name) {
       {0x791e, 1, BIT(11), 0, "14019857787"},
       {0x7820, 1, 0, 0, "enables no kernel"},
       {0x780d, 1, 0, 2 << 1, "3DSTATE_MULTISAMPLE says 4"},
+      {0x6101, 5, 0, 0x40, "where nothing is mapped"},
+      {0x6101, 11, 0, 0x40, "a jump out of the program"},
+      {0x6101, 13, 0xfffff000, 0, "STATE_BASE_ADDRESS gives that 0 bytes"},
   };
   if (freopen(SAID, "w", stderr) == NULL) return 2;
   setvbuf(stderr, NULL, _IONBF, 0);
@@ -242,7 +249,7 @@ int main(int argc, char **argv) {
   if (argc < 2) return fprintf(stderr, "%s FILE OUT, or %s FILE...\n", argv[0], argv[0]), 2;
   const bool wrong_ones = argc == 3 && strcmp(argv[1], "-m") == 0;
   if (wrong_ones) {
-    setenv("SECONDS_MOST", "2", 1);
+    setenv("SECONDS_MOST", "0.3", 1);
     card_new(c);
     set_right();
     return mistakes(argv[2]);
