@@ -208,7 +208,7 @@ static bool take(struct client *k, void *to, size_t n, int *fd) {
 int client_reply(struct client *k, void *to, u32 most, int *fd) {
   struct header h;
   if (fd != NULL) *fd = -1;
-  if (!take(k, &h, sizeof h, fd) || h.size < sizeof h || h.size > 2 * MIB) return NOBODY;
+  if (!take(k, &h, sizeof h, fd) || h.size < sizeof h || h.size > 4 * MIB) return NOBODY;
   const u32 n = h.size - (u32)sizeof h, part = n < most ? n : most;
   if (part > 0 && !take(k, to, part, NULL)) return NOBODY;
   for (u32 left = n - part; left > 0;) {

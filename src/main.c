@@ -17,13 +17,24 @@ static void on_signal(int s) {
 /** How long the window may go without being looked at. */
 enum { TURN = 10 * MS };
 
+/** The option ROM of our own, beside the program; NULL: it wasn't made. */
+static const char *own_rom(void) {
+  static char path[4096];
+  static const char name[] = "rom/b580.rom";
+  const ssize_t n = readlink("/proc/self/exe", path, sizeof path - sizeof name);
+  char *end = n > 0 ? memrchr(path, '/', (size_t)n) : NULL;
+  if (end == NULL) return NULL;
+  strcpy(end + 1, name);
+  return access(path, R_OK) == 0 ? path : NULL;
+}
+
 static _Noreturn void usage(int e) {
   fprintf(e == 0 ? stdout : stderr,
           "usage: b580 [OPTION]... SOCKET\n"
           "An Intel Arc B580 for QEMU. Start it, then QEMU with\n"
           "  -object memory-backend-memfd,id=ram,size=4G,share=on -machine q35,memory-backend=ram\n"
           "  -device '{\"driver\":\"vfio-user-pci\",\"socket\":{\"type\":\"unix\",\"path\":\"SOCKET\"}}'\n\n"
-          "  --rom FILE          the option ROM\n"
+          "  --rom FILE          the option ROM (rom/b580.rom beside this program, if make rom has made it; none: without one)\n"
           "  --window            shows the monitor in a window\n"
           "  --picture FILE      writes what the monitor shows there in the end, and at SIGUSR1\n"
           "  --fatal KIND        stops the card at the first that's said of a kind: wrong, danger, unknown\n"
@@ -78,6 +89,8 @@ int main(int n, char **args) {
     }
   if (optind != n - 1) usage(2);
   c->o.socket = args[optind];
+  if (c->o.rom == NULL) c->o.rom = own_rom();
+  else if (strcmp(c->o.rom, "none") == 0) c->o.rom = NULL;
 
   card_new(c);
   const int e = vfu_listen(c, c->o.socket);

@@ -100,7 +100,9 @@ void whole_new(struct card *c) {
   reg(c, 0x100178, "DEV_ERR_STAT_NONFATAL", 0x00010000, ONES)->write = error_write;
   reg(c, 0x10017c, "DEV_ERR_STAT_CORRECTABLE", 0, ONES)->write = error_write;
 
-  reg(c, 0x102040, "PRIMARY_SPI_TRIGGER", 0, 0)->read = flash_read;
+  r = reg(c, 0x102040, "PRIMARY_SPI_TRIGGER", 0, 0);
+  r->read = flash_read;
+  r->danger = "that writes to the card's flash, where its firmware is, and a real one may never start again";
   reg(c, 0x102080, "PRIMARY_SPI_ADDRESS", 0, ONES);
   reg(c, 0x102084, "PRIMARY_SPI_REGIONID", 0, ONES);
   reg(c, 0x102090, "SPI_STATIC_REGIONS", 0, 0);

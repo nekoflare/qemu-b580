@@ -15,5 +15,13 @@ qemu-system-x86_64 -enable-kvm -machine q35,memory-backend=ram -m 4G \
   -device '{"driver":"vfio-user-pci","socket":{"type":"unix","path":"/tmp/b580.sock"}}' ...
 ```
 
+`make rom` makes `rom/b580.rom`, the card's option ROM, of our own: a UEFI driver, so
+that with `-vga none` the firmware, the boot menu and what's booted are on the
+card's monitor, and a VBT, which tells display drivers how the outputs are
+wired. The card has it from then on (or `--rom FILE`; `--rom none`). It takes
+Clang and LLVM's lld-link. `rom/arc.c` is a short example of finding out what
+the display does and of setting another mode. There's nothing for BIOS boots:
+Intel wants UEFI for the real cards, too.
+
 It's being written. What's there so far: the card on the bus, its video memory,
 the table of registers.

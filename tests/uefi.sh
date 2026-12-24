@@ -1,0 +1,41 @@
+#!/bin/bash
+# uefi.sh NAME SECONDS [IMAGE [KEYS [QEMU...]]]: a machine with UEFI whose only screen is the card, by its option ROM (make rom).
+# It boots IMAGE, a disk's or a USB stick's (-: none, which ends in the firmware's menu), of which a copy is used. KEYS are pressed
+# after 14 s, one after another ("down down ret"). What the monitor shows is in tmp/NAME-SECONDS.png, every 5 s; what the card
+# said in tmp/NAME-card.txt, the guest's serial port in tmp/NAME-serial.txt. The environment may have CARD_OPTIONS, and OVMF:
+# the folder with the firmware.
+cd "$(dirname "$0")/.." || exit 1
+[ $# -ge 2 ] || { sed -n '2,/^cd /s/^# //p' "$0"; exit 2; }
+VM=~/.cache/jsos-staged/tools/vm.sh
+[ "$IN_VM" ] || [ ! -x "$VM" ] || IN_VM=1 exec "$VM" "$PWD/tests/uefi.sh" "$@"
+N=$1 S=$2 IMAGE=${3:--} KEYS=$4; shift $(($# < 4 ? $# : 4)); mkdir -p tmp
+[ -e rom/b580.rom ] || make -s rom || exit 1
+OVMF=${OVMF:-$HOME/Desktop/Projects/JSOS/edk2-ovmf-bins}
+cp "$OVMF/ovmf-vars-x86_64.fd" "tmp/$N-vars.fd" || exit 1
+rm -f "tmp/$N.sock" "tmp/$N"-[0-9]*.png
+DISK=()
+if [ "$IMAGE" != - ]; then
+  cp --reflink=auto "$IMAGE" "tmp/$N.img" || exit 1
+  DISK=(-drive "if=none,id=stick,format=raw,file=tmp/$N.img" -device usb-storage,bus=x.0,drive=stick,bootindex=0)
+fi
+./b580 --verbose --picture "tmp/$N-monitor.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
+trap 'kill $CARD 2>/dev/null' EXIT
+for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
+
+# What's typed at QEMU's monitor.
+{
+  pressed=
+  for ((t = 5; t <= S; t += 5)); do
+    sleep 5; kill -USR1 $CARD; sleep 0.3
+    [ ! -e "tmp/$N-monitor.ppm" ] || magick "tmp/$N-monitor.ppm" "tmp/$N-$t.png" >&2
+    [ $t -lt 14 ] || [ "$pressed" ] || { pressed=1; for k in $KEYS; do echo "sendkey $k"; sleep 0.4; done; }
+  done
+  echo system_powerdown; sleep "${LATER:-1}"; echo quit
+} | timeout $((S + 60)) qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp 2 -m 8G -nodefaults -no-reboot \
+  -display none -audio none -vga none -serial "file:tmp/$N-serial.txt" -monitor stdio \
+  -object memory-backend-memfd,id=ram,size=8G,share=on -device pcie-root-port,id=port1,chassis=1 \
+  -device "{\"driver\":\"vfio-user-pci\",\"bus\":\"port1\",\"socket\":{\"type\":\"unix\",\"path\":\"$PWD/tmp/$N.sock\"}}" \
+  -drive "if=pflash,unit=0,format=raw,readonly=on,file=$OVMF/ovmf-code-x86_64.fd" -drive "if=pflash,unit=1,format=raw,file=tmp/$N-vars.fd" \
+  -device qemu-xhci,id=x "${DISK[@]}" -device usb-kbd,bus=x.0 -device usb-tablet,bus=x.0 "$@" > "tmp/$N-qemu.txt" 2>&1
+kill $CARD 2>/dev/null; wait $CARD; trap - EXIT
+grep -a "qemu-system" "tmp/$N-qemu.txt"; grep "said in all" "tmp/$N-card.txt"; ls "tmp/$N"-[0-9]*.png 2>/dev/null

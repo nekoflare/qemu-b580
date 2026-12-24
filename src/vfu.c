@@ -51,7 +51,8 @@ struct header {
   u16 id, command;
   u32 size, flags, error;
 };
-enum { MOST = 1 << 20, FDS = 8, ROOM = sizeof(struct header) + 64 + MOST };
+/** MOST: the data of a message. QEMU reads the option ROM, all 2 MiB of it, by one. */
+enum { MOST = 2 << 20, FDS = 8, ROOM = sizeof(struct header) + 64 + MOST };
 struct vfu {
   int listening, client;
   /** The MSI's eventfd: -1 if the guest has none. */
