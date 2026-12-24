@@ -235,6 +235,10 @@ static struct step *make_step(struct card *c, struct thread *t, struct code_page
         s->run = in_halves;
       }
     }
+  if (i->form == FORM_SEND) {
+    s->send = eu_send;
+    eu_memory_ready(s, t->grfs);
+  }
   p->steps[slot] = s;
   return s;
 }
@@ -625,6 +629,15 @@ static bool send(struct run *r, struct step *s, u32 mask) {
   return good;
 }
 
+bool eu_send(struct card *c, struct thread *t, struct step *s, u32 mask) {
+  // (Units reckon with floats as C has them.)
+  const u32 was = eu_enter(CR_KEEP_F, false);
+  struct run r = {.c = c, .t = t};
+  const bool good = send(&r, s, mask);
+  eu_leave(was);
+  return good;
+}
+
 // ------------------------------------------------------------------ running
 
 /** One that isn't arithmetic, or of registers that change by themselves. What comes of it: RUNS, if it goes on. */
@@ -642,9 +655,12 @@ static enum ran special(struct run *r, struct step *s, u32 mask) {
       t->ip += i->bytes;
       return RUNS;
     }
-    eu_leave(r->floats);
-    const bool good = send(r, s, mask);
-    r->floats = eu_enter(t->cr0, false);
+    bool good;
+    if (r->close) {
+      eu_leave(r->floats);
+      good = send(r, s, mask);
+      r->floats = eu_enter(t->cr0, false);
+    } else good = s->send(r->c, t, s, mask);
     if (!good) return STUCK;
     if (i->ends) {
       if (r->waiting != 0)
@@ -749,7 +765,7 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most) {
   if (t->ended) return ENDED;
   if (t->job == NULL) bug("a thread without a job");
   free_old(own());
-  eu_memory_forget();
+  eu_memory_for(c, &t->job->space, looks);
   struct run r = {.c = c, .t = t};
   struct step *s;
   if (!t->begun) {
