@@ -300,6 +300,8 @@ struct step {
   u8 rows;
   /** kernel can write where the result goes, if all lanes run. */
   bool direct;
+  /** There's no kernel, but it's half of a multiplication of 32 bits by 32: a mul to the accumulator, or the macl (or mach) after it. */
+  bool wide;
   /** eu_closely.c's, from when a thread that's looked at closely first came here. */
   struct facts *facts;
 };

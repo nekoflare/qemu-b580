@@ -89,7 +89,7 @@ static bool plan_result(struct plan *p) {
 static bool plan_wide(struct plan *p, u32 grfs) {
   struct step *const s = p->s;
   const struct inst *const i = &s->i;
-  if (i->op != OP_MUL && i->op != OP_MACL && i->op != OP_MACH) return false;
+  if (!s->wide) return false;
   if (i->lanes != 16 && i->lanes != 8) return false;
   if (i->saturate || i->cond != C_NONE || i->predicate != P_NONE || i->first % 16 != 0 || i->dst.indirect || s->half != NULL) return false;
   p->sort = WIDE;
@@ -104,20 +104,15 @@ static bool plan_wide(struct plan *p, u32 grfs) {
     p->to = H_CHUNKS;
     p->to_at = (u16)at;
   }
-  // (What eu_fast() would have found out of the sources.)
   for (u32 k = 0; k < 2; k++) {
     const struct operand *const o = &i->src[k];
+    const struct input *const in = &s->src[k];
     const u32 size = type_size(o->type);
-    if (o->indirect || o->negate || o->abs || o->file != GRF || o->vstride == VXH || o->width == 0 || type_float(o->type)) return false;
+    if (o->file != GRF || in->where != NULL || in->all != NULL) return false;
     if (k == 0 || i->op != OP_MUL ? size != 4 : o->type != UW) return false;
     if (k == 1 && size == 4 && type_signed(o->type) != type_signed(i->src[0].type)) return false;
-    const bool one = o->vstride == 0 && o->hstride == 0;
-    const u32 stride = (o->width == 1 ? o->vstride : o->hstride) * size;
-    if (!one && (stride != 4 || (o->width != 1 && o->vstride != o->width * o->hstride))) return false;
-    const i32 at = eu_place(o, grfs, &end);
-    if (at < 0 || at % (i32)size != 0 || (!one && (at & ~3) % CHUNK != 0) || (at & ~3) + (one ? 4 : i->lanes * 4) > end) return false;
-    s->src[k] = (struct input){.at = (u16)at, .stride = one ? 0 : 4};
-    p->from[k] = one ? H_ONE : size == 4 ? H_CHUNKS : H_PART;
+    if (in->stride != 0 && (in->stride != 4 || (in->at & ~3u) % CHUNK != 0)) return false;
+    p->from[k] = in->stride == 0 ? H_ONE : size == 4 ? H_CHUNKS : H_PART;
   }
   p->groups = i->lanes / 8;
   return true;
