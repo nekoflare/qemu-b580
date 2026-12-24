@@ -177,6 +177,9 @@ static bool side_right(struct card *c, struct engine_state *e, const struct surf
   return true;
 }
 static u64 element_at(const struct side *p, u32 x, u32 y) {
+  // One of type 1D may have rows all the same: Linux's fills leave all that's said of the surface at 0, the type too.
+  if (p->s.type == TYPE_1D && p->s.tile == LINEAR)
+    return surface_at(&p->s, p->x + x, 0, p->layer, p->level, 0, 0) + (u64)(p->y + y) * p->s.pitch;
   return surface_at(&p->s, p->x + x, p->y + y, p->layer, p->level, 0, 0);
 }
 

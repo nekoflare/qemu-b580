@@ -535,6 +535,14 @@ static void pictures(void) {
   check(none && state[8] == 0x33, "what was filled is still said to be compressed");
   nothing_said();
 
+  // A fill as xe_migrate.c's emit_clear_main_copy() has it, with nothing said of the surface: 4 pages.
+  CODE_AT(&p, 0, 0x5110000e, 3u << 21 | (PAGE - 1), 0, 4 << 16 | PAGE / 4, AT(0x48000), 0, 0x12345678, 0, 0, 0, 0, 0, 0, 0, 0, END);
+  go(&p);
+  all = true;
+  for (u32 i = 0; i < 4096; i++) all &= data(&p, 0x48000)[i] == 0x12345678;
+  check(all && data(&p, 0x4c000)[0] == 0, "four pages aren't filled");
+  nothing_said();
+
   // Compression's state to memory, and back to elsewhere: 8 bytes for 4 KiB.
   memset(vram(c, VRAM_CCS + p.data / 512, 2048, "the test"), 0x66, 64);
   CODE_AT(&p, 0, 0x52100003 | 7 << 9, AT(0), AT(0x50000), 0x52200003 | 7 << 9, AT(0x50000), AT(0x60000), END);
