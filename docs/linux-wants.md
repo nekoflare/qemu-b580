@@ -96,6 +96,10 @@ the masters' rights are (`+0xc` of that: regions 0 to 11 from bit 8 on, 12 to
   the register's own old value, and that one's bit 31 is set for other reasons.
 - VGACNTRL (`0x41000`) reads 0, which is "VGA is on" (`intel_vga.c`
   `intel_vga_disable`): bit 31 set is off, as the firmware must leave it.
-- `0x64110` is read.
-- `intel_dram_detect` finds 6 channels of memory: a real card has twelve.
-- The TBT PLL is on (`intel_dpll_sanitize_state` switches it off).
+- Read or written besides, and nothing has to come of them: AUX of port B
+  (`0x64110`), DSS_CTL (`0x78000` and `4`, `+ 0x200 * pipe`), `0x650c0`,
+  CMTG (`0x6fa88`, `0x6fa8c`, `+ 0x100`), `0x45250` (pipes' DMC), FBC
+  (`0x43200` to `0x43274`), PSR's interrupts (`0x60814`, `0x60818`,
+  `+ 0x1000 * transcoder`).
+- What's changed in the GGTT under a plane is told for each page: a line for
+  all of them would do.
