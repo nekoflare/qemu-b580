@@ -124,6 +124,8 @@ enum result { DONE, MORE, FAULTED };
 void record_new(struct card *c);
 /** Somebody comes to the page va is in, which is there now: while c->recording is on. may_write: its entry lets it be written. */
 void record_page(struct card *c, const struct space *s, u64 va, const u8 *at, bool may_write, bool write);
+/** Some of the machine's memory is about to go: what was noted of pages may be of it. */
+void record_unmapped(struct card *c);
 
 // ------------------------------------------------------------------- copy.c
 

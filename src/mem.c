@@ -154,6 +154,7 @@ int guest_unmap(struct card *c, u64 iova, u64 size, bool all) {
   int to = from;
   for (; to < m->n && m->pieces[to].iova <= last; to++)
     if (m->pieces[to].iova < iova || m->pieces[to].iova + (m->pieces[to].size - 1) > last) return EINVAL;
+  if (from < to && c->recording) record_unmapped(c);
   for (int i = from; i < to; i++)
     if (m->pieces[i].mapping != NULL) munmap(m->pieces[i].mapping, m->pieces[i].length);
   memmove(m->pieces + from, m->pieces + to, (size_t)(m->n - to) * sizeof *m->pieces);

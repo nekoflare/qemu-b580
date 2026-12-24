@@ -385,7 +385,7 @@ static u8 *lead(struct card *c, const struct space *s, u64 va, u64 n, u64 *left,
   const u64 e = w->entry;
   if (e & 0x200) {
     *left = PAGE - va % PAGE;
-    if (c->recording) record_page(c, s, va, nothing[write], true, false);
+    if (c->recording) record_page(c, s, va, nothing[0] + va % PAGE, true, false);
     return nothing[write] + va % PAGE;
   }
   if (write && !(e & 2)) return NULL;

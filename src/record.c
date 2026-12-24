@@ -218,6 +218,14 @@ void record_look(struct card *c, struct engine_state *e) {
   r->passes = true;
   if (c->o.record != NULL && access(c->o.record, W_OK | X_OK) == 0) begin(c, e, r);
 }
+void record_unmapped(struct card *c) {
+  for (int e = 0; e < ENGINES && c->recording; e++) {
+    struct recording *r = &c->recorder->all[e];
+    if (!r->on) continue;
+    fprintf(stderr, "memory of the machine's went while a batch was being recorded, which isn't written\n");
+    forget(c, r);
+  }
+}
 void record_leave(struct card *c, struct engine_state *e) {
   struct recording *r = &c->recorder->all[e->id];
   r->passes = false;
