@@ -62,6 +62,7 @@ void engine_say(struct card *c, struct engine_state *e, enum kind kind, const ch
   put_where(where, sizeof where, e);
   put_before(before, sizeof before, e);
   say(c, kind, "%s: %s %s%s", e->info->name, where, what, kind == WRONG ? before : "");
+  explain(c, fmt);
 }
 
 /** It stands where it is, its registers with it, until GuC resets it. */
@@ -86,6 +87,7 @@ enum result engine_bad(struct card *c, struct engine_state *e, const char *fmt, 
   vsnprintf(what, sizeof what, fmt, args);
   va_end(args);
   engine_say(c, e, WRONG, "%s: the engine hangs there", what);
+  explain(c, fmt);
   // RING_EIR's bit 0, and GT_CS_MASTER_ERROR_INTERRUPT.
   own_set(c, e, 0xb0, own(c, e, 0xb0) | 1);
   own_set(c, e, 0xb8, 1);

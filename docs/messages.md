@@ -257,6 +257,110 @@ is the table of what an index means. It's empty after a reset. Linux writes 28
 entries, and two for page tables and PCIe's translations: xe_pat.c,
 xe2_pat_table.
 
+## Contexts, rings and batches
+
+**... : it isn't loaded ...**
+
+A context is a page of status, and then the engine's registers as words:
+MI_LOAD_REGISTER_IMM, and pairs of a register and its value, each at a place
+that never changes. An engine loads what's there without asking. A driver
+makes the first ones by a table of the places: Linux's set_offsets() and
+xe2_rcs_offsets, xe2_xcs_offsets in xe_lrc.c. The values it fills in itself
+are CTX_... in xe_lrc_layout.h.
+
+**... and it was never saved ...**
+
+RING_CONTEXT_CONTROL, the first register of a context, says by bit 0 that
+there's nothing to restore yet but the ring and the address space. A context
+that was made of zeroes needs it: 00090009. One made of another's saved image
+doesn't, and goes without. Linux: xe_lrc_init(), empty_lrc_data(), and
+xe_gt_record_default_lrcs(), which has that image made.
+
+**... it's in units of 8 bytes, and the lower bits are lost ...**
+
+The ring's tail moves by two words at a time. Jobs with an odd number of words
+have an MI_NOOP put after them. Linux: __xe_lrc_write_ring(), and the BUG_ONs
+of xe_ring_ops.c.
+
+**... and isn't there any more: its memory was given back ...**
+
+An engine writes a context back when it lets go of it, which is after its last
+job has said it's finished. GuC tells when it's done with one
+(SCHED_CONTEXT_MODE_DONE, DEREGISTER_CONTEXT_DONE), and only then its memory,
+and its place in the GGTT, are free. On the real card whoever has the memory
+next finds registers in it. Linux: __guc_exec_queue_destroy_async().
+
+**... has nothingN: the context is done for ...**
+
+The address has no entry in the page tables, or one that can't be written to.
+The engine stops at the command, GuC takes the context off and tells the
+driver (a CAT error, or a page fault). Mostly a buffer was freed, or never
+bound, or the TLB still has what was there before. Bits 63:48 of an address
+have to be as bit 47.
+
+**... is by the GGTT, which a program's batch may not reach ...**
+
+A batch that's started with bit 8 of MI_BATCH_BUFFER_START runs as a
+program's: by its own address space, and without what only the kernel may. A
+command in it that asks for the GGTT (bit 22) is passed over by the card,
+which says nothing.
+
+**... (the kernel lets it by RING_FORCE_TO_NONPRIV) ...**
+
+A program's batch may use its context's own registers, and those the kernel
+has put into the engine's twelve RING_FORCE_TO_NONPRIV (base + 4d0). Writes to
+others are dropped, and the card says nothing. GuC loses these twelve when it
+resets an engine, unless they're in its list of registers to save. Linux:
+xe_reg_whitelist.c, guc_mmio_regset_write().
+
+**... the engine hangs there ...**
+
+The command streamer met what it can't carry out. The real one doesn't say so:
+it stands still, or goes on with the words after it as if they were commands.
+After a while GuC stops the context, and the driver sees a job that never
+ends. RING_ACTHD (base + 74) says where.
+
+**... is where it's stopped by force ...**
+
+GuC wanted the context off the engine, waited (the preemption timeout, 640 ms
+with Linux), and then reset the engine: this is where it was. An engine only
+lets go of a context between commands of certain kinds: MI_ARB_CHECK, a
+semaphore that waits, draws, copies, or in the ring, and not while
+MI_ARB_ON_OFF has it off. A semaphore waits for a number that nobody has
+written, and a loop has no way out.
+
+**... was written by the batch it's in, just before ...**
+
+The engine reads commands ahead, so what a batch writes into itself may come
+too late. Mesa waits for the write by a PIPE_CONTROL with a stall, and has as
+many MI_NOOPs follow as are read ahead (mi_builder.h, mi_self_mod_barrier()).
+Reading ahead can be switched off, too: MI_ARB_CHECK's bit 8 says that its bit
+0 counts, and that one does it.
+
+**... and the memory after it isn't mapped as far as the engine reads on ...**
+
+Reading ahead goes on past MI_BATCH_BUFFER_END, and faults if there's no page.
+So batches don't end right before the end of what's mapped: Linux leaves 512
+bytes, or 1024 on render and compute engines (xe_bb.c, bb_prefetch()).
+
+**... that need a 3D pipeline, and a compute engine has none ...**
+
+Some of PIPE_CONTROL's flags are only for rcs0. On ccs0 and ccs1 they have to
+be left out. Linux: PIPE_CONTROL_3D_ENGINE_FLAGS in xe_ring_ops.c.
+
+**... empties the TLBs without a post-sync write ...**
+
+MI_FLUSH_DW looks at its bit 18 only if it has something to write afterwards
+(bits 15:14). Linux: emit_flush_invalidate() has MI_INVALIDATE_TLB always with
+MI_FLUSH_DW_OP_STOREDW.
+
+**... the compression's state of N, which isn't in video memory ...**
+
+Only video memory has room for what says how it's compressed. For the
+machine's memory XY_CTRL_SURF_COPY_BLT has these bytes in a buffer of their
+own, "direct" (bit 21 for the source, 20 for the target). Linux:
+emit_copy_ccs() in xe_migrate.c.
+
 ## Interrupts
 
 **... and nobody asked IIR_REG_SELECTOR ...**
