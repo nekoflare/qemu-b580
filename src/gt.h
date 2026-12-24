@@ -1,0 +1,37 @@
+// What gt.c, irq.c, whole.c, regs.c and mem.c share, and nobody else needs.
+#pragma once
+#include "parts.h"
+
+/** The media GT's registers are where the main one's are, and so much further. */
+#define MEDIA_GT 0x380000u
+/** 0, 1: the main or the media GT's; -1: neither's. */
+static inline int gt_of(u32 at) {
+  if (at < 0x40000 || (at >= 0x3e0000 && at < 0x3f0000)) return 0;
+  return (at >= MEDIA_GT && at < MEDIA_GT + 0x40000) || (at >= 0x1c0000 && at < 0x1e0000) ? 1 : -1;
+}
+
+/** Whether the driver has the domain awake: if not, what it does there may go wrong, even if the domain happens not to sleep (awake()). */
+bool gt_held(struct card *c, enum domain d);
+const char *domain_name(enum domain d);
+/** Whether GuC runs: it steers and goes to sleep by itself then. */
+bool gt_guc_runs(struct card *c);
+
+/** Where accesses to registers with copies go. */
+struct steered {
+  bool all;
+  u32 group, instance;
+};
+/** As the selector has it now; it's said if nobody has the semaphore. */
+struct steered gt_steered(struct card *c, const struct reg *r, const char *how);
+bool gt_copy_there(enum steering by, u32 group, u32 instance);
+
+/** All registers of a GT that a write changes, but those that `keeps` says. */
+void regs_reset_of(struct card *c, int gt);
+void gt_ring_new(struct card *c);
+/** An error's register changed. */
+void irq_errors(struct card *c);
+
+/** Entries of the GGTT the CPU wrote are where the card sees them (GMD_ID was written, VF_CAP_REG read or written). */
+void ggtt_drained(struct card *c, bool by_gmd_id);
+/** Video memory all zeroes. */
+void vram_wipe(struct card *c);

@@ -80,8 +80,8 @@ i64 timers_run(struct card *c);
 
 // ------------------------------------------------------------------ regs.c
 
-/** Forcewake's domains: a register of one that sleeps reads 0, and isn't written. */
-enum domain { ALWAYS, GT, RENDER, MEDIA, DOMAINS };
+/** Forcewake's domains: a register of one that sleeps reads 0, and isn't written. From MEDIA on they're the media GT's. */
+enum domain { ALWAYS, GT, RENDER, MEDIA, VDBOX0, VDBOX2, VEBOX0, VEBOX1, GSC, DOMAINS };
 /** Which copies of a register there are, of which the steering chooses one. */
 enum steering { UNSTEERED, BY_BANK, BY_NODE, BY_CORE, BY_ONE };
 
@@ -97,6 +97,8 @@ struct reg {
   enum steering steering;
   /** The upper 16 bits of a write say which of the lower 16 it changes. */
   bool masked;
+  /** GDRST leaves it as it is. */
+  bool keeps;
   /** Writing it is known to do harm: why. */
   const char *danger;
   /** What it reads as; NULL: its value. Reading may do something. */

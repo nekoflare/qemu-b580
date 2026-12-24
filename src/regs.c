@@ -2,7 +2,7 @@
 // defines it (reg()), and says what happens when it's read or written. Here
 // is what goes for all of them: forcewake, steering, masked writes, and what's
 // said when nobody has one.
-#include "b580.h"
+#include "gt.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,6 +24,10 @@ static const struct {
     {BY_ONE, 0x4000, 0x4aff},  {BY_ONE, 0x8700, 0x887f},    {BY_ONE, 0xc800, 0xcfff},
     {BY_ONE, 0xdd00, 0xddff},  {BY_ONE, 0xe900, 0xe97f},    {BY_ONE, 0xf000, 0xffff},
     {BY_ONE, 0x13400, 0x135ff},
+    // The media GT's.
+    {BY_ONE, 0x388160, 0x38817f}, {BY_ONE, 0x389480, 0x3894cf}, {BY_ONE, 0x384000, 0x3847df},
+    {BY_ONE, 0x384900, 0x384aff}, {BY_ONE, 0x389560, 0x3895ff}, {BY_ONE, 0x38b600, 0x38b8ff},
+    {BY_ONE, 0x38c800, 0x38d07f}, {BY_ONE, 0x38f000, 0x38f0ff}, {BY_ONE, 0x393c00, 0x393c7f},
 };
 static enum steering steering_of(u32 at) {
   for (u32 i = 0; i < COUNT(STEERED); i++)
@@ -31,20 +35,27 @@ static enum steering steering_of(u32 at) {
   return UNSTEERED;
 }
 
-/** (Which offsets are render's is as far as Linux's xe says it; the rest of the ranges are i915's for Meteor Lake: a guess.) */
+/** Which domain a register is in. (Linux's xe doesn't say; its files know a few. The ranges are i915's for Meteor Lake's GTs: a guess for this one.) */
 static enum domain domain_of(u32 at) {
+  static const u32 always[][2] = {
+      {0x0, 0xb00}, {0xc00, 0x1000}, {0x8180, 0x8200}, {0x9560, 0x9680}, {0xd000, 0xd800}, {0x10000, 0x13000},
+  };
   static const u32 render[][2] = {
       {0x2000, 0x2700}, {0x3000, 0x4000}, {0x5200, 0x8000},   {0x8140, 0x8180}, {0x94d0, 0x9560},
       {0xd800, 0xd880}, {0xdc00, 0xdd00}, {0xde80, 0xe900},   {0x14800, 0x1e000},
   };
-  if (at >= 0x3e0000 && at < 0x3f0000) return GT;
-  if (at >= 0x380000 && at < 0x3e0000) return ALWAYS;
-  if (at >= 0x40000) return ALWAYS;
+  const int gt = gt_of(at);
+  if (gt < 0) return ALWAYS;
+  if (at >= 0x1c0000 && at < 0x1e0000)
+    return at < 0x1c8000 ? VDBOX0 : at < 0x1d0000 ? VEBOX0 : at < 0x1d8000 ? VDBOX2 : VEBOX1;
+  if (gt == 1) at -= MEDIA_GT;
+  for (u32 i = 0; i < COUNT(always); i++)
+    if (at >= always[i][0] && at < always[i][1]) return ALWAYS;
+  if (gt == 1) return MEDIA;
   for (u32 i = 0; i < COUNT(render); i++)
     if (at >= render[i][0] && at < render[i][1]) return RENDER;
   return GT;
 }
-static bool of_gt(u32 at) { return at < 0x40000 || (at >= 0x3e0000 && at < 0x3f0000); }
 
 void regs_new(struct card *c) { c->regs = calloc(1, sizeof *c->regs); }
 
@@ -53,7 +64,7 @@ struct reg *reg(struct card *c, u32 at, const char *name, u32 value, u32 bits) {
   if (c->regs->at[at / 4] != NULL) bug("%x is there twice: %s and %s", at, c->regs->at[at / 4]->name, name);
   struct reg *r = calloc(1, sizeof *r);
   *r = (struct reg){.at = at, .name = name, .value = value, .reset = value, .bits = bits,
-                    .domain = domain_of(at), .steering = of_gt(at) ? steering_of(at) : UNSTEERED};
+                    .domain = domain_of(at), .steering = steering_of(at)};
   return c->regs->at[at / 4] = r;
 }
 struct reg *reg_find(struct card *c, u32 at) {
@@ -64,19 +75,24 @@ static struct reg *there(struct card *c, u32 at) {
   if (r == NULL) bug("no register at %x", at);
   return r;
 }
-u32 peek(struct card *c, u32 at) { return there(c, at)->value; }
+// (Where a steered one's copies differ, the first is meant: it's always there.)
+u32 peek(struct card *c, u32 at) {
+  struct reg *r = there(c, at);
+  return r->copies != NULL ? r->copies[0] : r->value;
+}
 void poke(struct card *c, u32 at, u32 v) {
   struct reg *r = there(c, at);
   r->value = v;
   free(r->copies);
   r->copies = NULL;
 }
-void regs_reset_gt(struct card *c) {
+void regs_reset_of(struct card *c, int gt) {
   for (u32 i = 0; i < SPACE / 4; i++) {
     struct reg *r = c->regs->at[i];
-    if (r != NULL && of_gt(r->at) && r->bits != 0) poke(c, r->at, r->reset);
+    if (r != NULL && gt_of(r->at) == gt && r->bits != 0 && !r->keeps) poke(c, r->at, r->reset);
   }
 }
+void regs_reset_gt(struct card *c) { regs_reset_of(c, 0); }
 
 void regs_reset(struct card *c) {
   for (u32 i = 0; i < SPACE / 4; i++)
@@ -84,10 +100,61 @@ void regs_reset(struct card *c) {
 }
 
 static bool reachable(struct card *c, struct reg *r, const char *how) {
-  if (r->domain == ALWAYS || awake(c, r->domain)) return true;
-  say(c, WRONG, "%s (%x) is %s while its forcewake domain (%s) may sleep", r->name, r->at, how,
-      r->domain == RENDER ? "render" : r->domain == GT ? "GT" : "media");
-  return false;
+  if (gt_held(c, r->domain)) return true;
+  const bool there_ = awake(c, r->domain);
+  say(c, WRONG, "%s (%x) is %s without its forcewake domain (%s): it may sleep, and then reads as 0 and takes no writes%s", r->name,
+      r->at, how, domain_name(r->domain), there_ ? "" : ", as now");
+  return there_;
+}
+
+/** Copies of a steered register, for once they differ. */
+enum { COPIES = 32 * 16 };
+static u32 steered_read(struct card *c, struct reg *r) {
+  const struct steered to = gt_steered(c, r, "read");
+  if (!gt_copy_there(r->steering, to.group, to.instance)) {
+    say(c, WRONG, "%s (%x) is read of group %u, instance %u, which this card hasn't (its fuses say which there are): it's 0", r->name,
+        r->at, to.group, to.instance);
+    return 0;
+  }
+  return r->copies != NULL ? r->copies[to.group * 16 + to.instance] : r->value;
+}
+/** What a write makes of `old`. */
+static u32 merged(const struct reg *r, u32 old, u32 v) {
+  const u32 changed = r->masked ? r->bits & (v >> 16) : r->bits;
+  return (old & ~changed) | (v & changed);
+}
+static void steered_write(struct card *c, struct reg *r, u32 v) {
+  const struct steered to = gt_steered(c, r, "written");
+  if (!to.all && !gt_copy_there(r->steering, to.group, to.instance))
+    return say(c, WRONG, "%s (%x) is written of group %u, instance %u, which this card hasn't: nothing changes", r->name, r->at, to.group,
+               to.instance);
+  if (to.all && r->copies == NULL) {
+    const u32 old = r->value, now = merged(r, old, v);
+    r->value = r->write != NULL ? r->write(c, r, now, old) : now;
+    return;
+  }
+  if (r->copies == NULL) {
+    if (r->steering == BY_ONE) {
+      const u32 old = r->value, now = merged(r, old, v);
+      r->value = r->write != NULL ? r->write(c, r, now, old) : now;
+      return;
+    }
+    r->copies = malloc(COPIES * sizeof *r->copies);
+    if (r->copies == NULL) bug("no memory");
+    for (u32 i = 0; i < COPIES; i++) r->copies[i] = r->value;
+  }
+  const u32 at = to.group * 16 + to.instance;
+  bool same = true;
+  for (u32 i = 0; i < COPIES; i++) {
+    if (to.all || i == at) {
+      const u32 old = r->copies[i], now = merged(r, old, v);
+      r->copies[i] = r->write != NULL && i == (to.all ? 0 : at) ? r->write(c, r, now, old) : now;
+      // (write() may have reset the lot.)
+      if (r->copies == NULL) return;
+    }
+    if (r->copies[i] != r->copies[0]) same = false;
+  }
+  if (same) poke(c, r->at, r->copies[0]);
 }
 
 u32 mmio_read(struct card *c, u32 at) {
@@ -98,6 +165,10 @@ u32 mmio_read(struct card *c, u32 at) {
     return 0;
   }
   if (!reachable(c, r, "read")) return 0;
+  if (r->steering != UNSTEERED) {
+    const u32 v = steered_read(c, r);
+    return r->read != NULL ? r->read(c, r) : v;
+  }
   return r->read != NULL ? r->read(c, r) : r->value;
 }
 void mmio_write(struct card *c, u32 at, u32 v) {
@@ -110,14 +181,9 @@ void mmio_write(struct card *c, u32 at, u32 v) {
   if (!reachable(c, r, "written")) return;
   if (r->bits == 0)
     return say(c, NOTE, "%x is written to %s (%x), which can only be read", v, r->name, at);
-  u32 changed = r->bits;
-  if (r->masked) {
-    if (v >> 16 == 0)
-      say(c, WRONG, "%x is written to %s (%x): its upper 16 bits say which of the lower ones change, so none does",
-          v, r->name, at);
-    changed &= v >> 16;
-  }
-  const u32 old = r->value;
-  const u32 now = (old & ~changed) | (v & changed);
+  if (r->masked && v >> 16 == 0)
+    say(c, WRONG, "%x is written to %s (%x): its upper 16 bits say which of the lower ones change, so none does", v, r->name, at);
+  if (r->steering != UNSTEERED) return steered_write(c, r, v);
+  const u32 old = r->value, now = merged(r, old, v);
   r->value = r->write != NULL ? r->write(c, r, now, old) : now;
 }

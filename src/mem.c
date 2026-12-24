@@ -2,7 +2,7 @@
 // used takes any of the host's), the guest's, and the two kinds of tables
 // that lead there, the GGTT and the address spaces of contexts.
 #define _GNU_SOURCE
-#include "b580.h"
+#include "gt.h"
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -201,3 +201,7 @@ bool space_read(struct card *c, const struct space *s, u64 va, void *to, u64 n, 
 bool space_write(struct card *c, const struct space *s, u64 va, const void *from, u64 n, who_t who, u64 *fault) {
   return space_copy(c, s, va, (u8 *)from, n, true, who, fault);
 }
+
+void ggtt_drained(struct card *c, bool by_gmd_id) {}
+void tlb_forget_ggtt(struct card *c) {}
+void tlb_forget(struct card *c, u32 asid, u64 va, u64 size) {}

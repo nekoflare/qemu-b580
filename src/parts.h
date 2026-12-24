@@ -38,7 +38,11 @@ void irq_display(struct card *c, bool pending);
 
 // --------------------------------------------------------------------- gt.c
 
+/** It defines the engines' registers too (RING_...: ENGINE[e].base + offset, gt_ring.c), which whoever runs them reads and sets by peek() and poke(). */
 void gt_new(struct card *c);
+void gt_reset(struct card *c);
+/** What RING_TIMESTAMP says: 19.2 MHz, 64 bits. */
+u64 gt_ticks(struct card *c);
 /** The TLBs forget: the GGTT's; an address space's (asid; ONES: all of them) from va on. */
 void tlb_forget_ggtt(struct card *c);
 void tlb_forget(struct card *c, u32 asid, u64 va, u64 size);

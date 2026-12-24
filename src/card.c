@@ -31,6 +31,7 @@ void card_reset(struct card *c) {
   engines_reset(c);
   render_reset(c);
   regs_reset(c);
+  gt_reset(c);
   irq_reset(c);
   guc_reset(c, true);
   display_reset(c);
