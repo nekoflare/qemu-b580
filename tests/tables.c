@@ -90,6 +90,8 @@ static void spaces(void) {
   check(fault == va + 0x123458, "the fault is at %llx", (unsigned long long)fault);
   check(space_read(c, &s, va + (1 << 21) + 0x123458, &v, 4, "rcs0", &fault) && v == 0x5555, "2 MiB: %x", v);
   check(space_read(c, &s, va + 0x2000, &v, 4, "rcs0", &fault) && v == 0, "a null page has %x", v);
+  u64 left;
+  check(((uintptr_t)space_at(c, &s, va + 0x2000, &left, NULL, true, "rcs0") & 63) == 0, "what a null page has isn't aligned as a page");
   check(!space_write(c, &s, va + 0x1000, &v, 4, "rcs0", &fault) && fault == va + 0x1000, "a page that's only read is written");
   check(!said("TLB"), "a TLB is wrong");
 

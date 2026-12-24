@@ -376,8 +376,8 @@ static struct way *way(struct card *c, const struct space *s, u64 va, who_t who)
 
 /** n: how much there is to do; 0: not known. */
 static u8 *lead(struct card *c, const struct space *s, u64 va, u64 n, u64 *left, u32 *pat, bool write, who_t who) {
-  // (A null page's: what's read there is 0, whatever somebody wrote, which is lost.)
-  static _Thread_local u8 nothing[2][PAGE];
+  // (A null page's: what's read there is 0, whatever somebody wrote, which is lost. As aligned as whoever fills whole pages relies on.)
+  static _Thread_local _Alignas(64) u8 nothing[2][PAGE];
   va = plain(va);
   struct way *w = way(c, s, va, who);
   if (w == NULL) return NULL;
