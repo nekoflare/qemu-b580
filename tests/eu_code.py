@@ -3,7 +3,7 @@
 
   GENTOOL=.../src/intel/compiler/gen/gentool tests/eu_code.py
 
-GENTOOL is Mesa's assembler. A shader with .iga in it (for what Mesa never makes: calls) is for Intel's own, iga64.
+(Or those in another file of that kind, if it's named.) GENTOOL is Mesa's assembler. A shader with .iga in it (for what Mesa never makes: calls) is for Intel's own, iga64.
 """
 import os
 import re
@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eu_code.txt")
+PATH = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "eu_code.txt")
 
 
 def assembled(name, lines, iga):
