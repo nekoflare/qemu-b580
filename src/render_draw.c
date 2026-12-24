@@ -529,16 +529,16 @@ static bool assemble(struct worker *w, struct draw *d, u32 instance) {
       break;
     case QUADS:
       if (n % 4 == 0) {
-        // (Its color is its last vertex's, or its first one's.)
-        good = add(w, d, tri == 0 ? (u32[]){z, a, b} : (u32[]){z, a, c}, 3, tri == 0 ? 0 : 2, false, id, instance) &&
-               add(w, d, tri == 0 ? (u32[]){z, b, c} : (u32[]){a, b, c}, 3, tri == 0 ? 0 : 2, false, id, instance);
+        // (A polygon from its last vertex on, whose color is the whole one's whatever the state says: iris has it so that quads don't follow that.)
+        good = add(w, d, (u32[]){c, z, a}, 3, 0, false, id, instance) && inner(d, 4) && add(w, d, (u32[]){c, a, b}, 3, 0, false, id, instance) &&
+               inner(d, 1);
         id++;
       }
       break;
     case QUAD_STRIP:
       if (n >= 4 && n % 2 == 0) {
-        good = add(w, d, (u32[]){z, a, c}, 3, tri == 0 ? 0 : 2, false, id, instance) &&
-               add(w, d, (u32[]){z, c, b}, 3, tri == 0 ? 0 : 1, false, id, instance);
+        good = add(w, d, (u32[]){c, b, z}, 3, 0, false, id, instance) && inner(d, 4) && add(w, d, (u32[]){c, z, a}, 3, 0, false, id, instance) &&
+               inner(d, 1);
         id++;
       }
       break;
