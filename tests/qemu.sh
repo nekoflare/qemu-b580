@@ -3,8 +3,7 @@
 # a reset in the middle, QEMU killed in the middle and another one started, and the card ended in the middle, which QEMU has to survive.
 # Takes KVM, and some seconds; CARD_OPTIONS are the card's.
 cd "$(dirname "$0")/.." || exit 1; mkdir -p tmp
-VM=~/.cache/jsos-staged/tools/vm.sh
-[ "$IN_VM" ] || [ ! -x "$VM" ] || IN_VM=1 exec "$VM" "$PWD/tests/qemu.sh" "$@"
+[ "$IN_VM" ] || [ ! "$VM_QUEUE" ] || IN_VM=1 exec "$VM_QUEUE" "$PWD/tests/qemu.sh" "$@"
 clang -target i386-none-elf -c -o tmp/qemu-boot.o tests/qemu/boot.S &&
   ld.lld -m elf_i386 --image-base=0 -Ttext=0x7c00 --oformat=binary -o tmp/qemu-boot.bin tmp/qemu-boot.o &&
   truncate -s 1M tmp/qemu-boot.bin || exit 1

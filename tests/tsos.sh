@@ -1,11 +1,11 @@
 #!/bin/bash
-# tsos.sh ENTRY SECONDS NAME: boots TypeScriptOS with the card as its only screen, from that entry of its menu, and presses the
+# IMAGE=FILE tsos.sh ENTRY SECONDS NAME: boots TypeScriptOS (github.com/nekoflare/typescript-os), a disk's image of it, with the card as its only screen, from that entry of its menu, and presses the
 # power button in the end. What the card said is in tmp/NAME-card.txt, the driver's log in tmp/NAME-arc.log, the guest's in
 # tmp/NAME-serial.txt, what the monitor showed in tmp/NAME-SECONDS.png.
 cd "$(dirname "$0")/.." || exit 1; E=$1 S=$2 N=$3
-IMAGE=${IMAGE:-$HOME/.cache/jsos-staged/next-o2/tmp/stick6.img}
+[ -r "$IMAGE" ] && [ "$N" ] || { sed -n '2,/^cd /s/^# //p' "$0"; exit 2; }
 # (The entry is said in the menu's own file, in a copy: keys get lost when the computer has much to do. The FAT partition is at 1 MiB.
-# With a timeout of 0, Limine doesn't find the kernel on a USB stick: "Failed to open executable".)
+# Now and then UEFI or Limine can't read the stick with the card there ("Failed to open executable"), and it isn't known why: again, then.)
 mkdir -p tmp; cp --reflink=auto "$IMAGE" "tmp/$N-from.img"; trap 'rm -f "tmp/$N-from.img"' EXIT
 mtype -i "tmp/$N-from.img@@1M" ::/limine/limine.conf | sed "s/^timeout:.*/timeout: 3\ndefault_entry: $E/" > "tmp/$N-limine.conf"
 grep -q "^default_entry: $E\$" "tmp/$N-limine.conf" || { echo "tsos.sh: $IMAGE's menu has no timeout to put an entry beside"; exit 1; }

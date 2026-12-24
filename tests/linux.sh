@@ -57,9 +57,8 @@ for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
 # Before it powers off, and the display with it, init asks for a picture.
 (until grep -qa 'init: a picture' "tmp/$N-serial.txt" 2>/dev/null; do sleep 0.1; done; kill -USR1 $CARD; sleep 0.5
  cp "tmp/$N-end.ppm" "tmp/$N-monitor.ppm") & WATCH=$!
-VM=~/.cache/jsos-staged/tools/vm.sh; [ -x "$VM" ] || VM=
 # On a port of its own, as cards are; nothing else that could be a screen.
-$VM timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp 2 -m 4G -no-reboot -nodefaults \
+$VM_QUEUE timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp 2 -m 4G -no-reboot -nodefaults \
   -display none -audio none -vga none -serial "file:tmp/$N-serial.txt" \
   -object memory-backend-memfd,id=ram,size=4G,share=on -device pcie-root-port,id=port1,chassis=1 \
   -device "{\"driver\":\"vfio-user-pci\",\"bus\":\"port1\",\"socket\":{\"type\":\"unix\",\"path\":\"$H/tmp/$N.sock\"}}" \

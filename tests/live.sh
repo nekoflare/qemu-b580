@@ -13,15 +13,7 @@ fail() { echo "live.sh: $1" >&2; exit 1; }
 make -s || fail "the card can't be made"
 make -s rom || [ -e rom/b580.rom ] || fail "the option ROM can't be made (it takes lld-link), and without it the monitor stays as it is"
 
-# UEFI's firmware, and where it keeps its settings: distributions have them in many places.
-for pair in "$OVMF/ovmf-code-x86_64.fd ovmf-vars-x86_64.fd" "$OVMF/OVMF_CODE.4m.fd OVMF_VARS.4m.fd" "$OVMF/OVMF_CODE.fd OVMF_VARS.fd" \
-  "$HOME/Desktop/Projects/JSOS/edk2-ovmf-bins/ovmf-code-x86_64.fd ovmf-vars-x86_64.fd" \
-  "/usr/share/edk2/x64/OVMF_CODE.4m.fd OVMF_VARS.4m.fd" "/usr/share/edk2/ovmf/OVMF_CODE.fd OVMF_VARS.fd" \
-  "/usr/share/OVMF/OVMF_CODE_4M.fd OVMF_VARS_4M.fd" "/usr/share/OVMF/OVMF_CODE.fd OVMF_VARS.fd"; do
-  CODE=${pair% *} VARS=${pair% *}; VARS=${VARS%/*}/${pair##* }
-  [ -r "$CODE" ] && [ -r "$VARS" ] && break
-  CODE=
-done
+. tests/ovmf.sh
 [ "$CODE" ] || fail "there's no UEFI firmware (the package edk2-ovmf, or ovmf): say OVMF=FOLDER"
 
 IMAGE=${IMAGE//,/,,}

@@ -6,12 +6,12 @@
 # OVMF: the folder with the firmware, and LATER: how many seconds it has to switch itself off in the end.
 cd "$(dirname "$0")/.." || exit 1
 [ $# -ge 2 ] || { sed -n '2,/^cd /s/^# //p' "$0"; exit 2; }
-VM=~/.cache/jsos-staged/tools/vm.sh
-[ "$IN_VM" ] || [ ! -x "$VM" ] || IN_VM=1 exec "$VM" "$PWD/tests/uefi.sh" "$@"
+# (VM_QUEUE, from the environment, is a command that lets few virtual machines run at once: it's given what to run.)
+[ "$IN_VM" ] || [ ! "$VM_QUEUE" ] || IN_VM=1 exec "$VM_QUEUE" "$PWD/tests/uefi.sh" "$@"
 N=$1 S=$2 IMAGE=${3:--} KEYS=$4; shift $(($# < 4 ? $# : 4)); mkdir -p tmp
 [ -e rom/b580.rom ] || make -s rom || exit 1
-OVMF=${OVMF:-$HOME/Desktop/Projects/JSOS/edk2-ovmf-bins}
-cp "$OVMF/ovmf-vars-x86_64.fd" "tmp/$N-vars.fd" || exit 1
+. tests/ovmf.sh; [ "$CODE" ] || { echo "uefi.sh: there's no UEFI firmware (the package edk2-ovmf, or ovmf): say OVMF=FOLDER"; exit 1; }
+cp "$VARS" "tmp/$N-vars.fd" && chmod u+w "tmp/$N-vars.fd" || exit 1
 rm -f "tmp/$N.sock" "tmp/$N"-[0-9]*.png
 DISK=()
 if [ "$IMAGE" != - ]; then
@@ -38,7 +38,7 @@ for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
   -display none -audio none -vga none -serial "file:tmp/$N-serial.txt" -monitor stdio \
   -object memory-backend-memfd,id=ram,size=8G,share=on -device pcie-root-port,id=port1,chassis=1 \
   -device "{\"driver\":\"vfio-user-pci\",\"bus\":\"port1\",\"socket\":{\"type\":\"unix\",\"path\":\"$PWD/tmp/$N.sock\"}}" \
-  -drive "if=pflash,unit=0,format=raw,readonly=on,file=$OVMF/ovmf-code-x86_64.fd" -drive "if=pflash,unit=1,format=raw,file=tmp/$N-vars.fd" \
+  -drive "if=pflash,unit=0,format=raw,readonly=on,file=$CODE" -drive "if=pflash,unit=1,format=raw,file=tmp/$N-vars.fd" \
   -device qemu-xhci,id=x "${DISK[@]}" -device usb-kbd,bus=x.0 -device usb-tablet,bus=x.0 "$@" > "tmp/$N-qemu.txt" 2>&1
 kill $CARD 2>/dev/null; wait $CARD; trap - EXIT
 grep -a "qemu-system" "tmp/$N-qemu.txt"; grep "said in all" "tmp/$N-card.txt"; ls "tmp/$N"-[0-9]*.png 2>/dev/null
