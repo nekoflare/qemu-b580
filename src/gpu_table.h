@@ -18,12 +18,19 @@ bool gpu_table_want(struct gpu_table *t, const struct space *s, u64 va, bool wri
 /** After the main loop may have done something: if some of the guest's memory is gone since, the GPU has none of it any more, before anything else
  *  is submitted (which would fail). */
 void gpu_table_settle(struct gpu_table *t);
+/**
+ * How the GPU finds n regions of 2 MiB, from the one on that an address is in: struct gpu_bound's `regions`. It's so until gpu_table_ready() or
+ * gpu_table_want() comes again.
+ */
+void gpu_table_list(const struct gpu_table *t, u64 va, u32 n, u64 *to);
 /** Commands that have to come after a dispatch, before it's submitted. */
 void gpu_table_after(struct gpu_table *t);
 /** Once it's done: what's known of pages (what's in the L2, what's compressed) is as if the CPU had written what was written. */
 void gpu_table_written(struct gpu_table *t, who_t who);
 /** Memory may have been written by others, and shaders are to see that: copies aren't good any more until they were compared. */
 void gpu_table_epoch(struct gpu_table *t);
+/** Which one it is: never 0. */
+u64 gpu_table_epoch_is(const struct gpu_table *t);
 /** How long the GPU was at a dispatch: what it has read from where it is may be worth a copy. */
 void gpu_table_spent(struct gpu_table *t, u64 ns);
 /** For tests: all that's read is copied at once. */

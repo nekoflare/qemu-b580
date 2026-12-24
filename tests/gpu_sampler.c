@@ -4,13 +4,25 @@
 // to be the same bit for bit, but for what makes floats of small numbers;
 // what is may differ a little, and the test says how much.
 //
+// Then again, as far as programs do their messages themselves (made for what's
+// bound there: src/gpu_code_sampler.c).
+//
 // By llvmpipe, like tests/gpu.c, or $GPU. $SEED, $CASES: others, and more.
+// $ONLY: one kind of message, by its name. $WITHIN=1: only the second half, 0: the first.
 #include "../src/gpu_run.h"
 #include "gpu/memory.h"
 #include "gpu/stand_in.h"
 #include <math.h>
 #include <stdio.h>
 #include <unistd.h>
+
+/** src/gpu_code.h's, which can't be included along with the renderer's: whoever stops leaves all registers; an invocation is a lane. */
+bool gc_make(const struct gpu_ask *a, struct gpu_made *m, u32 how);
+enum { KEEP_ALL = 1, BY_LANES = 2 };
+/** (Not if the message isn't one that's done there.) */
+static bool translated(const struct gpu_ask *a, struct gpu_made *m) { return a->textures_n != 0 && gc_make(a, m, KEEP_ALL | BY_LANES); }
+/** The second half: messages are done within programs. */
+static bool within;
 
 static int checks, failures;
 #define OK(good, ...)        \
@@ -68,6 +80,8 @@ enum { HEAD = 2, FIRST = 3, ANSWER = 30, GIVEN = 40 };
 struct trial {
   const struct sort *kind;
   bool wide, small, small_back, header, bindless;
+  /** Of 32 or 16, or of 8 that ask as 16 do. */
+  u32 lanes;
   struct shader shader;
   struct surface surface;
   /** Tell it to somebody who has to look into it. */
@@ -214,17 +228,17 @@ static void fill(const struct trial *t, u8 *to, char what, u32 lanes) {
 static void field(u32 *words, u32 high, u32 low, u32 v) {
   for (u32 n = 0; n <= high - low; n++) words[(low + n) / 32] |= (v >> n & 1) << (low + n) % 32;
 }
-/** The program: the message, and the thread's end. */
-static void program_new(const struct trial *t, u32 *words, u32 slot) {
+/** The message, of some type. */
+static void message_new(const struct trial *t, u32 *words, u32 slot, u32 type) {
   const struct sort *const k = t->kind;
   const u32 grfs = t->wide && !t->small ? 2 : 1, back = t->wide && !t->small_back ? 2 : 1, mode = (t->small ? 5 : 1) + t->wide;
   const u32 header = t->header, many = header + k->given * grfs, first = many > 15 ? 15 : header + grfs;
-  const u32 d = slot | 1u << 8 | (k->type & 31u) << 12 | (mode & 3) << 17 | header << 19 | 4 * back << 20 | first << 25 | (mode >> 2) << 29 | (u32)t->small_back << 30 |
-                (u32)(k->type >> 5) << 31;
+  const u32 d = slot | 1u << 8 | (type & 31u) << 12 | (mode & 3) << 17 | header << 19 | 4 * back << 20 | first << 25 | (mode >> 2) << 29 | (u32)t->small_back << 30 |
+                (u32)(type >> 5) << 31;
   // (As eu_decode.c has a `send`: to the sampler, 2.)
   field(words, 6, 0, 0x31);
   field(words, 17, 8, 0x320); // ($0)
-  field(words, 20, 18, t->wide ? 5 : 4);
+  field(words, 20, 18, t->lanes == 32 ? 5 : t->lanes == 16 ? 4 : 3);
   if (any(4) == 0) field(words, 27, 26, 1), field(words, 28, 28, any(2));
   field(words, 95, 92, 2);
   field(words, 63, 56, ANSWER);
@@ -238,9 +252,14 @@ static void program_new(const struct trial *t, u32 *words, u32 slot) {
   field(words, 55, 51, d >> 20);
   field(words, 121, 113, d >> 11);
   field(words, 91, 81, d);
+}
+/** The program: the message, another one that only the CPU does (it's never come to), and the thread's end. */
+static void program_new(const struct trial *t, u32 *words, u32 slot) {
+  message_new(t, words, slot, t->kind->type);
+  message_new(t, words + 4, slot, 9);
   // (As a program ends that has nothing to say: tests/gpu.c's.)
   static const u32 END[] = {0x800c0031, 0x00000004, 0x3020000c, 0x00000000};
-  memcpy(words + 4, END, sizeof END);
+  memcpy(words + 8, END, sizeof END);
 }
 
 /** How far floats are apart, of what they are or of 1, whichever is more. */
@@ -276,18 +295,18 @@ static void compare(const struct trial *t, u32 thread, const struct thread *a, c
     const double apart = !floats ? 1e9 : fabs((double)f - (double)g) / fmax(1, fabs((double)f));
     if (!(apart <= to->most)) {
       to->most = apart != apart ? 1e9 : apart;
-      snprintf(to->where, sizeof to->where, "%s, %s, %u lanes%s%s%s, thread %u, number %u: %g (%08x), and by the CPU %g (%08x)", t->kind->name, t->what, t->wide ? 32 : 16,
+      snprintf(to->where, sizeof to->where, "%s, %s, %u lanes%s%s%s, thread %u, number %u: %g (%08x), and by the CPU %g (%08x)", t->kind->name, t->what, t->lanes,
                t->small ? ", halves" : "", t->small_back ? ", halves back" : "", t->header ? ", a header" : "", thread, n, (double)f, x, (double)g, y);
     }
   }
 }
 
 static struct gpu *g;
-static u32 cases, left;
+static u32 cases, left, elsewhere;
 /** One message: threads by the GPU, and then by the CPU. */
 static void one(struct worker *w, struct trial *t, struct gpu_program *p) {
   static u8 begun[THREADS][GIVEN][GRF_BYTES];
-  const u32 lanes = t->wide ? 32 : 16;
+  const u32 lanes = t->lanes;
   struct gpu_batch b = {.program = p, .shader = &t->shader, .threads = THREADS};
   if (!gpu_batch_new(g, &b)) bug("no room for a batch");
   const u32 grfs = t->wide && !t->small ? 2 : 1;
@@ -310,6 +329,8 @@ static void one(struct worker *w, struct trial *t, struct gpu_program *p) {
   u32 went = 0;
   for (u32 n = 0; n < THREADS; n++) {
     const u32 mask = b.starts[n].lanes;
+    // (One that has done nothing yet, and can't, is the CPU's as a whole.)
+    if (within && b.hows[n] == GPU_LOST) continue;
     OK(b.hows[n] == GPU_STOPPED, "%s: a thread ended as %u", t->what, b.hows[n]);
     if (b.hows[n] != GPU_STOPPED) return;
     if (b.lefts[n].ip != 16) continue;
@@ -327,8 +348,11 @@ static void one(struct worker *w, struct trial *t, struct gpu_program *p) {
     eu_resume(&by_cpu, (u32[4]){0}, (u32[8]){0});
     eu_run(c, &by_cpu, 1);
     OK(by_cpu.ip == 16, "%s: the CPU's thread is at %x", t->what, by_cpu.ip);
-    OK(memcmp(by_cpu.grf, by_gpu.grf, ANSWER * GRF_BYTES) == 0 && memcmp(by_cpu.grf[ANSWER + 8], by_gpu.grf[ANSWER + 8], (GIVEN - ANSWER - 8) * GRF_BYTES) == 0,
-       "%s: other registers were changed", t->what);
+    // (A program that does it itself leaves only what it has to do with.)
+    u32 changed = 0;
+    for (u32 r = 0; r < GIVEN; r++)
+      if ((r < ANSWER || r >= ANSWER + 8) && (!within || p->made.kept[r / 64] >> r % 64 & 1)) changed += memcmp(by_cpu.grf[r], by_gpu.grf[r], GRF_BYTES) != 0;
+    OK(changed == 0, "%s, %s: other registers were changed", t->kind->name, t->what);
     compare(t, n, &by_gpu, &by_cpu);
   }
   if (bad != 0 && getenv("LOUD") != NULL) printf("%u wrong: %s, %s\n", bad, t->kind->name, t->what);
@@ -338,24 +362,29 @@ static void one(struct worker *w, struct trial *t, struct gpu_program *p) {
 }
 static void work(struct worker *w, void *arg) {
   if (w->n != 0) return;
-  const u32 many = getenv("CASES") != NULL ? (u32)atoi(getenv("CASES")) : 12;
-  static struct trial trials[COUNT(MESSAGES)];
+  const u32 many = getenv("CASES") != NULL ? (u32)atoi(getenv("CASES")) % 65 : 12;
+  const char *const only = getenv("ONLY");
+  // (A thread is a subgroup, for those that do it themselves: llvmpipe has smaller ones only.)
+  const bool may_be_wide = !within || gpu_device_can(g->d)->subgroup_most >= 32, few = within && gpu_device_can(g->d)->subgroup_most < 16;
+  // (One form of each, and not all: each is a pipeline of its own to compile. But those that programs do are other programs each time anyway.)
+  static struct trial trials[COUNT(MESSAGES)][64];
+  static u64 programs[COUNT(MESSAGES)][64];
+  for (u32 m = 0; m < COUNT(MESSAGES); m++)
+    for (u32 k = 0; k < (within ? many : 1); k++) {
+      struct trial *const t = &trials[m][k];
+      *t = (struct trial){.kind = &MESSAGES[m], .wide = any(2) && may_be_wide, .small_back = any(3) == 0, .header = any(2) && !within};
+      t->small = any(3) == 0 && t->kind->type != 32 && t->kind->type != 56;
+      if (t->kind->given * (t->wide && !t->small ? 2 : 1) > 24) t->wide = false;
+      t->lanes = t->wide ? 32 : few ? 8 : 16;
+      programs[m][k] = state_new(64);
+      program_new(t, (u32 *)(void *)state_at(programs[m][k], 64), 3);
+    }
   for (u32 m = 0; m < COUNT(MESSAGES); m++) {
-    struct trial *const t = &trials[m];
-    t->kind = &MESSAGES[m];
-    // (One form of each, and not all: each is a pipeline of its own to compile.)
-    t->wide = any(2);
-    t->small = any(3) == 0 && t->kind->type != 32 && t->kind->type != 56;
-    t->small_back = any(3) == 0;
-    t->header = any(2);
-    if (t->kind->given * (t->wide && !t->small ? 2 : 1) > 24) t->wide = false;
-    program_new(t, (u32 *)(void *)state_at(STATES + m * 256, 64), 3);
-  }
-  for (u32 m = 0; m < COUNT(MESSAGES); m++) {
-    struct trial t = trials[m];
-    const u64 code = CODE + m * 256;
+    if (only != NULL && strcmp(only, MESSAGES[m].name) != 0) continue;
     struct gpu_program *p = NULL;
     for (u32 k = 0; k < many; k++) {
+      struct trial t = trials[m][within ? k : 0];
+      const u64 code = programs[m][within ? k : 0] - STATES + CODE;
       u32 ss[16];
       while (!surface_new(&t, ss, t.kind->type >= 28 && t.kind->type <= 31)) continue;
       const u64 tables = state_new(64), states = state_new(64), samplers = state_new(64), border = state_new(64);
@@ -371,11 +400,14 @@ static void work(struct worker *w, void *arg) {
       // (Memory was changed: the guest would have said so.)
       gpu_look(c);
       w->reach.faulted = false;
-      struct gpu_ask a = {.grfs = 256, .lanes = t.wide ? 32 : 16, .cr0 = 0x400, .given = {{GPU_THREAD, 0, GIVEN}}};
-      for (int turns = 0; (p = gpu_program_of(g, w, &t.shader, &a)) == NULL && turns < 40000; turns++) {
-        usleep(1000);
+      struct gpu_ask a = {.grfs = 256, .lanes = t.lanes, .cr0 = 0x400, .given = {{GPU_THREAD, 0, GIVEN}}};
+      // (It's waited for.)
+      p = gpu_program_of(g, w, &t.shader, &a);
+      if (within && p == NULL) {
+        elsewhere++;
+        continue;
       }
-      if (p == NULL || p->links_n == 0) {
+      if (p == NULL || (!within && p->links_n == 0)) {
         OK(false, "%s: there's no pipeline for it", t.kind->name);
         break;
       }
@@ -402,8 +434,7 @@ int main(void) {
   states_at = take(STATES_BYTES, 2 * MIB);
   map(root, STATES, states_at, STATES_BYTES, NEAR);
   // (The programs are in the same memory, but nothing else is where they are.)
-  map(root, CODE, states_at, 64 * 1024, NEAR);
-  states_used = 64 * 1024;
+  map(root, CODE, states_at, STATES_BYTES, NEAR);
   for (u32 k = 0; k < FILLINGS; k++) {
     const u64 at = take(TEXELS_BYTES, 2 * MIB);
     for (u64 n = 0; n < TEXELS_BYTES; n += 2 * MIB) *entry(root, TEXELS + k * (u64)TEXELS_BYTES + n, true) = (at + n) | 0x80 | NEAR;
@@ -415,31 +446,42 @@ int main(void) {
       else to[n] = (u32)float_to_half(f) << 16 | float_to_half(between(-2, 2));
     }
   }
-  gpu_translate = stops;
-  g = gpu_of(c);
-  if (g == NULL) bug("the GPU went");
-  g->always = true;
   static struct context x;
   x.c = c;
   x.engine = CCS0;
   x.job = (struct job){.engine = CCS0, .who = "ccs0", .space = {root, 1}};
   struct pool *const p = pool_new(c);
-  enum result r = pool_start(p, &x, work, NULL);
-  while (r == MORE) r = pool_more(p);
-  OK(r == DONE, "a fault");
-  OK(gpu_device_mistakes(g->d) == 0, "Vulkan was used wrongly, %u times", gpu_device_mistakes(g->d));
-  const struct {
-    const char *what;
-    typeof(filtered) *n;
-    double most;
-  } ALL[] = {{"whole numbers", (void *)&integers, 0}, {"texels' floats", (void *)&plain, 1e-3}, {"what's filtered", &filtered, 1e-2}};
-  for (u32 k = 0; k < COUNT(ALL); k++) {
-    OK(ALL[k].n->most <= ALL[k].most, "%s are up to %g apart: %s", ALL[k].what, ALL[k].n->most, ALL[k].n->where);
-    if (getenv("LOUD") != NULL)
-      printf("%s: %llu of %llu differ, by %g at most (%s)\n", ALL[k].what, (unsigned long long)ALL[k].n->different, (unsigned long long)ALL[k].n->numbers, ALL[k].n->most,
-             ALL[k].n->where);
+  for (int half = 0; half < 2; half++) {
+    if (getenv("WITHIN") != NULL && atoi(getenv("WITHIN")) != half) continue;
+    within = half;
+    gpu_translate = within ? translated : stops;
+    g = gpu_of(c);
+    if (g == NULL) bug("the GPU went");
+    g->always = true;
+    cases = left = elsewhere = 0;
+    states_used = 0;
+    memset(&filtered, 0, sizeof filtered);
+    memset(&plain, 0, sizeof plain);
+    memset(&integers, 0, sizeof integers);
+    enum result r = pool_start(p, &x, work, NULL);
+    while (r == MORE) r = pool_more(p);
+    OK(r == DONE, "a fault");
+    OK(gpu_device_mistakes(g->d) == 0, "Vulkan was used wrongly, %u times", gpu_device_mistakes(g->d));
+    const struct {
+      const char *what;
+      typeof(filtered) *n;
+      double most;
+    } ALL[] = {{"whole numbers", (void *)&integers, 0}, {"texels' floats", (void *)&plain, within ? 1e-7 : 1e-3}, {"what's filtered", &filtered, 1e-2}};
+    for (u32 k = 0; k < COUNT(ALL); k++) {
+      OK(ALL[k].n->most <= ALL[k].most, "%s are up to %g apart: %s", ALL[k].what, ALL[k].n->most, ALL[k].n->where);
+      if (getenv("LOUD") != NULL)
+        printf("%s: %llu of %llu differ, by %g at most (%s)\n", ALL[k].what, (unsigned long long)ALL[k].n->different, (unsigned long long)ALL[k].n->numbers, ALL[k].n->most,
+               ALL[k].n->where);
+    }
+    gpu_free(g);
+    if (within) printf("gpu_sampler: %u messages within programs, %u with threads left to the CPU; for %u others there's no such program\n", cases, left, elsewhere);
+    else printf("gpu_sampler: %u messages of %u threads, %u left to the CPU\n", cases, THREADS, left);
   }
-  gpu_free(g);
-  printf("gpu_sampler: %u messages of %u threads, %u left to the CPU; %d checks, %d failed\n", cases, THREADS, left, checks, failures);
+  printf("gpu_sampler: %d checks, %d failed\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }

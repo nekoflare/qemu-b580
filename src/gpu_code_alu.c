@@ -110,6 +110,14 @@ static u32 half_of_single(struct making *m, u32 f) {
   const u32 with_sign = spv_or(s, MAKE(s, OpConvertFToU, T(U32_), rounded), spv_and(s, spv_shr(s, bits_of(m, f), N(16)), N(0x8000)));
   return spv_select(s, T(U32_), small, with_sign, raw);
 }
+u32 gc_single_of_half(struct gc *g, u32 raw) {
+  struct making m = {.g = g, .s = &g->s, .cr0 = g->cr0};
+  return single_of_half(&m, raw);
+}
+u32 gc_half_of_single(struct gc *g, u32 f) {
+  struct making m = {.g = g, .s = &g->s, .cr0 = g->cr0};
+  return half_of_single(&m, f);
+}
 /** to_brain(). */
 static u32 brain_of_single(struct making *m, u32 f) {
   struct spirv *const s = m->s;

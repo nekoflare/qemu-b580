@@ -59,7 +59,16 @@ static void tell(struct card *c, enum kind kind, const char *words, const char *
   }
 }
 
+static _Thread_local bool quiet;
+static _Thread_local u32 unsaid;
+void say_quiet(bool on) { quiet = on, unsaid = 0; }
+u32 say_unsaid(void) { return unsaid; }
+
 void say(struct card *c, enum kind kind, const char *fmt, ...) {
+  if (quiet) {
+    unsaid++;
+    return;
+  }
   if (kind == NOTE && !c->o.verbose) return;
   char words[WORDS];
   va_list args;

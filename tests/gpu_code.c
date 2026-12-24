@@ -1230,7 +1230,7 @@ static void cost(const char *path, bool looked) {
     char text[200];
     eu_text(&listed, text, sizeof text);
     struct gc g = {.a = &ask};
-    const char *const why = listed.form == FORM_SEND ? gc_send_cannot(&g, &listed) : NULL;
+    const char *const why = listed.form == FORM_SEND ? gc_send_cannot(&g, &listed, ip) : NULL;
     printf("%4x %s%s%s\n", ip, text, why != NULL ? "   <-- stops: " : "", why != NULL ? why : "");
   }
   u32 number_of_it = 0;

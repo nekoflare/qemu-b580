@@ -420,6 +420,7 @@ bool gpu_table_want(struct gpu_table *t, const struct space *space, u64 va, bool
 /** What it takes to compare 2 MiB with its copy, and to make one, in ns (measured; see above). */
 enum { COMPARING = 150000, COPYING = 600000 };
 void gpu_table_epoch(struct gpu_table *t) { t->epoch++; }
+u64 gpu_table_epoch_is(const struct gpu_table *t) { return t->epoch; }
 void gpu_table_eager(struct gpu_table *t) { t->eager = true; }
 u64 gpu_table_copied(const struct gpu_table *t) { return t->copied; }
 void gpu_table_spent(struct gpu_table *t, u64 ns) {
@@ -601,6 +602,19 @@ bool gpu_table_ready(struct gpu_table *t, struct worker *w, const struct space *
   push->table = s->hash.at;
   push->regions = s->slots_n - 1;
   return true;
+}
+void gpu_table_list(const struct gpu_table *t, u64 va, u32 n, u64 *to) {
+  const struct space_table *const s = t->last;
+  for (u32 i = 0; i < n; i++) {
+    const u32 number = (u32)(va / WHOLE) + i + 1;
+    to[i] = 0;
+    for (u32 at = number * 0x9e3779b1u >> 12, k = 0; s != NULL && k < GPU_PROBES; k++, at++) {
+      const struct gpu_region *const r = &s->slots[at & (s->slots_n - 1)];
+      if (r->region != number) continue;
+      to[i] = r->pages != 0 ? r->pages | GPU_PAGES : r->to & ~(u64)GPU_WRITES;
+      break;
+    }
+  }
 }
 void gpu_table_after(struct gpu_table *t) {
   struct space_table *const s = t->last;

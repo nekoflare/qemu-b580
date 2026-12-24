@@ -13,6 +13,8 @@
 // which the CPU then carries out as always, with depth and blending. And one
 // that asks the sampler stops, too: the runtime has a shader of its own do that
 // for all threads, and another module of the program goes on (gpu_ask's `from`).
+// But most such messages are done within the program, made for just the kind of
+// surface that's bound there and the sampler's state (struct gpu_texture).
 //
 // An invocation is a thread of the EU's, with all its lanes, or one lane of
 // it: struct gpu_made says how many make a thread. A thread's things are always
@@ -80,8 +82,10 @@ struct gpu_push {
   /** 152: surfaces' states that the sampler's functions (src/gpu/library.comp) have made ready for them, and 160: their number, less one. */
   u64 slots;
   u32 slots_n, unused;
+  /** 168: struct gpu_bound[]: surfaces, for messages to the sampler that are done within the program. */
+  u64 bound;
 };
-_Static_assert(sizeof(struct gpu_push) == 168 && offsetof(struct gpu_push, starts) == 24 && offsetof(struct gpu_push, instructions) == 128, "SPIR-V counts on it");
+_Static_assert(sizeof(struct gpu_push) == 176 && offsetof(struct gpu_push, bound) == 168 && offsetof(struct gpu_push, starts) == 24 && offsetof(struct gpu_push, instructions) == 128, "SPIR-V counts on it");
 
 // --------------------------------------------------------------- memory
 
@@ -120,6 +124,59 @@ struct gpu_region {
   u64 pages, to, marks;
 };
 _Static_assert(sizeof(struct gpu_region) == 32, "SPIR-V counts on it");
+
+// -------------------------------------------------------------- textures
+
+/**
+ * What a program is made for, of a message to the sampler: all of its surface that seldom changes from one draw to the next, and the sampler's
+ * state. What does (where it is, its size) is in memory, in a struct gpu_bound. Whatever isn't needed for that message is 0, so that programs
+ * for surfaces that are the same to it are one.
+ */
+struct gpu_texture {
+  /** Where the message is in the program, and which of the batch's surfaces it's of. */
+  u32 ip, place;
+  /** enum gpu_texture_type; bytes of a texel, samples; enum gpu_texture_flags, enum spread from bit 12 on. */
+  u32 type, bytes, samples, flags;
+  /** As struct gpu_surface has them: a channel is enum gpu_channel, from bit 4 on where it is, and from 12 on how many bits it has. */
+  u32 channel[4], select, bits, u[4], v[4], w[2];
+  /** The sampler's words, but for where the border's color is. */
+  u32 how[4];
+};
+/** These are render.h's. */
+enum gpu_texture_type { TEXTURE_2D = 1, TEXTURE_BUFFER = 4, TEXTURE_NONE = 7 };
+enum gpu_channel { OF_NOTHING, OF_UNORM, OF_SNORM, OF_FLOAT, OF_SMALL_FLOAT, OF_UINT, OF_SINT, OF_USCALED, OF_SSCALED, OF_FIXED };
+enum gpu_texture_flags {
+  /** Components are floats; made linear from sRGB; it has layers; more than one level. */
+  TEXTURE_FLOATS = 1,
+  TEXTURE_SRGB = 2,
+  TEXTURE_ARRAY = 4,
+  TEXTURE_LEVELS = 8,
+  /** No level begins within a tile; widths and heights are all powers of two; which plane a sample's color is in is kept. */
+  TEXTURE_STRAIGHT = 16,
+  TEXTURE_POWERS = 32,
+  TEXTURE_PLANES = 64,
+};
+/** Surfaces a batch has at most, and messages to the sampler. */
+enum { GPU_BOUND = 16, GPU_TEXTURES = 32, GPU_LEVELS = 15 };
+/** One of a batch's surfaces, where the GPU reads it. All that's an offset is below 4 GiB. */
+struct gpu_bound {
+  /**
+   * 0: the GPU's address of a u64 for every 2 MiB of the guest's addresses, from `begins` on, as far as the surface goes: where they are here, with
+   * GPU_THERE; or, if they aren't in one piece, where their u64[512] are (struct gpu_region's `pages`), with GPU_PAGES; or 0. 8: the guest's address
+   * of that list's beginning, a multiple of 2 MiB.
+   */
+  u64 regions, begins;
+  /** 16: how many levels it has, or 0 if it isn't there, or not what the program was made for: whoever asks for it stops. */
+  u32 levels;
+  /** 20, 24, 28: layers, rows from one to the next; bytes from a row of tiles to the next (or a row of texels: if there are no tiles). */
+  u32 layers, layer, pitch;
+  /** 32: each level: where its first tile is, from `begins` on; its size; and where in that tile it begins, in texels: x, and y in the upper half. */
+  struct {
+    u32 from, width, height, within;
+  } level[GPU_LEVELS];
+};
+enum { GPU_PAGES = 2 };
+_Static_assert(sizeof(struct gpu_bound) == 272, "SPIR-V counts on it");
 
 // ---------------------------------------------------------- how threads end
 
@@ -232,6 +289,9 @@ struct gpu_ask {
    * A thread that can't even begin leaves everything as it was, but for `why`, `address` and `more`.
    */
   u32 from;
+  /** Messages to the sampler that are to be done within the program, as gpu_code_samples() says they can be. */
+  const struct gpu_texture *textures;
+  u32 textures_n;
   const struct gpu_can *can;
 };
 struct gpu_made {
@@ -245,6 +305,8 @@ struct gpu_made {
   /** Registers that come back of a thread that stopped: a bit each. The same for all `from` of a program: whatever may be wanted at any place
    *  a thread can stop at or go on from. */
   u64 kept[4];
+  /** `textures` are done within it. (If not, threads stop there, too.) */
+  bool samples;
   /** What the code needs that `can` may lack is its own to look at; what it can't do at all is said here, for the log. */
   char why[160];
 };
@@ -259,5 +321,8 @@ bool gpu_code(const struct gpu_ask *a, struct gpu_made *m);
  * that's no such place, or something else is wanted there but flags. Of threads there no more than these come back.
  */
 bool gpu_code_wants(const struct gpu_ask *a, u32 ip, u64 regs[4]);
+/** Whether a message to the sampler, with this descriptor and for so many lanes from `first` on, can be done within a program with that cr0, of a
+ *  surface and by a sampler such as `t` says. (Its `ip` and `place` don't matter.) */
+bool gpu_code_samples(const struct gpu_can *can, const struct gpu_texture *t, u32 descriptor, u32 first, u32 lanes, u32 cr0);
 /** What the runtime calls: gpu_code(), or what a test has instead. */
 extern bool (*gpu_translate)(const struct gpu_ask *a, struct gpu_made *m);

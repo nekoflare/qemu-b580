@@ -46,7 +46,7 @@ static bool clobbers(const struct gc *g, const struct inst *i) {
 }
 static bool is_control(const struct operand *o) { return o->file == ARF && !o->indirect && o->nr >> 4 == A_CONTROL; }
 /** Why a thread has to stop before it, whatever it's asked for; NULL: it hasn't. (What depends on cr0 is asked once that's known.) */
-static const char *stops(const struct gc *g, const struct inst *i) {
+static const char *stops(const struct gc *g, const struct inst *i, u32 ip) {
   if (eu_refuses(i, g->a->grfs) != NULL) return "the hardware doesn't do that";
   if (i->first + i->lanes > LANES) return "it has lanes beyond the 32nd";
   switch (i->form) {
@@ -56,7 +56,7 @@ static const char *stops(const struct gc *g, const struct inst *i) {
     if (i->op == OP_CALL || i->op == OP_CALLA || i->op == OP_RET) return "calls aren't translated";
     if (i->op < OP_JMPI || i->op > OP_JOIN || i->src[0].file != IMM) return "a jump to where a register says isn't translated";
     return NULL;
-  case FORM_SEND: return gc_send_cannot(g, i);
+  case FORM_SEND: return gc_send_cannot(g, i, ip);
   }
   if (i->op == OP_SYNC) {
     if (i->function == S_BAR) return g->a->group != 0 && g->a->barriers && i->no_mask ? NULL : "a barrier where there's no group";
@@ -103,7 +103,7 @@ static void read_from(struct gc *g, struct places *p, u32 ip) {
       s->lost_way = true;
       return;
     }
-    s->stops = stops(g, &s->i);
+    s->stops = stops(g, &s->i, ip);
     s->lost_way = s->i.form == FORM_BRANCH && s->stops != NULL;
     s->halves = s->stops == NULL && s->i.form != FORM_SEND && s->i.form != FORM_BRANCH && s->i.form != FORM_NOP && clobbers(g, &s->i);
     if (stays(s)) {
@@ -434,6 +434,15 @@ static void want_message(const struct gc *g, const struct inst *i, u8 *live) {
     }
     return;
   }
+  if (i->function == TO_SAMPLER && !i->descriptor_in_a0 && !i->no_mask && !gc_asks_neighbours(d)) {
+    // The same, a register or two for each parameter, behind a header.
+    const u32 header = d >> 19 & 1, small = d >> 29 & 1, wide_ones = !small && FIELD(d, 18, 17) == 2, size = small ? 2 : 4;
+    for (u32 r = 0; r < many + more; r++) {
+      const u32 at = (r < many ? a + r : b + r - many) * 64, first = r >= header && wide_ones ? (r - header) % 2 * 16 : 0;
+      for (u32 k = 0; k < 64; k++) want(live, at + k, r >= header && first + k / size < i->lanes ? first + k / size + i->first + 1 : ANY);
+    }
+    return;
+  }
   wants_run(live, a * 64, many * 64, ANY);
   wants_run(live, b * 64, more * 64, ANY);
 }
@@ -442,9 +451,16 @@ static void done_with(u8 *live, u32 at, u32 bytes, const struct inst *i, u32 n) 
   for (u32 k = 0; k < bytes && at + k < GC_BYTES; k++)
     if (i->no_mask || live[at + k] == n + i->first + 1) live[at + k] = 0;
 }
-/** And what it writes to for sure, of what memory gives: each lane its own. */
+/** And what it writes to for sure, of what memory gives, or the sampler: each lane its own. */
 static void gets_message(const struct gc *g, const struct inst *i, u8 *live) {
   const u32 d = i->descriptor, op = d & 63, kind = d >> 9 & 7;
+  if (i->function == TO_SAMPLER && !i->descriptor_in_a0 && i->dst.file == GRF && i->predicate == P_NONE && !(d >> 19 & 1)) {
+    // (With a header some components may be left out.)
+    const u32 size = d >> 30 & 1 ? 2 : 4, two = size == 4 && !(FIELD(d, 18, 17) & 1) ? 2 : 1, there = (d >> 20 & 31) / two;
+    for (u32 k = 0; k < (there < 4 ? there : 4); k++)
+      for (u32 n = 0; n < i->lanes; n++) done_with(live, (i->dst.nr + k * two) * 64 + n * size, size, i, n);
+    return;
+  }
   if (i->descriptor_in_a0 || i->dst.file != GRF || (i->function != TO_UGM && i->function != TO_SLM) || (op != 0 && op != 2) || i->predicate != P_NONE) return;
   static const u8 IN_REGISTERS[8] = {1, 2, 4, 8, 4, 4, 4, 0}, NUMBERS[8] = {1, 2, 3, 4, 8, 16, 32, 64};
   const u32 size = IN_REGISTERS[kind], to = i->dst.nr * 64u, end = (i->dst.nr + (d >> 20 & 31)) * 64;
@@ -564,6 +580,8 @@ static void find_named(struct gc *g) {
   for (u32 k = 0; k < g->steps_n; k++) {
     const struct inst *const i = &g->steps[k].i;
     u16 at[256];
+    if (i->form == FORM_SEND && i->function == TO_SAMPLER && i->dst.file == GRF)
+      for (u32 r = i->dst.nr; r < i->dst.nr + FIELD(i->descriptor, 24, 20) && r < g->a->grfs; r++) memset(&g->named[r * 64], ANY, 64);
     if (i->form == FORM_SEND || i->form == FORM_BRANCH || i->form == FORM_NOP || i->op == OP_SYNC || i->dst.indirect) continue;
     const u32 many = eu_bytes(g->who, i, &i->dst, false, ONES, at);
     for (u32 n = 0; n < many; n++)

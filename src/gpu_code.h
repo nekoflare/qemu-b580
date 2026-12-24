@@ -5,6 +5,7 @@
 //   gpu_code_alu.c     arithmetic, a lane at a time: what eu_slow.c does
 //   gpu_code_lane.c    where registers are if an invocation is a lane
 //   gpu_code_mem.c     messages to memory: what eu_mem.c does
+//   gpu_code_sampler.c messages to the sampler, for the surfaces that are bound: what sampler.c does
 //   gpu_code_spirv.c   the words themselves
 //
 // A thread is a subgroup, each of whose invocations is one of its lanes, if
@@ -86,6 +87,8 @@ struct gc {
   /** For tests: whoever stops leaves all registers that any instruction writes: these. */
   bool keep_all;
   u8 named[GC_BYTES];
+  /** Messages to the sampler are done here, as far as gpu_ask's `textures` has them. */
+  bool textured;
   /** It writes to scratch memory. */
   bool saves;
   /** It can't be: m->why says so. */
@@ -225,6 +228,9 @@ void gc_fail(struct gc *g, const char *fmt, ...) __attribute__((format(printf, 2
 /** NULL, or why it isn't done here. */
 const char *gc_alu_cannot(const struct gc *g, const struct inst *i, u32 cr0);
 void gc_alu(struct gc *g, const struct gc_step *s);
+/** A float (F32_) of a half's bits, whatever's above them; and the bits of the half that a float becomes, by the module's rounding. */
+u32 gc_single_of_half(struct gc *g, u32 raw);
+u32 gc_half_of_single(struct gc *g, u32 f);
 /** Whether float arithmetic is part of it, so that cr0 matters. */
 bool gc_alu_floats(const struct inst *i);
 
@@ -232,10 +238,21 @@ bool gc_alu_floats(const struct inst *i);
 
 /** A thread begins: looks for the buffers its program has. */
 void gc_buffers(struct gc *g);
-const char *gc_send_cannot(const struct gc *g, const struct inst *i);
+const char *gc_send_cannot(const struct gc *g, const struct inst *i, u32 ip);
 void gc_send(struct gc *g, const struct gc_step *s, const struct gc_block *b, u32 k);
+/** Of those where each lane has a variable with what's wrong with its part of a message (enum gpu_why, or ONES), and which address isn't there:
+ *  the thread stops if any has. more: a u32. */
+void gc_stop_if_any(struct gc *g, u32 bad, u32 missing, u32 more, const struct gc_block *b, u32 k);
 /** A pointer to a word of shared memory. */
 u32 gc_shared(struct gc *g, u32 word);
+
+// ------------------------------------------------------- gpu_code_sampler.c
+
+/** Whether it's a message to the sampler that's done here. */
+bool gc_samples(const struct gc *g, const struct inst *i, u32 ip);
+void gc_sample(struct gc *g, const struct gc_step *s, const struct gc_block *b, u32 k);
+/** Whether its lanes look at what their neighbours ask, by its descriptor: also at that of those that don't run. */
+bool gc_asks_neighbours(u32 descriptor);
 
 // --------------------------------------------------------------- gpu_code.c
 

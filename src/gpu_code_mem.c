@@ -281,7 +281,8 @@ static const char *take_apart(const struct inst *i, struct sending *m) {
   } else m->add = signed_bits((i->extra >> 19) << 4 | (i->extra >> 12 & 15), 17);
   return NULL;
 }
-const char *gc_send_cannot(const struct gc *g, const struct inst *i) {
+const char *gc_send_cannot(const struct gc *g, const struct inst *i, u32 ip) {
+  if (i->function == TO_SAMPLER && gc_samples(g, i, ip)) return NULL;
   if (i->ends && i->function == TO_GATEWAY && i->no_mask && i->predicate == P_NONE) return NULL;
   struct sending m;
   if (i->function == TO_GATEWAY && !i->ends && !i->descriptor_in_a0 && (i->descriptor & 7) == 4 && i->predicate == P_NONE && i->no_mask && g->a->group != 0 && g->a->barriers)
@@ -652,14 +653,13 @@ static void fence(struct gc *g) {
 }
 
 /** Whoever has something wrong: the first of the lanes that do says what. */
-static void stop_if_any(struct sends *x, const struct gc_block *b, u32 k) {
-  struct gc *const g = x->g;
-  struct spirv *const s = x->s;
+void gc_stop_if_any(struct gc *g, u32 bad, u32 missing, u32 more, const struct gc_block *b, u32 k) {
+  struct spirv *const s = &g->s;
   if (g->trying) return;
-  const u32 is = spv_compare(s, OpINotEqual, spv_load(s, T(U32_), x->bad), N(ONES)), any = spv_if(s, gl_any(g, is)), who = gl_who(g, is);
-  const u32 why = gl_of_lane(g, T(U32_), spv_load(s, T(U32_), x->bad), who), two = MAKE(s, OpBitcast, T(V2_), spv_load(s, T(U64_), x->missing));
+  const u32 is = spv_compare(s, OpINotEqual, spv_load(s, T(U32_), bad), N(ONES)), any = spv_if(s, gl_any(g, is)), who = gl_who(g, is);
+  const u32 why = gl_of_lane(g, T(U32_), spv_load(s, T(U32_), bad), who), two = MAKE(s, OpBitcast, T(V2_), spv_load(s, T(U64_), missing));
   const u32 where = pair(s, gl_of_lane(g, T(U32_), part(s, two, 0), who), gl_of_lane(g, T(U32_), part(s, two, 1), who));
-  gc_stop_if_told(g, spv_bool(s, true), b, k, why, where, x->more);
+  gc_stop_if_told(g, spv_bool(s, true), b, k, why, where, more);
   spv_fi(s, any);
 }
 /** Where lanes' numbers are in registers: `each` bytes on from one to the next. */
@@ -836,7 +836,7 @@ static void send_by_lane(struct sends *x, const struct gc_step *step, const stru
     if (going != 0) spv_fi(s, going);
     if (good != 0) spv_fi(s, good);
     spv_fi(s, does);
-    if (pass == 0) stop_if_any(x, b, k);
+    if (pass == 0) gc_stop_if_any(g, x->bad, x->missing, x->more, b, k);
   }
 
   for (u32 r = 0; r < rows && back != 0; r++) {
@@ -860,6 +860,10 @@ void gc_send(struct gc *g, const struct gc_step *step, const struct gc_block *b,
   struct spirv *const s = &g->s;
   const struct inst *const i = &step->i;
   struct sends sends = {.g = g, .s = s, .i = i}, *const x = &sends;
+  if (i->function == TO_SAMPLER) {
+    gc_sample(g, step, b, k);
+    return;
+  }
   if (i->function == TO_GATEWAY) {
     // (Twice without waiting in between: nobody does that.)
     gc_stop_if(g, spv_compare(s, OpINotEqual, spv_load(s, T(U32_), g->sent), N(0)), b, k, GPU_ODD, 0, 0);
