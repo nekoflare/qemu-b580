@@ -18,6 +18,7 @@
 // few, and then it's not done here.
 #include "gpu_run.h"
 #include "render_draw.h"
+#include <stdio.h>
 #include <stdlib.h>
 
 enum {
@@ -230,6 +231,28 @@ static bool is_through(const struct draw *d) {
     if (all.from[n] < d->batch.ready) return false;
   return true;
 }
+/** How much of it was gathered: 0 to 1. */
+static double part_of(const struct draw *d) {
+  u64 n = 0;
+  for (u32 i = 0; i < all.tiles_n; i++) n += least(all.from[i], d->batch.ready);
+  return (double)n / ((double)all.tiles_n * d->batch.ready);
+}
+/** How a draw goes, against the CPU: which would take `by_cpu` for all of it. */
+struct pace {
+  double by_cpu, part;
+  u64 began, at;
+};
+/**
+ * Whether the rest is better left to the CPU, by how long the last batch took. A draw that takes twenty times as long as it should, as some do, isn't
+ * only slow: a guest's driver has the engine reset after a second. So the most that's lost in one is about as long as it takes the CPU.
+ */
+static bool falls_behind(struct pace *p, const struct draw *d) {
+  const u64 now = pool_clock();
+  const double part = part_of(d), all_so = part > p->part ? (double)(now - p->at) / (part - p->part) : 1e18, gone = (double)(now - p->began);
+  p->part = part;
+  p->at = now;
+  return (all_so > p->by_cpu && gone > p->by_cpu) || (all_so > 3 * p->by_cpu && gone > p->by_cpu / 4 && gone > 5e6);
+}
 bool pixels_draw(struct worker *w, struct draw *d, i64 area, u32 tiles, float cost) {
   struct pixels *const a = &all;
   struct gpu *const g = gpu_of(w->x->c);
@@ -254,13 +277,16 @@ bool pixels_draw(struct worker *w, struct draw *d, i64 area, u32 tiles, float co
   if (!larger((void **)&a->from, &a->from_room, tiles, sizeof *a->from)) return false;
   memset(a->from, 0, tiles * sizeof *a->from);
   const u64 began = pool_clock();
+  const struct gpu was = *g;
   struct half *h = &a->halves[0];
   bool there = next_batch(w, d, h);
   if (there) gpu_batch_begin(g, &h->batch, w);
+  struct pace pace = {(double)area * (double)cost / workers, 0, began, began};
+  bool goes_on = true;
   while (there && pool_goes_on(w)) {
     // Another one is gathered as long as that one takes. (Not if shaders write: the guest may be told that nobody does any more, when this stands still.)
     struct half *const other = &a->halves[h == a->halves];
-    there = !d->side_effects && !is_through(d) && next_batch(w, d, other);
+    there = goes_on && !d->side_effects && !is_through(d) && next_batch(w, d, other);
     const u64 waits = pool_clock();
     gpu_batch_end(g, &h->batch, w);
     g->shading += pool_clock() - waits;
@@ -272,7 +298,8 @@ bool pixels_draw(struct worker *w, struct draw *d, i64 area, u32 tiles, float co
     pool_all(w, finish, d);
     g->finishing += pool_clock() - finishes;
     p->begun += h->batch.threads;
-    if (!there && !is_through(d) && pool_goes_on(w)) {
+    goes_on = goes_on && (g->always || !falls_behind(&pace, d));
+    if (!there && goes_on && !is_through(d) && pool_goes_on(w)) {
       there = next_batch(w, d, other);
       if (there) gpu_batch_begin(g, &other->batch, w);
     }
@@ -281,10 +308,18 @@ bool pixels_draw(struct worker *w, struct draw *d, i64 area, u32 tiles, float co
   // (Whatever it's given up for, the GPU has to be through with it.)
   for (int n = 0; n < 2; n++)
     if (a->halves[n].batch.number != 0) gpu_batch_end(g, &a->halves[n].batch, w);
+  if (g->tells)
+    fprintf(stderr, "%.3f a draw of %lld pixels by a program of %u bytes: %.1f ms, by the CPU %.1f; %llu dispatches, %.1f ms of the GPU's; %.1f gathering, %.1f waiting, %.1f finishing; "
+            "%llu threads stopped, %llu are the CPU's%s\n",
+            (double)now_ns(w->x->c) / 1e9, (long long)area, p->ask.bytes, (double)(pool_clock() - began) / 1e6, (double)area * (double)cost / workers / 1e6, (unsigned long long)(g->dispatches - was.dispatches),
+            (double)(g->ns - was.ns) / 1e6, (double)(g->gathering - was.gathering) / 1e6, (double)(g->shading - was.shading) / 1e6, (double)(g->finishing - was.finishing) / 1e6,
+            (unsigned long long)(g->stopped - was.stopped), (unsigned long long)(g->lost - was.lost), is_through(d) ? "" : "; not to its end");
   if (!pool_goes_on(w)) return true;
+  const double part = part_of(d);
+  if (part > 0) gpu_program_was(g, p, (u64)((double)area * part) + 1, (pool_clock() - began) * workers);
   if (!is_through(d)) {
     atomic_store(&d->next, 0);
     pool_all(w, go_without, d);
-  } else gpu_program_was(g, p, (u64)area, (pool_clock() - began) * workers);
+  }
   return true;
 }

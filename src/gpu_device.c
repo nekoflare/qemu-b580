@@ -32,6 +32,9 @@ _Static_assert(sizeof(struct gpu_push) <= PUSH_MOST, "push constants don't fit")
   f(GetMemoryHostPointerPropertiesEXT)
 
 struct gpu_device {
+  /** llvmpipe's: another one of the same, for compiling (warm_up()). */
+  struct gpu_device *other;
+  bool is_other;
   void *library;
   PFN_vkGetInstanceProcAddr get;
   VkInstance instance;
@@ -417,6 +420,7 @@ struct gpu_device *gpu_device_open(const char *name, char *why, size_t n) {
 }
 void gpu_device_close(struct gpu_device *d) {
   if (d == NULL) return;
+  gpu_device_close(d->other);
   if (d->device != NULL) {
     // (Of one that's lost nothing is to be waited for.)
     if (d->lost == NULL && d->DeviceWaitIdle != NULL) d->DeviceWaitIdle(d->device);
@@ -547,8 +551,26 @@ void gpu_device_pipelines(const struct gpu_device *d, u32 *kept, u32 *compiled, 
   *compiled = d->compiled;
   *ns = d->compiling;
 }
+/**
+ * llvmpipe compiles a shader when it's first dispatched, in the queue's own thread, which may be a minute for a large one: whatever else was
+ * submitted waits for that, and so would a guest. But it keeps what it compiled on disk. So that's done by another device, which has nothing else to do.
+ */
+static void warm_up(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup, const u32 *constants, u32 constants_n) {
+  static const u8 nothing[PUSH_MOST];
+  char why[200];
+  if (d->other == NULL && (d->other = gpu_device_open(d->name, why, sizeof why)) == NULL) return;
+  struct gpu_device *const o = d->other;
+  o->is_other = true;
+  struct gpu_pipeline *const p = gpu_pipeline_new(o, words, count, subgroup, constants, constants_n);
+  if (p != NULL && gpu_begin(o)) {
+    gpu_dispatch(o, p, nothing, sizeof nothing, 0);
+    gpu_wait(o, gpu_submit(o), NULL);
+  }
+  gpu_pipeline_free(o, p);
+}
 struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup, const u32 *constants, u32 constants_n) {
   if (d->lost != NULL) return NULL;
+  if (d->cpu && !d->is_other) warm_up(d, words, count, subgroup, constants, constants_n);
   const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = count * 4ull, .pCode = words};
   VkShaderModule module;
   if (!fine(d, d->CreateShaderModule(d->device, &info, NULL, &module), "making a shader")) return NULL;

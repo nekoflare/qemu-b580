@@ -319,7 +319,7 @@ struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct
     pthread_cond_broadcast(&all->changed);
     pthread_mutex_unlock(&all->lock);
   }
-  if (g->always && atomic_load(&p->state) == GPU_BEING_MADE) {
+  if (g->always && !g->hasty && atomic_load(&p->state) == GPU_BEING_MADE) {
     pthread_mutex_lock(&all->lock);
     while (atomic_load(&p->state) == GPU_BEING_MADE) pthread_cond_wait(&all->changed, &all->lock);
     pthread_mutex_unlock(&all->lock);
@@ -376,7 +376,10 @@ void gpu_start(struct card *c) {
   if (g == NULL || (g->programs = calloc(1, sizeof *g->programs)) == NULL) bug("no memory");
   g->c = c;
   const char *const rule = getenv("GPU_RULE");
-  g->always = rule != NULL && strcmp(rule, "always") == 0;
+  g->hasty = rule != NULL && strcmp(rule, "ready") == 0;
+  g->always = g->hasty || (rule != NULL && strcmp(rule, "always") == 0);
+  const char *const says = getenv("GPU_SAYS");
+  g->tells = says != NULL && strcmp(says, "draws") == 0;
   pthread_mutex_init(&g->programs->lock, NULL);
   pthread_cond_init(&g->programs->changed, NULL);
   sigset_t none, was;
@@ -390,7 +393,7 @@ void gpu_start(struct card *c) {
 struct gpu *gpu_of(struct card *c) {
   if (!c->o.gpu || c->gpu_none) return NULL;
   // (Whoever didn't have it start waits for it.)
-  const bool waits = c->gpu == NULL || c->gpu->always;
+  const bool waits = c->gpu == NULL || (c->gpu->always && !c->gpu->hasty);
   gpu_start(c);
   struct gpu *const g = c->gpu;
   struct gpu_programs *const a = g->programs;
