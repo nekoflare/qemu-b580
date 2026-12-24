@@ -110,6 +110,8 @@ bool pixel_state(struct worker *w, struct draw *d) {
   d->samples = 1u << d->samples_log2;
   d->sample_mask = (u32)get(packet(s, OP_SM), SM_SampleMask) & ((1u << d->samples) - 1);
   d->several = d->samples > 1 && on(d->raster, RAS_DXMultisampleRasterizationEnable);
+  // (With one sample it's by the API that's said: PRM, "Multisample Modes/State", table 1.)
+  d->lines_wide = d->several || (on(d->raster, RAS_DXMultisampleRasterizationEnable) && get(d->raster, RAS_APIMode) != 0);
   if (get(d->raster, RAS_ForcedSampleCount) > 1)
     say(c, UNKNOWN, "%s: 3DSTATE_RASTER forces %u samples: they're drawn as the target has them", who,
         1u << (get(d->raster, RAS_ForcedSampleCount) - 1));
@@ -213,6 +215,8 @@ bool pixel_state(struct worker *w, struct draw *d) {
     d->shades = false;
   if (on(packet(s, OP_WMC), WMC_ChromaKeyKillEnable)) say(c, UNKNOWN, "%s: a chroma key isn't looked for", who);
   if (on(d->wm, WM_PolygonStippleEnable) || on(d->wm, WM_LineStippleEnable)) say(c, UNKNOWN, "%s: stippling isn't there: all of it is drawn", who);
+  if (on(d->raster, RAS_AntialiasingEnable) || on(d->raster, RAS_SmoothPointEnable))
+    say(c, UNKNOWN, "%s: smooth lines and points aren't there: alpha isn't less at their edges (3DSTATE_RASTER)", who);
   return true;
 }
 

@@ -138,8 +138,8 @@ struct draw {
   u32 polygons[2];
   const u32 *extra;
   u32 samples, samples_log2, sample_mask;
-  /** Whether each sample is tested where it is, or all of them in the middle. */
-  bool several;
+  /** Whether each sample is tested where it is, or all of them in the middle; and lines are rectangles, or only as wide along an axis. */
+  bool several, lines_wide;
   /** Where they are, in 1/16 of a pixel from its upper left. */
   u8 spots[SAMPLES][2];
   /** Barycentric coordinates threads get: bits as the state has them. */
@@ -183,6 +183,10 @@ struct draw {
       u16 v[3];
       u8 corners, provoking;
       bool rectangle, odd;
+      /** Edges, from each corner to the next, that are between it and others of its polygon: they've no outline. */
+      u8 inner;
+      /** The last line of a strip, or one of a list. */
+      bool last;
       u32 id;
     } one[PRIMS];
     u32 n;

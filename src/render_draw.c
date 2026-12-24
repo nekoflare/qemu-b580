@@ -450,6 +450,13 @@ static bool add(struct worker *w, struct draw *d, const u32 *v, u32 corners, u32
   d->batch.one[n].odd = odd;
   d->batch.one[n].rectangle = d->topology == RECTANGLES;
   d->batch.one[n].id = id;
+  d->batch.one[n].inner = 0;
+  d->batch.one[n].last = d->topology == LINES || d->topology == LINES_ADJACENT;
+  return true;
+}
+/** The one that was added last has such edges in its polygon's inside. */
+static bool inner(struct draw *d, u8 edges) {
+  d->batch.one[d->batch.n - 1].inner = edges;
   return true;
 }
 /** One instance's vertices, in their order, as primitives. */
@@ -463,6 +470,8 @@ static bool assemble(struct worker *w, struct draw *d, u32 instance) {
     const bool ends = i == d->count;
     const u32 x = ends ? 0 : index_at(w, d, i);
     if (ends || (d->cut && d->indexed && x == d->cut_index)) {
+      if ((t == LINE_STRIP && n > 1) || (t == LINE_STRIP_ADJACENT && n > 3)) d->batch.one[d->batch.n - 1].last = true;
+      if (t == POLYGON && n > 2) d->batch.one[d->batch.n - 1].inner &= 3;
       if (t == LINE_LOOP && n > 1 && !add(w, d, (u32[]){v[(n - 1) % 4], first}, 2, line, false, id++, instance)) return false;
       n = 0;
       continue;
@@ -512,9 +521,11 @@ static bool assemble(struct worker *w, struct draw *d, u32 instance) {
       }
       break;
     case FAN:
-    case POLYGON:
     case 22:
-      if (n >= 3) good = add(w, d, (u32[]){first, b, c}, 3, t == POLYGON ? 0 : fan, false, id++, instance);
+      if (n >= 3) good = add(w, d, (u32[]){first, b, c}, 3, fan, false, id++, instance);
+      break;
+    case POLYGON:
+      if (n >= 3) good = add(w, d, (u32[]){first, b, c}, 3, 0, false, id++, instance) && inner(d, n == 3 ? 4 : 5);
       break;
     case QUADS:
       if (n % 4 == 0) {
