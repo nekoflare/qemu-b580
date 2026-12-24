@@ -596,6 +596,7 @@ bool image_load(struct card *c, struct engine_state *e) {
     state_words(e, w, state, false);
     render_load(c, e->id, state);
   }
+  if (fresh && has_state(e)) render_fresh(c, e->id);
   return image_tail(c, e);
 }
 

@@ -78,6 +78,34 @@ static bool urb_check(struct context *x, const char *what) {
   return n > 0;
 }
 
+/** States that are read beyond what the base address's size says: the card gives 0 for them. */
+static void bounds(struct context *x, const char *what) {
+  const struct state *s = &x->state;
+  const u32 *base = packet(s, OP_SBA);
+  const u64 dynamic = get(base, SBA_DynamicStateBufferSize) * PAGE;
+  const struct {
+    u32 op, field, bytes;
+    const char *name;
+  } all[] = {{OP_BSP, BSP_BlendStatePointer, 12, "blending"},
+             {OP_CCP, CCP_ColorCalcStatePointer, 24, "blending's constants"},
+             {OP_VCC, VCC_CCViewportPointer, 8, "depth's limits"},
+             {OP_VSF, VSF_SFClipViewportPointer, 64, "the viewport"},
+             {OP_SCP, SCP_ScissorRectPointer, 8, "the scissor"},
+             {OP_SSP, SSP_PointerToVSSamplerState, 16, "the vertex shader's samplers"},
+             {OP_SSP + 4, SSP_PointerToVSSamplerState, 16, "the pixel shader's samplers"}};
+  for (u32 i = 0; i < COUNT(all); i++) {
+    const u64 at = get(packet(s, all[i].op), all[i].field);
+    if (was_sent(s, all[i].op) && at + all[i].bytes > dynamic)
+      say(x->c, WRONG, "%s: %s has %s %llx bytes from the Dynamic State Base Address on, and STATE_BASE_ADDRESS gives that %llx bytes: the card reads 0 there",
+          x->job.who, what, all[i].name, (unsigned long long)at, (unsigned long long)dynamic);
+  }
+  const u32 *sbe = packet(s, OP_SBE);
+  const u32 attributes = (u32)get(sbe, SBE_NumberOfSFOutputAttributes), slots = (u32)get(sbe, SBE_VertexURBEntryReadLength) * 2;
+  if (on(sbe, SBE_ForceVertexURBEntryReadLength) && attributes > 0 && slots == 0)
+    say(x->c, WRONG, "%s: %s gives pixels %u attributes, and 3DSTATE_SBE reads none of a vertex (Vertex URB Entry Read Length 0): the card hangs", x->job.who,
+        what, attributes);
+}
+
 static void workarounds(struct context *x, const char *what) {
   struct card *c = x->c;
   const struct state *s = &x->state;
@@ -120,6 +148,7 @@ bool state_check(struct context *x, const char *what, bool indexed) {
         "that command, so nobody knows here whether it still looks at it (Mesa sends none: iris_state.c, emit_pipeline_select())", who, what);
   const bool missing = !was_sent(s, OP_SBA) || !was_sent(s, OP_URB) || !was_sent(s, OP_VFT);
   const bool can = urb_check(x, what);
+  if (was_sent(s, OP_SBA)) bounds(x, what);
   workarounds(x, what);
   // Stages that aren't there: nothing's drawn, rather than something else.
   const struct {
@@ -134,4 +163,23 @@ bool state_check(struct context *x, const char *what, bool indexed) {
       return false;
     }
   return can && !missing;
+}
+
+void dispatch_check(struct context *x, const char *what) {
+  struct card *c = x->c;
+  const struct state *s = &x->state;
+  const char *who = x->job.who;
+  if (!was_sent(s, OP_SBA))
+    say(c, WRONG, "%s: %s comes, and this context never had a STATE_BASE_ADDRESS: states and shaders are read from address 0 on, where nothing is", who, what);
+  if (!was_sent(s, OP_CFE))
+    say(c, WRONG, "%s: %s comes, and this context never had a CFE_STATE: how many threads there may be is what the context before said, or 0: the card hangs", who,
+        what);
+  else if (get(packet(s, OP_CFE), CFE_MaximumNumberOfThreads) == 0)
+    say(c, WRONG, "%s: CFE_STATE allows no threads (Maximum Number Of Threads is 0): the card hangs at %s", who, what);
+  if (was_sent(s, OP_PSEL) && FIELD(packet(s, OP_PSEL)[0], 9, 8) != 0 && (packet(s, OP_PSEL)[0] & 3) == 0)
+    say(c, WRONG, "%s: %s comes, and PIPELINE_SELECT chose the 3D pipeline: the card hangs", who, what);
+  // (Also after the last one, but that can't be known here.)
+  if (x->walked)
+    say(c, WRONG, "%s: two walkers without a PIPE_CONTROL that invalidates the state cache between them: workaround 14025112257 for compute engines", who);
+  x->walked = x->engine != RCS0;
 }

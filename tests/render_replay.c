@@ -5,6 +5,7 @@
 //
 //   render_replay FILE OUT      draws it; OUT has the pieces that may be written, as they are then
 //   render_replay FILE...       draws them, and compares memory with what they say it is then
+//   render_replay -m FILE       draws it with mistakes in it, and looks whether they're told
 //
 // A file is, in words of 64 bits: "B580draw", the batch's address, how many
 // pieces there are, and for each its address, its size (whole pages), and
@@ -163,8 +164,89 @@ static bool compare(FILE *f, const char *name) {
   return good;
 }
 
+// ---------------------------------------------------------------- mistakes
+
+/** How many words a command of a batch has. */
+static u32 length(u32 w) {
+  if (w >> 29 == 0) return (w >> 23 & 63) < 16 ? 1 : (w & 0xff) + 2;
+  return w >> 16 == 0x680b || w >> 16 == 0x6904 ? 1 : (w & 0xff) + 2;
+}
+/** The nth command of that kind (its upper half); NULL: there are fewer. */
+static u32 *command(u64 batch, u32 op, u32 n) {
+  for (u64 at = batch;;) {
+    u32 *w = (u32 *)(void *)where(at, 4);
+    if (w == NULL || w[0] >> 23 == 10) return NULL;
+    if (w[0] >> 16 == op && n-- == 0) return w;
+    at += length(w[0]) * 4;
+  }
+}
+static const char SAID[] = "tmp/render-replay-said.txt";
+static bool was_said(const char *words, long from) {
+  static char text[1 << 18];
+  FILE *f = fopen(SAID, "r");
+  if (f == NULL) return false;
+  fseek(f, from, SEEK_SET);
+  text[fread(text, 1, sizeof text - 1, f)] = 0;
+  fclose(f);
+  return strstr(text, words) != NULL;
+}
+static int mistakes(const char *name) {
+  static const struct {
+    /** The command, all of which or one of which is changed: a word of it, by bits that are cleared and set. word 0: it's left out. */
+    u32 op, word, clear, set;
+    const char *said;
+  } ALL[] = {
+      {0x7a00, 0, 0, 0, "is still in the render cache"},
+      {0x7810, 0, 0, 0, "this context never had a 3DSTATE_VS"},
+      {0x7858, 0, 0, 0, "this context never had a 3DSTATE_URB_ALLOC_VS"},
+      {0x7858, 2, 0xffff, 10, "has 10 entries for vertices"},
+      {0x7858, 1, 0, 1000 << 10, "and the URB has 768 KiB"},
+      {0x781b, 2, 0, BIT(31), "tessellation, which isn't simulated"},
+      {0x7811, 7, 0, 1, "a geometry shader, which isn't simulated"},
+      {0x791e, 1, BIT(11), 0, "14019857787"},
+      {0x7820, 1, 0, 0, "enables no kernel"},
+      {0x780d, 1, 0, 2 << 1, "3DSTATE_MULTISAMPLE says 4"},
+  };
+  if (freopen(SAID, "w", stderr) == NULL) return 2;
+  setvbuf(stderr, NULL, _IONBF, 0);
+  int bad = 0;
+  for (u32 i = 0; i < COUNT(ALL); i++) {
+    FILE *f = fopen(name, "rb");
+    if (f == NULL) return 2;
+    u64 batch;
+    const u32 space = load(f, name, &batch);
+    fclose(f);
+    u32 *w;
+    for (u32 n = 0; (w = command(batch, ALL[i].op, n)) != NULL; n++) {
+      const u32 many = length(w[0]);
+      if (ALL[i].word == 0) {
+        // (Empty ones are in its place, so that others of the kind are still counted from the first.)
+        for (u32 k = 0; k < many; k++) w[k] = 0;
+        n--;
+      } else if (ALL[i].op == 0x7820) w[1] &= ~1u, w[8] &= ~1u;
+      else w[ALL[i].word] = (w[ALL[i].word] & ~ALL[i].clear) | ALL[i].set;
+    }
+    fseek(stderr, 0, SEEK_END);
+    const long from = ftell(stderr);
+    draw(space, batch, false);
+    if (!was_said(ALL[i].said, from)) {
+      printf("%s with a mistake in command %04x: it isn't told that \"%s\"\n", name, ALL[i].op, ALL[i].said);
+      bad = 1;
+    }
+    free(piece);
+  }
+  return bad;
+}
+
 int main(int argc, char **argv) {
   if (argc < 2) return fprintf(stderr, "%s FILE OUT, or %s FILE...\n", argv[0], argv[0]), 2;
+  const bool wrong_ones = argc == 3 && strcmp(argv[1], "-m") == 0;
+  if (wrong_ones) {
+    setenv("SECONDS_MOST", "2", 1);
+    card_new(c);
+    set_right();
+    return mistakes(argv[2]);
+  }
   const bool out = argc == 3 && access(argv[2], F_OK) != 0;
   c->o.verbose = getenv("VERBOSE") != NULL;
   card_new(c);

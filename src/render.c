@@ -70,6 +70,13 @@ void render_stop(struct card *c, enum engine e) {
   struct render *r = c->render;
   if (r->working == &r->contexts[e]) pool_stop(r->pool);
 }
+void render_fresh(struct card *c, enum engine e) {
+  struct context *x = &c->render->contexts[e];
+  render_stop(c, e);
+  memset(x->state.sent, 0, sizeof x->state.sent);
+  x->written_n = 0;
+  x->walked = false;
+}
 void render_save(struct card *c, enum engine e, void *to) { memcpy(to, &c->render->contexts[e].state, sizeof(struct state)); }
 void render_load(struct card *c, enum engine e, const void *from) {
   struct context *x = &c->render->contexts[e];
@@ -142,8 +149,15 @@ static bool keep(struct context *x, const u32 *w, u32 n) {
   if (p < 0) return false;
   switch (op) {
   case OP_SBA:
+    // (Before the first draw there's nothing yet that could be lost.)
+    for (u32 i = 0; i < x->written_n; i++)
+      if (x->written[i].unflushed && (w[4] & 1) && memcmp(&w[4], words_of(s, op) + 4, 8) != 0) {
+        say(x->c, WRONG, "%s: STATE_BASE_ADDRESS moves surfaces' states while what was drawn is still in the render cache: PIPE_CONTROL with a stall and "
+                         "Render Target Cache Flush has to come first (workarounds 14016407139 and 18039438632)",
+            x->job.who);
+        break;
+      }
     base_addresses(x, w);
-    // The state cache keeps what it had by the old ones; Mesa invalidates it at once (iris: flush_after_state_base_change()).
     break;
   case OP_DST: depth_stencil(s, w); break;
   case OP_DBT: {
@@ -254,6 +268,7 @@ void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1) {
   const u32 w[2] = {flags0, flags1};
   x->job = *j;
   if (on(w, PC_InstructionCacheInvalidateEnable)) eu_invalidate(c);
+  if (on(w, PC_StateCacheInvalidationEnable)) x->walked = false;
   const bool flushed = on(w, PC_RenderTargetCacheFlushEnable) || on(w, PC_DepthCacheFlushEnable);
   const bool stalls = on(w, PC_CommandStreamerStallEnable) || on(w, PC_DepthStallEnable) || get(w, PC_PostSyncOperation) != 0;
   caches_do(x, flushed && stalls, on(w, PC_TextureCacheInvalidationEnable));
@@ -318,6 +333,7 @@ enum result render_command(struct card *c, const struct job *j, const u32 *words
   x->draws++;
   r->request.n = least(n, COUNT(r->request.words));
   memcpy(r->request.words, w, r->request.n * 4);
+  if (walker || op == OP_EID) dispatch_check(x, PACKETS[p].name);
   if (walker || op == OP_EID) return pool_start(r->pool, x, compute_run, &r->request);
   if (j->engine != RCS0) {
     say(c, WRONG, "%s: %s, which only the render engine carries out", j->who, PACKETS[p].name);

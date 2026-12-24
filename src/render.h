@@ -240,6 +240,8 @@ struct context {
   u32 written_n;
   /** Draws so far. */
   u64 draws;
+  /** A compute engine had a walker, and no command since that a workaround wants after it. */
+  bool walked;
   struct job job;
   struct pool *pool;
 };
@@ -353,3 +355,5 @@ struct request {
 };
 /** Said once a draw begins: what the state lacks, or has that the card doesn't bear (render_say.c). false: nothing can be drawn by it. */
 bool state_check(struct context *x, const char *what, bool indexed);
+/** The same for a dispatch. */
+void dispatch_check(struct context *x, const char *what);
