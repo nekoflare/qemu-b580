@@ -17,7 +17,8 @@
 #include <vulkan/vulkan_core.h>
 
 /** How long something may take before it counts as lost. (The kernel's driver gives up earlier, and says so.) */
-enum { FLIGHTS = 4, PATIENCE_S = 20 };
+enum { FLIGHTS = 4, PATIENCE_S = 20, PUSH_MOST = 176 };
+_Static_assert(sizeof(struct gpu_push) <= PUSH_MOST, "push constants don't fit");
 #define FUNCTIONS(f)                                                                                                                 \
   f(DestroyDevice) f(GetDeviceQueue) f(CreateBuffer) f(DestroyBuffer) f(GetBufferMemoryRequirements) f(AllocateMemory) f(FreeMemory) \
   f(BindBufferMemory) f(MapMemory) f(GetBufferDeviceAddress) f(CreateShaderModule) f(DestroyShaderModule) f(CreatePipelineLayout)    \
@@ -205,6 +206,7 @@ static const char *wanted(struct features *f, struct gpu_can *can) {
 #undef NEED
 #undef LIKE
 #undef CLEAR
+  if (!h.v13.computeFullSubgroups) can->subgroup_least = can->subgroup_most = 0;
   can->float64 = h.base.features.shaderFloat64;
   can->atomics64 = h.v12.shaderBufferInt64Atomics;
   can->shared_atomics64 = h.v12.shaderSharedInt64Atomics;
@@ -287,11 +289,12 @@ static bool device(struct gpu_device *d, const char *name, char *why, size_t n) 
     snprintf(why, n, "%s has no Vulkan 1.3", d->name);
     return false;
   }
-  if (p.properties.limits.maxPushConstantsSize < sizeof(struct gpu_push)) {
-    snprintf(why, n, "%s has room for %u bytes of push constants, and %zu are needed", d->name, p.properties.limits.maxPushConstantsSize, sizeof(struct gpu_push));
+  if (p.properties.limits.maxPushConstantsSize < PUSH_MOST) {
+    snprintf(why, n, "%s has room for %u bytes of push constants, and %u are needed", d->name, p.properties.limits.maxPushConstantsSize, PUSH_MOST);
     return false;
   }
   struct gpu_can *can = &d->can;
+  can->cpu = d->cpu;
   can->invocations = p.properties.limits.maxComputeWorkGroupInvocations;
   if (p.properties.limits.maxComputeWorkGroupSize[0] < can->invocations) can->invocations = p.properties.limits.maxComputeWorkGroupSize[0];
   can->shared = p.properties.limits.maxComputeSharedMemorySize;
@@ -367,7 +370,7 @@ static bool device(struct gpu_device *d, const char *name, char *why, size_t n) 
   memory(d->physical, &d->memory);
   d->GetDeviceQueue(d->device, queue, 0, &d->queue);
 
-  const VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(struct gpu_push)};
+  const VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, PUSH_MOST};
   const VkPipelineLayoutCreateInfo layout = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
   const VkCommandPoolCreateInfo pool = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
                                         .queueFamilyIndex = queue};
@@ -489,17 +492,23 @@ void gpu_buffer_free(struct gpu_device *d, struct gpu_buffer *b) {
 
 // ------------------------------------------------------------- pipelines
 
-struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup) {
+struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup, const u32 *constants, u32 constants_n) {
   if (d->lost != NULL) return NULL;
   const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = count * 4ull, .pCode = words};
   VkShaderModule module;
   if (!fine(d, d->CreateShaderModule(d->device, &info, NULL, &module), "making a shader")) return NULL;
   const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo size = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = subgroup};
+  VkSpecializationMapEntry each[8];
+  if (constants_n > COUNT(each)) bug("a shader has too many constants");
+  for (u32 n = 0; n < constants_n; n++) each[n] = (VkSpecializationMapEntry){n, n * 4, 4};
+  const VkSpecializationInfo special = {constants_n, each, constants_n * 4, constants};
   const VkComputePipelineCreateInfo pipeline = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = subgroup != 0 ? &size : NULL,
-                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main"},
+                .flags = subgroup != 0 ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+                .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main",
+                .pSpecializationInfo = constants_n != 0 ? &special : NULL},
       .layout = d->layout};
   VkPipeline made = VK_NULL_HANDLE;
   const bool good = fine(d, d->CreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &pipeline, NULL, &made), "making a pipeline");
@@ -526,9 +535,10 @@ static void next(struct gpu_device *d) {
           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
 }
 static bool waited(struct gpu_device *d, u64 number) {
+  // (llvmpipe compiles a shader when it's first dispatched.)
   if (d->lost != NULL) return false;
   const VkSemaphoreWaitInfo info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &d->done, .pValues = &number};
-  return fine(d, d->WaitSemaphores(d->device, &info, PATIENCE_S * 1000 * MS), "waiting for a dispatch");
+  return fine(d, d->WaitSemaphores(d->device, &info, (d->cpu ? 6 : 1) * PATIENCE_S * 1000 * MS), "waiting for a dispatch");
 }
 bool gpu_begin(struct gpu_device *d) {
   // The one that had this command buffer before has to be done.
@@ -601,7 +611,7 @@ bool gpu_device_is_cpu(const struct gpu_device *d) { return false; }
 bool gpu_buffer_new(struct gpu_device *d, struct gpu_buffer *b, u64 size, enum gpu_home home) { return false; }
 bool gpu_buffer_import(struct gpu_device *d, struct gpu_buffer *b, void *at, u64 size) { return false; }
 void gpu_buffer_free(struct gpu_device *d, struct gpu_buffer *b) {}
-struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup) { return NULL; }
+struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup, const u32 *constants, u32 constants_n) { return NULL; }
 void gpu_pipeline_free(struct gpu_device *d, struct gpu_pipeline *p) {}
 bool gpu_begin(struct gpu_device *d) { return false; }
 void gpu_copy(struct gpu_device *d, const struct gpu_buffer *from, u64 from_at, const struct gpu_buffer *to, u64 to_at, u64 size) {}

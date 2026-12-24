@@ -1,5 +1,5 @@
-// Surfaces as the sampler's functions on the host's GPU read them: gpu_surface.c
-// makes them ready of the guest's states, src/gpu/library.comp has the same struct.
+// Surfaces as the sampler on the host's GPU reads them: gpu_surface.c
+// makes them ready of the guest's states, src/gpu/sampler.comp has the same struct.
 #pragma once
 #include "gpu_device.h"
 #include "render.h"
@@ -19,7 +19,7 @@ struct gpu_surface {
   /** Where levels are: x and y (upper half), and z. */
   u32 at[LEVELS], z[LEVELS];
 };
-_Static_assert(sizeof(struct gpu_surface) == 216 && offsetof(struct gpu_surface, at) == 96, "library.comp counts on it");
+_Static_assert(sizeof(struct gpu_surface) == 216 && offsetof(struct gpu_surface, at) == 96, "sampler.comp counts on it");
 /** `flags`; a codec from bit 8 on, and enum spread from 12 on. */
 enum { SURFACE_FLOATS = 1, SURFACE_SRGB = 2, SURFACE_ARRAY = 4, SURFACE_PLAIN = 8, SURFACE_INTERLEAVED = 16, SURFACE_OPAQUE = 32 };
 
@@ -30,3 +30,5 @@ void gpu_surfaces_free(struct gpu_surfaces *a);
 void gpu_surfaces_ready(struct gpu_surfaces *a, struct worker *w, struct gpu_push *push);
 /** A thread wants the one whose state is there: whether it has it now. */
 bool gpu_surface_want(struct gpu_surfaces *a, struct worker *w, const struct shader *s, u64 state);
+/** The same, by a message's slot of the binding table. */
+bool gpu_surface_want_slot(struct gpu_surfaces *a, struct worker *w, const struct shader *s, u32 slot);

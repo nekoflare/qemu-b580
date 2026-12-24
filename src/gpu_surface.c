@@ -159,3 +159,8 @@ bool gpu_surface_want(struct gpu_surfaces *a, struct worker *w, const struct sha
   slot_out(a, at % SLOTS);
   return true;
 }
+bool gpu_surface_want_slot(struct gpu_surfaces *a, struct worker *w, const struct shader *s, u32 slot) {
+  const u64 at = s->binding_table + slot * 4;
+  u32 words[16];
+  return words_of(w->x->c, &a->space, at & ~63ull, words) && gpu_surface_want(a, w, s, s->surfaces + (words[at / 4 % 16] & ~63u));
+}

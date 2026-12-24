@@ -4,6 +4,7 @@
 #pragma once
 #include "gpu.h"
 #include "gpu_device.h"
+#include "gpu_sampler.h"
 #include "gpu_surface.h"
 #include "gpu_table.h"
 #include "render.h"
@@ -15,11 +16,13 @@ struct gpu {
   struct gpu_device *d;
   struct gpu_table *table;
   struct gpu_surfaces *surfaces;
+  struct gpu_samplers *samplers;
   /** For tests: programs are waited for, and nothing's left to the CPU because that may be faster. */
   bool always;
   struct gpu_programs *programs;
-  /** gpu_batch.c's. */
-  struct gpu_buffer near, far;
+  /** gpu_batch.c's: what threads begin with; what they leave; and that of it which the CPU wants, where it has it. */
+  struct gpu_buffer near, middle, far;
+  struct gpu_pipeline *pack;
   /** What it did: dispatches, threads that came to their end, that the CPU finished, or began anew; and the time it took, in ns. */
   u64 dispatches, ended, stopped, lost, ns;
   /** Of pixels: what the CPU's workers took to gather threads, all of the GPU's part as worker 0 saw it, and to finish them. */
@@ -31,6 +34,21 @@ void gpu_free(struct gpu *g);
 /** For whoever finds that it was lost. */
 void gpu_is_lost(struct gpu *g);
 
+/** A message to the sampler, for all threads that are at it; and the program's module that goes on behind it, which may lead to the next. */
+struct gpu_link {
+  struct gpu_sampling sampling;
+  struct gpu_pipeline *sampler;
+  /** NULL: from there on it's the CPU's. */
+  struct gpu_pipeline *goes_on;
+  /** The slot of its surface, if that's by the binding table, and whether any thread ever asked for it: then it's made ready beforehand. */
+  u32 slot;
+  bool wanted;
+};
+/** A place where the CPU goes on with most threads, and which of the registers that are kept are still wanted there. */
+struct gpu_final {
+  u32 ip, many;
+  u8 places[32], grfs[32];
+};
 /** A program as the GPU has it. */
 struct gpu_program {
   struct gpu_program *more;
@@ -42,6 +60,15 @@ struct gpu_program {
   /** What came of the translator, but for the words. */
   struct gpu_made made;
   u32 kept;
+  /** Its messages to the sampler, by where they are in it, and those that are done there. */
+  struct gpu_message *messages;
+  struct gpu_link *links;
+  u32 messages_n, links_n;
+  /** How often one after the other all links are gone through in a submission, as there are loops; and batches since that was last less. */
+  u32 turns, turned;
+  /** Where threads are likely to come back; and the most registers that any of these places wants. */
+  struct gpu_final finals[2];
+  u32 packed, targets[2];
   /** It changes memory by atomics, which the CPU's and the GPU's don't agree on: only one of the two may be at it at a time. */
   bool atomics;
   /** Backward jumps a thread may do before it has to stop. */
@@ -81,8 +108,12 @@ struct gpu_batch {
   const u32 *hows;
   const struct gpu_left *lefts;
   const u8 *registers, *slm;
+  /** Registers of those at one of the program's `finals`: in that place's order, `packed` for each thread. `registers` has those of others. */
+  const u8 *wanted;
   struct gpu_push push;
 };
+/** The pipeline that all batches have in the end. */
+struct gpu_pipeline *gpu_pack_new(struct gpu_device *d);
 /** How many threads fit into a batch at most. */
 u32 gpu_batch_most(const struct gpu *g, const struct gpu_program *p);
 bool gpu_batch_new(struct gpu *g, struct gpu_batch *b);

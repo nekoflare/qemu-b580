@@ -31,6 +31,8 @@
 // the CPU does it then, and says what's to be said.
 #define _GNU_SOURCE
 #include "gpu_table.h"
+#include "render.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,6 +69,8 @@ struct piece {
   /** Its copy in the GPU's memory, and what's in that, on this side. While `epoch` is the table's, it's as good as what it's of. */
   struct gpu_buffer copy, same;
   u64 epoch;
+  /** Pages of it that weren't the same any more when that was looked at last. */
+  u64 changed[ROWS / 64];
 };
 struct region {
   /** The guest's address / 2 MiB, + 1. */
@@ -414,63 +418,92 @@ void gpu_table_spent(struct gpu_table *t, u64 ns) {
   t->spent += ns;
   t->spent_in_all += ns;
 }
-/** Has the GPU copy so much of what's on this side of a piece's copy. */
-static bool copy_part(struct gpu_table *t, struct piece *p, u64 at, u64 bytes, bool *begun) {
-  if (!*begun) {
+/** Pieces whose copies are to be made, or looked at: what's in memory goes to this side of the copy, by all workers. */
+static struct {
+  struct piece *piece[PIECES];
+  u32 n;
+  _Atomic u32 next;
+} due;
+static void look_at(struct worker *w, void *arg) {
+  for (u32 n; (n = atomic_fetch_add(&due.next, 1)) < due.n && pool_goes_on(w);) {
+    struct piece *const p = due.piece[n];
+    u8 *const same = p->same.map;
+    const bool new = p->epoch == 0;
+    memset(p->changed, 0, sizeof p->changed);
+    for (u64 at = 0; at < p->bytes; at += PAGE) {
+      if (!new && memcmp(same + at, p->host + at, PAGE) == 0) continue;
+      memcpy(same + at, p->host + at, PAGE);
+      p->changed[at / PAGE / 64] |= BIT64(at / PAGE % 64);
+    }
+    // (Whoever is called off halfway hasn't said so: then it's none that's good.)
+    p->epoch = ONES;
+  }
+}
+/** Pages that have changed are copied by the GPU, as many as lie together in one go. */
+static void copy_changed(struct gpu_table *t, struct piece *p) {
+  for (u64 at = 0; at < p->bytes;) {
+    if ((p->changed[at / PAGE / 64] >> at / PAGE % 64 & 1) == 0) {
+      at += PAGE;
+      continue;
+    }
+    const u64 from = at;
+    while (at < p->bytes && (p->changed[at / PAGE / 64] >> at / PAGE % 64 & 1) != 0) at += PAGE;
+    gpu_copy(t->d, &p->same, from, &p->copy, from, at - from);
+    t->copied += at - from;
+  }
+}
+/** All that's due is made to be what memory has now. false: it isn't, for now. */
+static bool copy_now(struct gpu_table *t, struct worker *w) {
+  for (u32 n = 0; n < due.n; n++) {
+    struct piece *const p = due.piece[n];
+    if (p->copy.at != 0) {
+      t->compared += p->bytes;
+      continue;
+    }
+    if (gpu_buffer_new(t->d, &p->copy, p->bytes, GPU_NEAR) && gpu_buffer_new(t->d, &p->same, p->bytes, GPU_FAR)) {
+      t->copies_n++;
+      p->epoch = 0;
+      continue;
+    }
+    gpu_buffer_free(t->d, &p->copy);
+    gpu_buffer_free(t->d, &p->same);
+    due.piece[n--] = due.piece[--due.n];
+  }
+  atomic_store(&due.next, 0);
+  if (due.n > 1) pool_all(w, look_at, NULL);
+  else look_at(w, NULL);
+  if (!pool_goes_on(w)) {
+    // (Which of them were looked at isn't known: all are made anew.)
+    for (u32 n = 0; n < due.n; n++) due.piece[n]->epoch = 0;
+    return false;
+  }
+  bool any = false;
+  for (u32 n = 0; n < due.n; n++)
+    for (u32 k = 0; k < ROWS / 64; k++) any |= due.piece[n]->changed[k] != 0;
+  if (any) {
     if (!gpu_begin(t->d)) return false;
     gpu_together(t->d);
-    *begun = true;
+    for (u32 n = 0; n < due.n; n++) copy_changed(t, due.piece[n]);
+    if (gpu_submit(t->d) == 0) return false;
   }
-  gpu_copy(t->d, &p->same, at, &p->copy, at, bytes);
-  t->copied += bytes;
-  return true;
-}
-/** A piece's copy is what memory has now. */
-static bool copy_now(struct gpu_table *t, struct piece *p, bool *begun) {
-  if (p->copy.at == 0) {
-    if (!gpu_buffer_new(t->d, &p->copy, p->bytes, GPU_NEAR)) return false;
-    if (!gpu_buffer_new(t->d, &p->same, p->bytes, GPU_FAR)) {
-      gpu_buffer_free(t->d, &p->copy);
-      return false;
-    }
-    t->copies_n++;
-    memcpy(p->same.map, p->host, p->bytes);
-    if (!copy_part(t, p, 0, p->bytes, begun)) return false;
-  } else {
-    // Pages that have changed, as many as lie together in one go.
-    u8 *const same = p->same.map;
-    u64 from = 0, n = 0;
-    t->compared += p->bytes;
-    for (u64 at = 0; at < p->bytes; at += PAGE) {
-      if (memcmp(same + at, p->host + at, PAGE) == 0) continue;
-      memcpy(same + at, p->host + at, PAGE);
-      if (n != 0 && from + n != at) {
-        if (!copy_part(t, p, from, n, begun)) return false;
-        n = 0;
-      }
-      if (n == 0) from = at;
-      n += PAGE;
-    }
-    if (n != 0 && !copy_part(t, p, from, n, begun)) return false;
-  }
-  p->epoch = t->epoch;
+  for (u32 n = 0; n < due.n; n++) due.piece[n]->epoch = t->epoch;
   return true;
 }
 /** Whether it's time to have copies of what's only read, or to look again whether those there are still hold: if so, that's done. */
-static void weigh(struct gpu_table *t, struct space_table *s) {
+static void weigh(struct gpu_table *t, struct worker *w, struct space_table *s) {
   if (t->spent < COMPARING && !t->eager) return;
   // What there is to do: pieces that aren't written, of regions that aren't.
   static u64 seen[PIECES];
   static u32 count;
   count++;
-  u32 old = 0, new = 0;
+  u32 old = 0, new = 0, made = 0;
   for (int turn = 0; turn < 2; turn++) {
-    bool begun = false, good = true;
+    due.n = 0;
     const bool makes = t->eager || t->spent_in_all >= (u64)new * COPYING;
     if (turn == 1 && (old + (makes ? new : 0) == 0 || (!t->eager && t->spent < (u64)old * COMPARING))) return;
     for (u32 i = 0; i < s->n; i++) {
       const struct region *const r = s->regions[i];
-      for (u32 k = 0, last = 0; k < ROWS && !r->writes && good; k++) {
+      for (u32 k = 0, last = 0; k < ROWS && !r->writes; k++) {
         const u32 n = r->to[k].piece;
         if (n == 0 || n == last) continue;
         last = n;
@@ -481,11 +514,11 @@ static void weigh(struct gpu_table *t, struct space_table *s) {
         if (turn == 0) {
           old += there;
           new += !there && t->copies_n + new < COPIES_MOST;
-        } else if (there || (makes && t->copies_n < COPIES_MOST)) good = copy_now(t, p, &begun);
+        } else if (there || (makes && made++ < new)) due.piece[due.n++] = p;
       }
     }
     if (turn == 0) continue;
-    if (begun && gpu_submit(t->d) == 0) return;
+    if (due.n == 0 || !copy_now(t, w)) return;
     if (makes) t->spent_in_all = 0;
     t->copies = true;
     t->spent = 0;
@@ -502,7 +535,7 @@ static void copies_hold(struct gpu_table *t, struct space_table *s) {
   t->copies = false;
   for (u32 i = 0; i < s->n; i++) region_tell(t, s, i);
 }
-bool gpu_table_ready(struct gpu_table *t, const struct space *space, struct gpu_push *push) {
+bool gpu_table_ready(struct gpu_table *t, struct worker *w, const struct space *space, struct gpu_push *push) {
   if (t->full || t->age != guest_age(t->c)) {
     drop_all(t);
     t->age = guest_age(t->c);
@@ -522,7 +555,7 @@ bool gpu_table_ready(struct gpu_table *t, const struct space *space, struct gpu_
     } else if (other) region_tell(t, s, i);
   }
   copies_hold(t, s);
-  if (t->direct) weigh(t, s);
+  if (t->direct) weigh(t, w, s);
   push->table = s->hash.at;
   push->regions = s->slots_n - 1;
   return true;

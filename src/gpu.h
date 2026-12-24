@@ -10,11 +10,13 @@
 // a message to the sampler, a loop that's too long for one dispatch) is no
 // special case: the thread stops there, says where, and leaves its registers.
 // A pixel's thread ends so, too: it stops at its message to the render target,
-// which the CPU then carries out as always, with depth and blending.
+// which the CPU then carries out as always, with depth and blending. And one
+// that asks the sampler stops, too: the runtime has a shader of its own do that
+// for all threads, and another module of the program goes on (gpu_ask's `from`).
 //
-// An invocation is a thread of the EU's, with all its lanes. (Code may later
-// have one for each lane: struct gpu_made says how many make a thread. So a
-// thread's things are always found by its number, never by the invocation's.)
+// An invocation is a thread of the EU's, with all its lanes, or one lane of
+// it: struct gpu_made says how many make a thread. A thread's things are always
+// found by its number, never by the invocation's.
 //
 //   - A workgroup is one group of `group` threads, and thread t of group g is
 //     number g * group + t. Threads of no group (pixels', vertices') are
@@ -199,6 +201,9 @@ struct gpu_can {
   bool atomics64, shared_atomics64, float_add, float_min_max;
   /** Shared memory may be a Block with offsets, seen as numbers of several sizes, 8 and 16 bits too (SPV_KHR_workgroup_memory_explicit_layout). */
   bool shared_bytes;
+  /** It's no GPU but llvmpipe, which reads memory by an address that's the same for all invocations, as it can tell, even where none runs
+   *  (sampler.comp's apart()). */
+  bool cpu;
   /** Subgroup sizes that can be asked for. */
   u32 subgroup_least, subgroup_most;
   /** Invocations of a workgroup, and bytes of shared memory, at the most. */
@@ -246,5 +251,10 @@ struct gpu_made {
  * it's given, and says nothing. The code isn't to be trusted.
  */
 bool gpu_code(const struct gpu_ask *a, struct gpu_made *m);
+/**
+ * Which registers are still wanted of a thread that's at `ip`, where it stopped: a bit each, all of them among `kept`. false: that's no such
+ * place. Of threads there no more than these come back.
+ */
+bool gpu_code_wants(const struct gpu_ask *a, u32 ip, u64 regs[4]);
 /** What the runtime calls: gpu_code(), or what a test has instead. */
 extern bool (*gpu_translate)(const struct gpu_ask *a, struct gpu_made *m);

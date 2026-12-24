@@ -7,8 +7,9 @@ struct gpu_table;
 struct gpu_table *gpu_table_new(struct card *c, struct gpu_device *d);
 void gpu_table_free(struct gpu_table *t);
 /** To be called right before a dispatch: what has changed of the pages that are in an address space's table is looked up again. Sets the push
- *  constants that are of the table. false: there can't be one now. */
-bool gpu_table_ready(struct gpu_table *t, const struct space *s, struct gpu_push *push);
+ *  constants that are of the table. false: there can't be one now. By worker 0, who has the others help. */
+struct worker;
+bool gpu_table_ready(struct gpu_table *t, struct worker *w, const struct space *s, struct gpu_push *push);
 /** Somebody stopped for want of an address: its 2 MiB come into the table, if they may. Whether that changed anything. */
 bool gpu_table_want(struct gpu_table *t, const struct space *s, u64 va, bool write);
 /** Commands that have to come after a dispatch, before it's submitted. */
