@@ -1,0 +1,95 @@
+// A program's machine code, as the GPU's translator is given it: how long it is
+// (nothing says that: it's to be read), and whether it's still what it was.
+#include "eu.h"
+#include "gpu_text.h"
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+  /** A program's length at most, in bytes. */
+  CODE_MOST = 256 * 1024,
+  TEXTS = 1024,
+};
+struct gpu_texts {
+  struct gpu_text texts[TEXTS];
+};
+struct gpu_texts *gpu_texts_new(void) { return calloc(1, sizeof(struct gpu_texts)); }
+void gpu_texts_free(struct gpu_texts *all) {
+  for (u32 i = 0; all != NULL && i < TEXTS; i++) free(all->texts[i].bytes);
+  free(all);
+}
+
+/** Reads whole pages of code, from `at` on: false if they're not there. Nothing's said of that: whoever runs it will. */
+static bool more_code(struct card *c, const struct space *s, u64 at, u8 **bytes, u32 *n) {
+  struct region_look l;
+  bool writable, plain;
+  space_look(c, s, at + *n, &l);
+  const u64 va = at + *n, e = l.pages != NULL ? l.pages[va / PAGE % 512] : l.large;
+  const u8 *const from = entry_look(c, e, va, l.pages == NULL, &writable, &plain);
+  const u32 part = PAGE - (u32)(va % PAGE);
+  if (from == NULL || *n + part > CODE_MOST) return false;
+  u8 *const larger = realloc(*bytes, *n + part + 16);
+  if (larger == NULL) return false;
+  memcpy(larger + *n, from + va % PAGE, part);
+  memset(larger + *n + part, 0, 16);
+  *bytes = larger;
+  *n += part;
+  return true;
+}
+/** How long a program is: to its last message, or past the furthest that's jumped to. 0: it isn't one that ends, or it's not known where it goes. */
+static u32 length_of(struct card *c, const struct space *s, struct gpu_text *k) {
+  u32 furthest = 0;
+  k->n = 0;
+  k->atomics = false;
+  for (u32 at = 0;;) {
+    while (at + 16 > k->n)
+      if (!more_code(c, s, k->at, &k->bytes, &k->n)) return 0;
+    u32 words[4];
+    struct inst i;
+    memcpy(words, k->bytes + at, 16);
+    if (eu_decode(words, &i) != NULL) return 0;
+    if (i.form == FORM_BRANCH) {
+      if (i.op == OP_CALL || i.op == OP_CALLA || i.op == OP_RET || i.src[0].file != IMM) return 0;
+      const i64 to[2] = {(i64)at + i.jip, (i64)at + i.uip};
+      for (int n = 0; n < (i.op == OP_JMPI || i.op == OP_WHILE ? 1 : 2); n++) {
+        if (to[n] < 0 || to[n] >= CODE_MOST || to[n] % 8 != 0) return 0;
+        if (to[n] > furthest) furthest = (u32)to[n];
+      }
+    }
+    if (i.form == FORM_SEND && (i.function == TO_UGM || i.function == TO_TGM)) {
+      const u32 op = i.descriptor & 63;
+      k->atomics |= i.descriptor_in_a0 || (op >= 8 && op < 31);
+    }
+    at += i.bytes;
+    if (i.form == FORM_SEND && i.ends && at > furthest) return at;
+  }
+}
+static bool same_code(struct card *c, const struct space *s, const struct gpu_text *k) {
+  for (u32 done = 0; done < k->n;) {
+    const u64 va = k->at + done;
+    struct region_look l;
+    bool writable, plain;
+    space_look(c, s, va, &l);
+    const u8 *const from = entry_look(c, l.pages != NULL ? l.pages[va / PAGE % 512] : l.large, va, l.pages == NULL, &writable, &plain);
+    u32 part = PAGE - (u32)(va % PAGE);
+    if (part > k->n - done) part = k->n - done;
+    if (from == NULL || memcmp(from + va % PAGE, k->bytes + done, part) != 0) return false;
+    done += part;
+  }
+  return true;
+}
+const struct gpu_text *gpu_text_at(struct gpu_texts *all, struct card *c, const struct space *s, u64 at) {
+  at &= 0xffffffffffffull;
+  struct gpu_text *const k = &all->texts[(at / 64 ^ at >> 16 ^ s->root >> 12) % TEXTS];
+  if (k->at == at && k->root == s->root && k->n != 0 && same_code(c, s, k)) return k->good ? k : NULL;
+  k->at = at;
+  k->root = s->root;
+  const u32 n = at % 8 == 0 ? length_of(c, s, k) : 0;
+  k->good = n != 0;
+  // (One that's none is known by what was read of it.)
+  if (n != 0) {
+    k->n = n;
+    memset(k->bytes + n, 0, 16);
+  }
+  return k->good ? k : NULL;
+}

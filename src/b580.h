@@ -265,6 +265,9 @@ struct options {
   bool watch_ggtt;
   /** GuC's own code is run, instead of what's done here in its place. */
   bool ucode;
+  /** Shaders may run on the host's GPU: the first real one, or the one whose name has that in it. */
+  bool gpu;
+  const char *gpu_name;
   /** How large BAR 2 is: 16 GiB, or a smaller power of two, as in computers whose firmware leaves it small. */
   u64 bar2;
 };
@@ -315,6 +318,9 @@ struct card {
   struct guc *guc;
   struct engines *engines;
   struct render *render;
+  /** The host's GPU (gpu.c), once it was wanted; or it's known that there's none. */
+  struct gpu *gpu;
+  bool gpu_none;
   struct display *display;
   struct window *window;
   struct input *input;
