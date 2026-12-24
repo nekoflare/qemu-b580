@@ -317,29 +317,46 @@ static const u32 *corner(const struct draw *d, u32 v) { return (const u32 *)(voi
 
 // ---------------------------------------------------------------- stream output
 
+/** Where the next vertex goes in each buffer is in registers; a buffer's command can have them loaded before, and kept in memory after. */
+static void stream_from(struct worker *w, struct draw *d) {
+  for (u32 b = 0; b < 4; b++) {
+    u32 *const sob = (u32 *)packet(&d->x->state, OP_SOB + b) + 1;
+    if (!on(sob, SOBB_StreamOffsetWriteEnable)) continue;
+    u32 from = (u32)get(sob, SOBB_StreamOffset);
+    if (from == ~0u && !reach_read(&w->reach, get(sob, SOBB_StreamOutputBufferOffsetAddress), &from, 4)) return;
+    poke(d->x->c, 0x5280 + b * 4, from);
+    // (Once for each such command.)
+    sob[0] &= ~BIT(SOBB_StreamOffsetWriteEnable);
+  }
+}
 static void stream_out(struct worker *w, struct draw *d) {
   const struct state *s = d->state;
   const u32 *so = packet(s, OP_SO);
   if (!on(so, SO_SOFunctionEnable)) return;
+  stream_from(w, d);
   // Without a geometry shader there's stream 0 only.
   const u32 entries = least(s->decls[1] & 255, 128), chosen = s->decls[0] & 15;
   const u32 pitches[4] = {(u32)get(so, SO_Buffer0SurfacePitch), (u32)get(so, SO_Buffer1SurfacePitch), (u32)get(so, SO_Buffer2SurfacePitch),
                           (u32)get(so, SO_Buffer3SurfacePitch)};
   u32 offsets[4];
   for (u32 b = 0; b < 4; b++) offsets[b] = peek(d->x->c, 0x5280 + b * 4);
+  // Of a strip every other triangle is turned around, by its first two vertices or its last ones.
+  static const u8 orders[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}};
+  const u32 turned = 1 + on(so, SO_ReorderMode);
   for (u32 i = 0; i < d->batch.n; i++) {
     const u32 corners = d->batch.one[i].corners;
+    const u8 *const order = orders[d->batch.one[i].odd ? turned : 0];
     d->wanted[0]++;
     bool room = true;
     for (u32 b = 0; b < 4; b++) {
       if (!(chosen >> b & 1)) continue;
       const u32 *sob = packet(s, OP_SOB + b) + 1;
-      if (on(sob, SOBB_SOBufferEnable) && (u64)offsets[b] + corners * pitches[b] > (get(sob, SOBB_SurfaceSize) + 1) * 4) room = false;
+      if (!on(sob, SOBB_SOBufferEnable) || (u64)offsets[b] + corners * pitches[b] > (get(sob, SOBB_SurfaceSize) + 1) * 4) room = false;
     }
     if (!room) continue;
     d->streamed[0]++;
     for (u32 v = 0; v < corners; v++) {
-      const u32 *from = corner(d, d->batch.one[i].v[v]);
+      const u32 *from = corner(d, d->batch.one[i].v[order[v]]);
       u32 at[4] = {0};
       for (u32 e = 0; e < entries; e++) {
         const u32 decl = s->decls[2 + e * 2] & 0xffff;
@@ -356,7 +373,11 @@ static void stream_out(struct worker *w, struct draw *d) {
     for (u32 b = 0; b < 4; b++)
       if (chosen >> b & 1) offsets[b] += corners * pitches[b];
   }
-  for (u32 b = 0; b < 4; b++) poke(d->x->c, 0x5280 + b * 4, offsets[b]);
+  for (u32 b = 0; b < 4; b++) {
+    const u32 *sob = packet(s, OP_SOB + b) + 1;
+    poke(d->x->c, 0x5280 + b * 4, offsets[b]);
+    if (on(sob, SOBB_StreamOutputBufferOffsetAddressEnable)) reach_write(&w->reach, get(sob, SOBB_StreamOutputBufferOffsetAddress), &offsets[b], 4);
+  }
 }
 
 // ---------------------------------------------------------------- primitives
