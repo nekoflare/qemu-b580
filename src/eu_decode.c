@@ -390,10 +390,11 @@ const char *eu_decode(const u32 *words, struct inst *i) {
     i->dst.sub = s[0].sub = s[1].sub = 0;
     i->dst.type = s[0].type = s[1].type = UD;
     i->dst.hstride = 1;
-    // What's said by the bit of the bindless ones is said by the unit for UGM: gen_encoding.cpp, "Bspec 56890".
-    i->bindless = i->function == TO_UGM || bits(w, 39, 39);
     i->descriptor_in_a0 = bits(w, 48, 48);
     i->extended_in_a0 = bits(w, 49, 49);
+    // What's said by the bit of the bindless ones is said by the unit for UGM: gen_encoding.cpp, "Bspec 56890". (Without a0 it's one of the
+    // descriptor's own, 15: of a render target write, that the first target's alpha is in it.)
+    i->bindless = i->function == TO_UGM || (i->extended_in_a0 && bits(w, 39, 39));
     if (!i->descriptor_in_a0)
       i->descriptor = (u32)(bits(w, 123, 122) << 30 | bits(w, 71, 67) << 25 | bits(w, 55, 51) << 20 |
                             bits(w, 121, 113) << 11 | bits(w, 91, 81));
