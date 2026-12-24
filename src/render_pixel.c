@@ -432,7 +432,8 @@ struct shading {
   const struct square *squares;
   /** Samples of each lane's pixel; and once they were tested, those that are left. */
   u16 cover[LANES], left[LANES];
-  bool tested, ended;
+  /** Which halves of the thread, 16 pixels each, a message came for yet. */
+  u32 tested;
 };
 
 /** A target that's cleared at once: each pixel stands for a rectangle of them, as get_fast_clear_rect() (blorp_clear.c) has it. */
@@ -475,13 +476,13 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
     say(c, WRONG, "%s: a render target write of kind %u, which this card doesn't have", who, how);
     return false;
   }
-  if (m->ends != last)
-    say(c, WRONG, "%s: a render target write %s its thread's last message, and says it %s (Last Render Target Select): the card hangs", who,
-        m->ends ? "is" : "isn't", last ? "is" : "isn't");
+  // (The other way round is usual: of two halves of 32 pixels only the second ends the thread.)
+  if (m->ends && !last)
+    say(c, WRONG, "%s: a render target write is its thread's last message, and doesn't say so (Last Render Target Select): the card hangs", who);
   if (has_mask && d->samples == 1)
     say(c, WRONG, "%s: a render target write has a sample mask, and there's one sample: the card hangs (jay_emit_fb_write())", who);
   if (d->samples == 16 && wide) say(c, WRONG, "%s: threads of 32 pixels can't be with 16 samples", who);
-  const u32 lanes = wide ? 32 : 16, first = m->width == 16 && !wide ? m->first : 0, grfs = wide ? 2 : 1;
+  const u32 lanes = wide ? 32 : 16, first = wide ? 0 : FIELD(desc, 11, 11) * 16, grfs = wide ? 2 : 1;
   const u32 need = has_alpha * grfs + has_mask + 4 * grfs * (two ? 2 : 1) + has_z * grfs + has_stencil;
   if (m->from_grfs[0] + m->from_grfs[1] != need) {
     say(c, WRONG, "%s: a render target write has %u registers, and %u by its descriptors (%08x, %08x): the card hangs", who,
@@ -503,8 +504,9 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
 #define WORD(n, lane) (((const u32 *)(const void *)payload_at(m, (n) + (lane) / 16))[(lane) % 16])
 
   // Which samples are left of each pixel: once, by the first message, whatever its target.
-  if (!s->tested) {
-    s->tested = true;
+  const u32 halves = wide ? 3 : 1u << first / 16;
+  if ((s->tested & halves) != halves) {
+    s->tested |= halves;
     u64 passed = 0;
     for (u32 i = 0; i < lanes && first + i < LANES; i++) {
       const u32 lane = first + i;
