@@ -693,9 +693,9 @@ static void speed(const char *only, bool timed) {
     while (k->parameters[a.given] != END && k->parameters[a.given] != AI) a.given++;
     enum { MANY = 1024 };
     // The messages, made before.
-    static u8 payload[MANY][8 * GRF_BYTES];
+    static u8 payload[MANY][PARAMETERS * GRF_BYTES];
     for (u32 n = 0; n < MANY; n++) {
-      float v[8][32];
+      float v[PARAMETERS][32];
       const float s = ALL[i].scale / (float)p.width;
       for (u32 l = 0; l < 16; l++) {
         const float px = (float)(n % 64 * 8 + (l & 1) + l / 4 * 2) + 0.5f, py = (float)(n / 64 * 2 + (l >> 1 & 1)) + 0.5f;

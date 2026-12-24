@@ -155,7 +155,11 @@ static u64 encode_channel(const struct channel *c, u32 v) {
   }
   case CH_US: return (u64)held(x, 0, (float)all);
   case CH_SS: return (u64)(i64)held(x, -(float)(all >> 1) - 1, (float)(all >> 1)) & all;
-  case CH_SX: return (u64)(i64)rint((double)x * 65536) & all;
+  case CH_SX: {
+    // (Not a number is 0, and so is what's too large for any whole number of C's.)
+    const double d = rint((double)x * 65536);
+    return d >= -0x1p63 && d < 0x1p63 ? (u64)(i64)d & all : 0;
+  }
   default: return v & all;
   }
 }
