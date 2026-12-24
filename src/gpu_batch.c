@@ -200,7 +200,7 @@ static void chain(struct gpu *g, const struct gpu_batch *b, u32 groups) {
 static bool go(struct gpu *g, struct gpu_batch *b, struct worker *w, u32 groups, bool begins, u64 *ns) {
   struct gpu_program *const p = b->program;
   struct gpu_push *const push = &b->push;
-  if (!gpu_table_ready(g->table, &w->x->job.space, push)) return false;
+  if (!gpu_table_ready(g->table, w, &w->x->job.space, push)) return false;
   gpu_surfaces_ready(g->surfaces, w, push);
   for (u32 i = 0; i < p->links_n; i++)
     if (p->links[i].wanted && p->links[i].slot < 240) gpu_surface_want_slot(g->surfaces, w, b->shader, p->links[i].slot);
