@@ -16,7 +16,8 @@ card is another `b580`, with another socket.
 
 | Option | |
 |---|---|
-| `--window` | what the monitor shows, in a window (takes SDL3). The title says the mode, or why it's dark. `U` pulls the monitor's cable, and puts it in again |
+| `--window` | what the monitor shows, in a window (takes SDL3). The title says the mode, or why it's dark. `U` pulls the monitor's cable, and puts it in again (without `--input`: then all keys are the machine's; `SIGUSR2` does it, too) |
+| `--input SOCKET` | what's typed and clicked in the window goes to the machine: see [below](#keyboard-and-mouse) |
 | `--monitor dp` | the monitor is on DisplayPort (TC1) instead of HDMI (TC3), and dark until a driver trains its link; `none`: there's none. `SIGUSR2` pulls the cable, and puts it in again |
 | `--picture FILE` | the same, as a PNG or PPM in the end, and whenever the process gets `SIGUSR1` |
 | `--fatal wrong` | the card stops at the first mistake: it does nothing more, and every register reads as all ones, as with a card that's gone. The other kinds are `danger` and `unknown` |
@@ -80,6 +81,27 @@ can see what the firmware left.
 
 OVMF is in the package `edk2-ovmf` or `ovmf` of most distributions, somewhere in
 `/usr/share`.
+
+### Keyboard and mouse
+
+With `-vga none` QEMU has no window to type in; the card's has to do. Give both the
+same socket, and the machine a keyboard and a tablet (whose place on the screen is
+the pointer's):
+
+```sh
+./b580 --window --input /tmp/qmp.sock /tmp/b580.sock
+-qmp unix:/tmp/qmp.sock,server=on,wait=off
+-device qemu-xhci -device usb-kbd -device usb-tablet
+```
+
+Keys are sent by their place, so the layout is the operating system's to choose. The
+window grabs nothing: shortcuts of your own desktop stay its. Your pointer is hidden
+over the picture while the driver uses the display's own pointer (`CURCNTR`). The
+window's title says it if nothing gets to the machine: QEMU isn't there yet, or
+something else has the socket, which only one can have at a time (give QEMU a second
+`-qmp` for that).
+
+`tests/live.sh IMAGE` does all of it, with UEFI and the card as the only screen.
 
 ### While the driver doesn't draw yet
 
