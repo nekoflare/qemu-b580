@@ -142,11 +142,30 @@ static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
   later(c, now & 1 ? 100 * US : 10 * US, reset_ends, (void *)(uintptr_t)r->at);
   return (now | old) & 0xffff;
 }
+/** XE2_GLOBAL_INVAL, and XE2_TDF_CTRL for what's transient only: bit 0 goes off once it's done. */
+static void flush_ends(struct card *c, void *arg) {
+  const u32 at = (u32)(uintptr_t)arg;
+  l2_flushed(c, at == 0xb404);
+  poke(c, at, 0);
+}
+static u32 flush_write(struct card *c, struct reg *r, u32 now, u32 old) {
+  if (old != 0) say(c, WRONG, "%s (%x) is written while a flush is under way: wait until it's 0", r->name, r->at);
+  if (r->at != 0xb404 && (peek(c, 0x4194) & BIT(6)))
+    say(c, WRONG,
+        "XE2_TDF_CTRL (b418) flushes only what's transient, and the CPU's writes go through the L2 as well (4194's bit 6, Wa_16023588340): "
+        "XE2_GLOBAL_INVAL (b404) is for that");
+  if (now != 0 && old == 0) later(c, 20 * US, flush_ends, (void *)(uintptr_t)r->at);
+  return now | old;
+}
 void gt_reset(struct card *c) {
   struct gt *g = c->gt;
   if (g == NULL) return;
+  ggtt_drained(c, true);
   memset(g, 0, sizeof *g);
   for (enum domain d = GT; d < DOMAINS; d++) never(c, acknowledge, (void *)(uintptr_t)d);
+  for (u32 gt = 0; gt <= MEDIA_GT; gt += MEDIA_GT) never(c, reset_ends, (void *)(uintptr_t)(gt + 0x941c));
+  never(c, flush_ends, (void *)(uintptr_t)0xb404);
+  never(c, flush_ends, (void *)(uintptr_t)0xb418);
 }
 
 // ------------------------------------------------------------ what's there
@@ -157,12 +176,6 @@ static u32 clock_read(struct card *c, struct reg *r) {
   // 8:0 the clock in 50/3 MHz, 12:9 the state: 3 is C6.
   return awake(c, gt_of(r->at) == 1 ? MEDIA : GT) ? r->value : 3u << 9;
 }
-/** Bits that go off by themselves once it's done. */
-static u32 done_soon(struct card *c, struct reg *r, u32 now, u32 old) {
-  if (old != 0) say(c, NOTE, "%s (%x) is written while the last one is under way", r->name, r->at);
-  if (now != 0) later(c, 20 * US, reset_ends, (void *)(uintptr_t)r->at);
-  return now;
-}
 static u32 gmd_id_write(struct card *c, struct reg *r, u32 now, u32 old) {
   ggtt_drained(c, true);
   return old;
@@ -170,7 +183,7 @@ static u32 gmd_id_write(struct card *c, struct reg *r, u32 now, u32 old) {
 static u32 tlb_write(struct card *c, struct reg *r, u32 now, u32 old) {
   // DESC0's bit 0 has it done; DESC1's bit 6 says it's the GGTT's, all of it (xe_guc_tlb_inval.c).
   if (now & 1) {
-    if (!(peek(c, 0xcf80) & BIT(6)))
+    if (!(peek(c, r->at + 4) & BIT(6)))
       say(c, WRONG, "PVC_GUC_TLB_INV_DESC0 is written, and DESC1 (cf80) doesn't say what's to be forgotten (bit 6: all of it)");
     tlb_forget_ggtt(c);
   }
@@ -206,6 +219,11 @@ static void both(struct card *c, int which) {
   r = reg(c, gt + 0x941c, "GDRST", 0, ONES);
   r->write = gdrst_write;
   r->keeps = true;
+  // (In a steered range, and Linux writes these two without steering all the same.)
+  reg(c, gt + 0xcf80, "PVC_GUC_TLB_INV_DESC1", 0, ONES)->steering = UNSTEERED;
+  r = reg(c, gt + 0xcf7c, "PVC_GUC_TLB_INV_DESC0", 0, ONES);
+  r->write = tlb_write;
+  r->steering = UNSTEERED;
   reg(c, gt + 0xc60, "MTL_MIRROR_TARGET_WP1", 24, 0)->read = clock_read;
   // 38.4 MHz the crystal, half of it for timestamps.
   reg(c, gt + 0xd00, "RPM_CONFIG0", 0x80000014, 0);
@@ -280,16 +298,10 @@ void gt_new(struct card *c) {
     reg(c, 0xb194 + i * 8, names[i], 0xfff, ONES);
   }
   r = reg(c, 0xb404, "XE2_GLOBAL_INVAL", 0, 1);
-  r->write = done_soon;
+  r->write = flush_write;
   r->steering = UNSTEERED;
   r = reg(c, 0xb418, "XE2_TDF_CTRL", 0, 1);
-  r->write = done_soon;
-  // (In a steered range, and Linux writes these two without steering all the same.)
-  reg(c, 0xcf80, "PVC_GUC_TLB_INV_DESC1", 0, ONES)->steering = UNSTEERED;
-  r = reg(c, 0xcf7c, "PVC_GUC_TLB_INV_DESC0", 0, ONES);
-  r->write = tlb_write;
-  r->steering = UNSTEERED;
-
+  r->write = flush_write;
   // What workarounds and tunings change (xe_wa.c, xe_tuning.c).
   static const struct {
     u32 at;

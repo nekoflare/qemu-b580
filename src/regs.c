@@ -159,6 +159,8 @@ static void steered_write(struct card *c, struct reg *r, u32 v) {
 
 u32 mmio_read(struct card *c, u32 at) {
   if (c->stopped) return ONES;
+  // (A read pushes the writes before it, as on any bus of PCI's: the GGTT's entries among them.)
+  ggtt_drained(c, false);
   struct reg *r = reg_find(c, at);
   if (r == NULL) {
     say(c, UNKNOWN, "a register at %x is read, which this card doesn't know: it's 0", at);

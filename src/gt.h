@@ -33,6 +33,7 @@ void irq_errors(struct card *c);
 
 /** Entries of the GGTT the CPU wrote are where the card sees them (GMD_ID was written, VF_CAP_REG read or written). */
 void ggtt_drained(struct card *c, bool by_gmd_id);
+void tables_new(struct card *c);
 /** Video memory all zeroes. */
 void vram_wipe(struct card *c);
 

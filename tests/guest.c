@@ -39,7 +39,7 @@ int main(void) {
   check(guest(c, 0x200000, 4, false, "it") == NULL, "memory that isn't shared");
 
   // By the GGTT, and gone while its entry is still there.
-  ggtt_entry_write(c, 7, 0x100000 | 1);
+  ggtt_set(c, 7, 0x100000 | 1);
   u32 v = 5;
   check(ggtt_write(c, 7 * PAGE + 8, &v, 4, "it") && ggtt_read(c, 7 * PAGE + 8, &v, 4, "it") && v == 5, "memory by the GGTT");
   check(guest_unmap(c, 0x100000, 4 * PAGE, false) == 0, "it can't be taken away");

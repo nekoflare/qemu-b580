@@ -12,7 +12,8 @@
 //   vfu.c      the socket: regions, interrupts, the guest's memory
 //   pci.c      configuration space
 //   regs.c     the table of registers, forcewake, steering
-//   mem.c      video memory, the guest's memory, the GGTT, address spaces
+//   mem.c      video memory, the guest's memory
+//   gt_tables.c  the GGTT, address spaces, their TLBs
 //   say.c      what's said of a driver's mistakes
 //   trace.c    what's written of each access, with --trace
 //   timer.c    what happens later
@@ -156,11 +157,15 @@ bool guest_gone(struct card *c);
 /** The GGTT: 4 GiB of addresses, a u64 for each page, at BAR 0 + 8 MiB. */
 u64 ggtt_entry_read(struct card *c, u32 page);
 void ggtt_entry_write(struct card *c, u32 page, u64 entry);
+/** The same as the card's own firmware does it, or a test: the entry is there at once, and nobody has an old one. */
+void ggtt_set(struct card *c, u32 page, u64 entry);
 /** By the GGTT; false, and said, if some page isn't there. Never more than 4 GiB. */
 bool ggtt_read(struct card *c, u32 at, void *to, u64 n, who_t who);
 bool ggtt_write(struct card *c, u32 at, const void *from, u64 n, who_t who);
-/** One page, to keep looking at (a ring, a framebuffer): NULL as above. Good until something is written to the GGTT or unmapped. */
+/** The page at `at` begins there (not `at` itself): NULL as above. Good until something is written to the GGTT, or forgotten by its TLB. */
 u8 *ggtt_page(struct card *c, u32 at, bool write, who_t who);
+/** The same for the display, which has no TLB of the GT's, and sees what's in memory itself: what's still in the L2 is said. */
+const u8 *ggtt_shown(struct card *c, u32 at, who_t who);
 
 /** An address space of a context's: its root as the context has it (PDP0), in video memory or the guest's. */
 struct space {
@@ -170,8 +175,14 @@ struct space {
 /** By an address space's tables (48 or 57 bits). fault: where it wasn't there, if false. */
 bool space_read(struct card *c, const struct space *s, u64 va, void *to, u64 n, who_t who, u64 *fault);
 bool space_write(struct card *c, const struct space *s, u64 va, const void *from, u64 n, who_t who, u64 *fault);
-/** The page that's at va, and how much of it is left from there on; NULL if there's none. pat: its entry's index. */
+/** What's at va, and how much from there on is in one piece; NULL if there's nothing. pat: its entry's index. Several threads may call these. */
 u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who);
+
+/** What engines wrote is out of the L2, where the display doesn't look: all of it, or only what's cached as transient (PAT's L3 policy 1). By a flush at the end of a batch, or GuC's of the TLBs with its cache bit. */
+void l2_flushed(struct card *c, bool all);
+/** Whether pages of video memory have what compression made of them. Writing by a PAT entry that says "compressed" makes them so, a whole page by another undoes it; a resolve is the renderer's to say. */
+void vram_compressed(struct card *c, u64 at, u64 n, bool is);
+bool vram_is_compressed(struct card *c, u64 at);
 
 // ------------------------------------------------------------------- pci.c
 
@@ -234,6 +245,7 @@ struct card {
   struct pci *pci;
   struct regs *regs;
   struct memory *mem;
+  struct tables *tables;
   struct timers *timers;
   struct said *said;
   struct gt *gt;
