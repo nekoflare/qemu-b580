@@ -54,7 +54,7 @@ all` has all of them there, and leaves the GPU nothing to do.
 | Variable | |
 |---|---|
 | `GPU_SAYS=1` | which programs were translated, and why others weren't |
-| `GPU_RULE=always` | the GPU does all it can, however long that takes |
+| `GPU_RULE=always` | the GPU does all it can, however long that takes, compiling, too; `ready`: all it can but what isn't compiled yet |
 | `GPU_VALIDATE=1` | Vulkan's validation layer looks on |
 
 The guest's memory is given to the GPU where it is, 2 MiB at a time and only as

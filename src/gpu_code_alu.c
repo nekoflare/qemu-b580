@@ -145,10 +145,15 @@ static u32 wide(struct making *m, struct val *v) {
 /** Computing with 64 bits by hand is dear: whether it has to be. */
 static bool needs_wide(const struct val *v) { return !(v->fits & (S32 | U32)); }
 
+/** (An Arc leaves what becomes too small by this as it is, whatever it's told of denormals.) */
+static u32 single_of_double(struct making *m, u32 d) {
+  const u32 f = MAKE(m->s, OpFConvert, T(F32_), d);
+  return m->cr0 & CR_KEEP_F ? f : float_of(m, flushed_bits(m, bits_of(m, f), 0x7f800000, 0x80000000));
+}
 static u32 single(struct making *m, struct val *v) {
   if (v->single != 0) return v->single;
   struct spirv *const s = m->s;
-  if (v->is == DOUBLE) v->single = flushed(m, MAKE(s, OpFConvert, T(F32_), v->twice));
+  if (v->is == DOUBLE) v->single = single_of_double(m, v->twice);
   else if (v->is == WHOLE) {
     u32 k;
     // (Drivers work constants out as if all was rounded to the nearest.)
@@ -689,7 +694,7 @@ static struct val math(struct making *m, struct val *a, struct val *b, bool doub
   if (f == M_INVM) {
     if (!m->g->a->can->float64) return of_single(cannot(m, "invm without floats of 64 bits", F32_));
     const u32 d = plainly(m, MAKE(s, OpFDiv, T(F64_), twice(m, a), twice(m, b)));
-    return doubles ? of_double(flushed_twice(m, d)) : of_single(flushed(m, MAKE(s, OpFConvert, T(F32_), d)));
+    return doubles ? of_double(flushed_twice(m, d)) : of_single(single_of_double(m, d));
   }
   if (doubles && f != M_RSQRTM) return of_single(cannot(m, "a math function of doubles", F32_));
   if (doubles) return of_double(spv_glsl1(s, T(F64_), GlSqrt, twice(m, a)));
