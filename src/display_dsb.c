@@ -24,6 +24,8 @@ struct dsb {
   /** Vblanks it waits for. */
   u32 blanks;
   u32 polls;
+  /** Words that are still to go to one register, and which. */
+  u32 words, to;
   /** The line it waited for has come: however late this program was to see it, it's that line. */
   bool line_came;
 };
@@ -38,7 +40,7 @@ static void raise(struct card *c, struct dsb *d, u32 what) {
 static void stop(struct card *c, struct dsb *d) {
   never(c, run, d);
   d->busy = false;
-  d->blanks = 0;
+  d->blanks = d->words = 0;
 }
 static void fail(struct card *c, struct dsb *d, u32 what) {
   stop(c, d);
@@ -62,7 +64,7 @@ static void write(struct card *c, struct dsb *d, u32 at, u32 v, u32 bytes) {
 static bool step(struct card *c, struct dsb *d) {
   u32 w[2];
   if (!ggtt_read(c, d->next, w, 8, d->name)) return fail(c, d, GTT_FAULT), false;
-  const u32 op = w[1] >> 24, at = w[1] & 0xfffff, tail = peek(c, d->at + TAIL);
+  const u32 op = w[1] >> 24, at = w[1] & 0xfffff;
   const u32 here = d->next;
   d->next += 8;
   struct pipe *p = d->p;
@@ -94,19 +96,11 @@ static bool step(struct card *c, struct dsb *d) {
     d->blanks = w[0] & 0xfffff;
     return d->blanks == 0;
   case 7: raise(c, d, PROGRAM); return true;
-  case 9: {
-    // As many words as the first says, all to one register.
-    u32 v[64];
-    for (u32 n = w[0] & 0xffff, i = 0; i < n;) {
-      const u32 part = n - i < COUNT(v) ? n - i : COUNT(v);
-      if (d->next + (u64)part * 4 > tail || !ggtt_read(c, d->next, v, part * 4, d->name)) return fail(c, d, GTT_FAULT), false;
-      for (u32 k = 0; k < part; k++) write(c, d, at, v[k], 15);
-      d->next += part * 4;
-      i += part;
-    }
-    d->next = (d->next + 7) & ~7u;
-    return d->busy;
-  }
+  case 9:
+    // As many words as the first says, all to one register: run() takes them.
+    d->words = w[0] & 0xffff;
+    d->to = at;
+    return true;
   case 10: {
     const u32 mask = peek(c, d->at + POLLMASK), func = peek(c, d->at + POLLFUNC);
     if ((mmio_read(c, at) & mask) == (w[0] & mask)) {
@@ -129,12 +123,32 @@ static bool step(struct card *c, struct dsb *d) {
   say(c, WRONG, "%s waits for a line or a vblank, and pipe %c stands still: it waits for ever", d->name, p->name);
   return false;
 }
+/** Some of the words that go to one register; how many. */
+static u32 some_words(struct card *c, struct dsb *d) {
+  u32 v[64];
+  const u32 n = d->words < COUNT(v) ? d->words : COUNT(v);
+  if (d->next + (u64)n * 4 > peek(c, d->at + TAIL) || !ggtt_read(c, d->next, v, n * 4, d->name)) {
+    fail(c, d, GTT_FAULT);
+    return n;
+  }
+  d->next += n * 4;
+  d->words -= n;
+  // (The next instruction is at a multiple of eight.)
+  if (d->words == 0) d->next = (d->next + 7) & ~7u;
+  for (u32 i = 0; i < n && d->busy; i++) write(c, d, d->to, v[i], 15);
+  return n;
+}
 static void run(struct card *c, void *arg) {
   struct dsb *d = arg;
-  // (Some at a time: a guest waits for its answers meanwhile.)
-  for (int i = 0; i < SLICE && d->busy; i++) {
-    if (d->next >= peek(c, d->at + TAIL)) return stop(c, d);
-    if (!step(c, d)) return;
+  // (Some at a time, words counted as instructions are: a guest waits for its answers meanwhile.)
+  for (u32 done = 0; done < SLICE && d->busy;) {
+    const u32 at = d->next;
+    if (d->words > 0) done += some_words(c, d);
+    else if (at >= peek(c, d->at + TAIL)) return stop(c, d);
+    else if (!step(c, d)) return;
+    else done++;
+    // (Past the last address there's nothing more, though it counts on from 0.)
+    if (d->busy && d->next < at) return stop(c, d);
   }
   if (d->busy) later(c, 1 * US, run, d);
 }

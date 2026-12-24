@@ -318,6 +318,47 @@ static void test_dsb(void) {
   check(!said("WRONG"), "a right list is called wrong");
 }
 
+/** Time this thread computed, which other programs don't add to. */
+static u64 worked(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+  return (u64)t.tv_sec * 1000000000 + (u64)t.tv_nsec;
+}
+/** Lists that somebody made to keep the card busy: its one thread has others to serve. */
+static void test_long_lists(void) {
+  // One page, all over the GGTT from 0x40000000 on, 256 MiB: writes of 65535 words each to one register.
+  u32 *page = (u32 *)(void *)mine(60 << 20);
+  for (u32 i = 0; i < PAGE / 4; i += 2) page[i] = 0xffff, page[i + 1] = 9u << 24 | 0x4a404;
+  for (u32 i = 0; i < 0x10000; i++) ggtt_set(c, 0x40000000 / PAGE + i, (u64)(OURS_AT + (60 << 20)) | 3);
+  w32(0x70b08, 1u << 31);
+  w32(0x70b00, 0x40000000);
+  w32(0x70b04, 0x50000000);
+  u64 most = 0;
+  for (int i = 0; i < 50; i++) {
+    usleep(10);
+    const u64 began = worked();
+    card_turn(c);
+    const u64 took = worked() - began;
+    if (took > most) most = took;
+  }
+  check(r32(0x70b08) & 1, "a list of 256 MiB is over at once");
+  check(most < 50 * MS, "a long list keeps the card for %u ms", (u32)(most / MS));
+  w32(0x70b08, 0);
+  check(!(r32(0x70b08) & 1), "a list can't be stopped");
+  w32(0x70b28, 0x1f);
+  // One that ends where addresses do isn't begun again from 0.
+  for (u32 i = 0; i < 2; i++) ggtt_set(c, 0xffffe000 / PAGE + i, (u64)(OURS_AT + (61 << 20)) | 3);
+  memset(mine(61 << 20), 0, PAGE);
+  w32(0x70b08, 1u << 31);
+  w32(0x70b00, 0xffffffc0);
+  w32(0x70b04, 0xffffffff);
+  pass(5);
+  check(!(r32(0x70b08) & 1) && !(r32(0x70b28) & 8), "a list goes on from the GGTT's end at its beginning (%08x)", r32(0x70b28));
+  w32(0x70b08, 0);
+  w32(0x70b28, 0x1f);
+  said(NULL);
+}
+
 static void test_mistakes(void) {
   // A pipe without power.
   check(r32(0x73008) == 0 && said("pipe D's"), "pipe D without its well isn't told");
@@ -505,6 +546,7 @@ int main(int n, char **args) {
   test_ddc();
   test_by_hand();
   test_dsb();
+  test_long_lists();
   test_mistakes();
   test_plug();
   return finish();
