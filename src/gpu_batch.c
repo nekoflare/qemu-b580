@@ -23,7 +23,7 @@
 
 enum {
   /** How long a dispatch is to take, in ns, and how much larger one may be than the one before. */
-  WANTED = 4000000,
+  WANTED = 8000000,
   GROWS = 4,
   /** Threads of a program's first dispatch. */
   SCOUTS = 512,
@@ -403,7 +403,7 @@ bool gpu_batch_end(struct gpu *g, struct gpu_batch *b, struct worker *w) {
   g->stopped += stopped;
   g->lost += b->threads - ended - stopped;
   if (longs > 0 && all < WANTED && p->budget < BUDGET_MOST) p->budget *= 4;
-  else if (all > 4ull * WANTED && p->budget > 64) p->budget /= 4;
+  else if (all > 2ull * WANTED && p->budget > 64) p->budget /= 4;
   return true;
 }
 
