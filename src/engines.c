@@ -414,7 +414,8 @@ static bool turn(struct card *c, struct engine_state *e, u64 until) {
       return false;
     }
     e->pause_ns = 0;
-    if ((r == MORE || n % A_FEW == 0) && now_ns(c) >= until) {
+    // (After what's no MI command always: a copy may have taken all of it.)
+    if ((r == MORE || e->idle_commands == 0 || n % A_FEW == 0) && now_ns(c) >= until) {
       engine_show(c, e);
       return true;
     }
