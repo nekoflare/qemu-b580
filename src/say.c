@@ -1,13 +1,14 @@
 // What's said of a driver's mistakes. The same words are said once, and
 // counted: a driver that polls a register that sleeps would fill the screen.
-// (With a lock, as a draw's pixels are several threads' work.)
+// Once a guest is gone, or starts anew, all that is said again. (With a lock,
+// as a draw's pixels are several threads' work.)
 #include "b580.h"
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-enum { SAID = 4096, WORDS = 400 };
+enum { SAID = 4096, PLACES = 4 * SAID, WORDS = 400 };
 struct one {
   char *words;
   enum kind kind;
@@ -16,6 +17,10 @@ struct one {
 struct said {
   struct one all[SAID];
   int n;
+  /** Where in `all`, + 1, by what the words hash to, or in the places after that one. */
+  u16 places[PLACES];
+  /** What came when there was no room left: only counted. */
+  u64 more;
 };
 
 static const char *const KINDS[] = {
@@ -26,12 +31,22 @@ static const char *const COLORS[] = {
 static void tell(struct card *c, enum kind kind, const char *words) {
   if (c->said == NULL) c->said = calloc(1, sizeof *c->said);
   struct said *s = c->said;
-  for (int i = 0; i < s->n; i++)
-    if (s->all[i].kind == kind && strcmp(s->all[i].words, words) == 0) {
-      s->all[i].times++;
-      return;
-    }
-  if (s->n < SAID) s->all[s->n++] = (struct one){strdup(words), kind, 1};
+  u32 hash = 2166136261u + kind;
+  for (const char *w = words; *w != 0; w++) hash = (hash ^ (u8)*w) * 16777619u;
+  u32 place = hash % PLACES;
+  for (; s->places[place] != 0; place = (place + 1) % PLACES) {
+    struct one *o = &s->all[s->places[place] - 1];
+    if (o->kind != kind || strcmp(o->words, words) != 0) continue;
+    o->times++;
+    return;
+  }
+  if (s->n == SAID) {
+    if (s->more++ == 0) fprintf(stderr, "             (so much was said that the rest is only counted)\n");
+  } else {
+    s->all[s->n++] = (struct one){strdup(words), kind, 1};
+    s->places[place] = (u16)s->n;
+  }
+  if (s->more > 0 && !((c->o.fatal >> kind) & 1)) return;
   static int colored = -1;
   if (colored < 0) colored = getenv("NO_COLOR") == NULL && getenv("TERM") != NULL;
   fprintf(stderr, "%12.6f %s%s%s %s\n", (double)now_ns(c) / 1e9, colored ? COLORS[kind] : "",
@@ -57,7 +72,7 @@ void say(struct card *c, enum kind kind, const char *fmt, ...) {
 
 void say_summary(struct card *c) {
   struct said *s = c->said;
-  if (s == NULL) return;
+  if (s == NULL || s->n == 0) return;
   int kinds[4] = {0};
   for (int i = 0; i < s->n; i++) kinds[s->all[i].kind]++;
   fprintf(stderr, "said in all: %d wrong, %d dangerous, %d unknown\n", kinds[WRONG], kinds[DANGER],
@@ -65,6 +80,13 @@ void say_summary(struct card *c) {
   for (int i = 0; i < s->n; i++)
     if (s->all[i].times > 1 && s->all[i].kind != NOTE)
       fprintf(stderr, "  %8llu times: %s\n", (unsigned long long)s->all[i].times, s->all[i].words);
+  if (s->more > 0) fprintf(stderr, "  and %llu more\n", (unsigned long long)s->more);
+}
+void say_forget(struct card *c) {
+  struct said *s = c->said;
+  if (s == NULL) return;
+  for (int i = 0; i < s->n; i++) free(s->all[i].words);
+  memset(s, 0, sizeof *s);
 }
 
 _Noreturn void bug(const char *fmt, ...) {

@@ -14,6 +14,7 @@
 //   regs.c     the table of registers, forcewake, steering
 //   mem.c      video memory, the guest's memory, the GGTT, address spaces
 //   say.c      what's said of a driver's mistakes
+//   trace.c    what's written of each access, with --trace
 //   timer.c    what happens later
 //   card.c     all of it together
 #pragma once
@@ -59,8 +60,10 @@ enum kind {
 /** Said once for the same words, and counted. With --fatal=KIND the card then stops, as it is. */
 void say(struct card *c, enum kind kind, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
-/** What was said how often, in the end or when it's asked for. */
+/** What was said how often. */
 void say_summary(struct card *c);
+/** Everything will be said again: another guest is there. */
+void say_forget(struct card *c);
 /** Our own mistake: ends the process. */
 _Noreturn void bug(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
@@ -147,6 +150,8 @@ u8 *guest(struct card *c, u64 at, u64 n, bool write, who_t who);
 /** QEMU's DMA_MAP and DMA_UNMAP. fd is taken over. */
 int guest_map(struct card *c, u64 iova, u64 size, u64 offset, int fd, bool writable);
 int guest_unmap(struct card *c, u64 iova, u64 size, bool all);
+/** A file the guest's memory is in has become shorter: what's missing reads as 0 since. */
+bool guest_gone(struct card *c);
 
 /** The GGTT: 4 GiB of addresses, a u64 for each page, at BAR 0 + 8 MiB. */
 u64 ggtt_entry_read(struct card *c, u32 page);
@@ -175,6 +180,10 @@ void pci_reset(struct card *c);
 void config_read(struct card *c, u32 at, void *to, u32 n);
 void config_write(struct card *c, u32 at, const void *from, u32 n);
 bool bus_master(struct card *c);
+/** Whether BARs are there: not in D3hot, and hardly right after a function level reset, which is said. */
+bool pci_decodes(struct card *c, const char *what);
+/** Whether an MSI may go out now. One that's masked is kept until it isn't. */
+bool msi_goes(struct card *c);
 
 // ------------------------------------------------------------------- vfu.c
 
@@ -189,6 +198,10 @@ struct options {
   bool window;
   /** Where a picture of the monitor is written at the end, and at SIGUSR1; NULL: nowhere. */
   const char *picture;
+  /** Every access is said, in words. */
+  bool trace;
+  /** How large BAR 2 is: 16 GiB, or a smaller power of two, as in computers whose firmware leaves it small. */
+  u64 bar2;
 };
 
 int vfu_listen(struct card *c, const char *path);
@@ -198,6 +211,17 @@ void vfu_serve(struct card *c, i64 ns);
 const u8 *rom_bytes(struct card *c, u64 *n);
 /** The card's one MSI. */
 void msi_send(struct card *c);
+
+// ----------------------------------------------------------------- trace.c
+
+// What --trace writes; whoever calls looks at o.trace first.
+void trace_register(struct card *c, bool write, u32 at, u32 v);
+void trace_entry(struct card *c, bool write, u32 page, u64 entry);
+void trace_config(struct card *c, bool write, u32 at, const u8 *bytes, u32 n);
+/** A message to GuC, or one of its own to the host: n words, the first one its header. */
+void trace_message(struct card *c, bool to_guc, const u32 *words, u32 n);
+/** Anything else that's worth a line: "bcs0 begins with context 3". */
+void trace(struct card *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
 // --------------------------------------------------------------- the parts
 

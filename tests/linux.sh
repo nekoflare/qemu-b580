@@ -38,4 +38,4 @@ $VM timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu h
 E=$?; [ $E != 124 ] || echo "it hadn't ended after $S s"
 kill $CARD 2>/dev/null; wait $CARD; trap - EXIT
 rm -rf "$R" "tmp/$N-initrd.img"
-grep -aE '^(init|store): ' "tmp/$N-serial.txt"
+grep -a '^init: ' "tmp/$N-serial.txt"

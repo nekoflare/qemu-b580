@@ -5,11 +5,13 @@
 // itself, by a file descriptor.
 //
 // What comes in is checked: a client that isn't QEMU, or is broken, is sent
-// away, and the card goes on listening.
+// away, and the card goes on listening. Nothing waits for it: a message may
+// stop in the middle, and an answer may not be taken.
 #define _GNU_SOURCE
 #include "b580.h"
 #include <errno.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,36 +38,44 @@ enum command {
   DEVICE_RESET,
   DIRTY_PAGES,
   REGION_WRITE_MULTI,
+  DEVICE_FEATURE,
 };
 enum { REPLY = 1, NO_REPLY = 0x10, FAILED = 0x20 };
 /** VFIO's regions and interrupts of a PCI device. */
 enum { BAR0 = 0, BAR2 = 2, ROM = 6, CONFIG = 7, REGIONS = 9 };
 enum { MSI = 1, INTERRUPTS = 5 };
-enum { READABLE = 1, WRITABLE = 2, MAPPABLE = 4 };
+enum { READABLE = 1, WRITABLE = 2, MAPPABLE = 4, CAPABILITIES = 8 };
 
 struct header {
   u16 id, command;
   u32 size, flags, error;
 };
-enum { MOST = 1 << 20, FDS = 8 };
+enum { MOST = 1 << 20, FDS = 8, ROOM = sizeof(struct header) + 64 + MOST };
 struct vfu {
   int listening, client;
   /** The MSI's eventfd: -1 if the guest has none. */
   int msi;
   u8 *rom;
   u64 rom_size;
-  /** A message, its header first; then room for the answer to it. */
-  u8 in[sizeof(struct header) + 64 + MOST];
-  u8 out[sizeof(struct header) + 64 + MOST];
+  /** A message, its header first, and how much of it has come. */
+  u8 in[ROOM];
+  u32 have;
   int fds[FDS];
   int nfds;
+  /** The answer to it, and how much of that is still to be sent, from where. Until it's all gone nothing else is read. */
+  u8 out[ROOM];
+  u32 left, from;
+  /** A file descriptor that goes with it, or -1. */
+  int with;
+  /** Why whoever is there can't be talked with any longer. */
+  const char *why;
 };
 
 int mem_fd(struct card *c);
 
 int vfu_listen(struct card *c, const char *path) {
   struct vfu *v = c->vfu = calloc(1, sizeof *v);
-  v->client = v->msi = -1;
+  v->client = v->msi = v->with = -1;
   struct sockaddr_un to = {.sun_family = AF_UNIX};
   if (strlen(path) >= sizeof to.sun_path) return ENAMETOOLONG;
   strcpy(to.sun_path, path);
@@ -79,11 +89,11 @@ int vfu_listen(struct card *c, const char *path) {
     if (alive) return EADDRINUSE;
     unlink(path);
   }
-  v->listening = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  v->listening = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
   const mode_t mask = umask(0077);
   const int bound = bind(v->listening, (struct sockaddr *)&to, sizeof to);
   umask(mask);
-  if (bound != 0 || listen(v->listening, 1) != 0) return errno;
+  if (bound != 0 || listen(v->listening, 4) != 0) return errno;
   if (c->o.rom != NULL) {
     const int f = open(c->o.rom, O_RDONLY | O_CLOEXEC);
     struct stat s;
@@ -102,8 +112,13 @@ const u8 *rom_bytes(struct card *c, u64 *n) {
 }
 
 void msi_send(struct card *c) {
+  const struct vfu *v = c->vfu;
+  // (Without a socket, in a test that has the card in its own process, there's nobody to interrupt.)
+  if (v == NULL || !msi_goes(c)) return;
   const u64 one = 1;
-  if (c->vfu->msi >= 0 && write(c->vfu->msi, &one, sizeof one) < 0) say(c, NOTE, "an MSI is lost");
+  // (It never blocks: a counter that's full has the interrupt pending as it is.)
+  if (v->msi < 0 || (write(v->msi, &one, sizeof one) < 0 && errno != EAGAIN))
+    say(c, NOTE, "an MSI is lost: QEMU has no use for it");
 }
 
 static void drop_fds(struct vfu *v) {
@@ -111,31 +126,44 @@ static void drop_fds(struct vfu *v) {
     if (v->fds[i] >= 0) close(v->fds[i]);
   v->nfds = 0;
 }
-static void hang_up(struct card *c, const char *why) {
-  struct vfu *v = c->vfu;
-  drop_fds(v);
-  if (v->client >= 0) close(v->client);
-  if (v->msi >= 0) close(v->msi);
-  v->client = v->msi = -1;
-  guest_unmap(c, 0, 0, true);
-  fprintf(stderr, "QEMU is gone: %s\n", why);
+/** As a machine that's switched on, or reset, finds the card; what was said is said again, if it's done again. */
+static void anew(struct card *c) {
   say_summary(c);
+  say_forget(c);
+  c->stopped = false;
   card_reset(c);
 }
+static void hang_up(struct card *c) {
+  struct vfu *v = c->vfu;
+  drop_fds(v);
+  close(v->client);
+  if (v->msi >= 0) close(v->msi);
+  v->client = v->msi = v->with = -1;
+  v->have = v->left = 0;
+  guest_unmap(c, 0, 0, true);
+  fprintf(stderr, "QEMU is gone: %s\n", v->why);
+  anew(c);
+}
 
-/** n bytes, with what file descriptors come along: false if there's nobody any more. */
-static bool receive(struct vfu *v, void *to, size_t n) {
-  u8 *at = to;
-  while (n > 0) {
+// (Nothing here waits: a message may come in pieces, with anything between them, and whoever is there may take no answer.)
+
+enum how { ALL, SOME, GONE };
+/** Reads until n bytes of the message are there. */
+static enum how receive(struct vfu *v, u32 n) {
+  while (v->have < n) {
     union {
-      char bytes[CMSG_SPACE(FDS * sizeof(int))];
+      char bytes[CMSG_SPACE(253 * sizeof(int))];
       struct cmsghdr align;
     } control;
-    struct iovec io = {at, n};
+    struct iovec io = {v->in + v->have, n - v->have};
     struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1, .msg_control = &control, .msg_controllen = sizeof control};
-    const ssize_t got = recvmsg(v->client, &m, MSG_CMSG_CLOEXEC);
+    const ssize_t got = recvmsg(v->client, &m, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
     if (got < 0 && errno == EINTR) continue;
-    if (got <= 0) return false;
+    if (got < 0 && errno == EAGAIN) return SOME;
+    if (got <= 0) {
+      v->why = v->have > 0 ? "it closed the socket, in the middle of a message" : "it closed the socket";
+      return GONE;
+    }
     for (struct cmsghdr *h = CMSG_FIRSTHDR(&m); h != NULL; h = CMSG_NXTHDR(&m, h)) {
       if (h->cmsg_level != SOL_SOCKET || h->cmsg_type != SCM_RIGHTS) continue;
       const size_t count = (h->cmsg_len - CMSG_LEN(0)) / sizeof(int);
@@ -148,44 +176,57 @@ static bool receive(struct vfu *v, void *to, size_t n) {
           close(fd);
       }
     }
-    at += got;
-    n -= (size_t)got;
+    v->have += (u32)got;
   }
-  return true;
+  return ALL;
 }
-static void answer(struct vfu *v, const struct header *q, size_t n, int fd) {
-  if (q->flags & NO_REPLY) return;
-  const struct header h = {q->id, q->command, (u32)(sizeof h + n), REPLY, 0};
-  memcpy(v->out, &h, sizeof h);
-  union {
-    char bytes[CMSG_SPACE(sizeof(int))];
-    struct cmsghdr align;
-  } control = {0};
-  struct iovec io = {v->out, h.size};
-  struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1};
-  if (fd >= 0) {
-    m.msg_control = &control;
-    m.msg_controllen = sizeof control;
-    struct cmsghdr *one = CMSG_FIRSTHDR(&m);
-    one->cmsg_level = SOL_SOCKET;
-    one->cmsg_type = SCM_RIGHTS;
-    one->cmsg_len = CMSG_LEN(sizeof fd);
-    memcpy(CMSG_DATA(one), &fd, sizeof fd);
-  }
-  while (io.iov_len > 0) {
-    const ssize_t sent = sendmsg(v->client, &m, MSG_NOSIGNAL);
+/** Sends what's left of the answer. */
+static enum how send_rest(struct vfu *v) {
+  while (v->left > 0) {
+    union {
+      char bytes[CMSG_SPACE(sizeof(int))];
+      struct cmsghdr align;
+    } control = {0};
+    struct iovec io = {v->out + v->from, v->left};
+    struct msghdr m = {.msg_iov = &io, .msg_iovlen = 1};
+    if (v->with >= 0) {
+      m.msg_control = &control;
+      m.msg_controllen = sizeof control;
+      struct cmsghdr *one = CMSG_FIRSTHDR(&m);
+      one->cmsg_level = SOL_SOCKET;
+      one->cmsg_type = SCM_RIGHTS;
+      one->cmsg_len = CMSG_LEN(sizeof(int));
+      memcpy(CMSG_DATA(one), &v->with, sizeof(int));
+    }
+    const ssize_t sent = sendmsg(v->client, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
     if (sent < 0 && errno == EINTR) continue;
-    if (sent <= 0) return;
-    io.iov_base = (u8 *)io.iov_base + sent;
-    io.iov_len -= (size_t)sent;
-    m.msg_control = NULL;
-    m.msg_controllen = 0;
+    if (sent < 0 && errno == EAGAIN) return SOME;
+    if (sent <= 0) {
+      v->why = "it doesn't take an answer";
+      return GONE;
+    }
+    v->from += (u32)sent;
+    v->left -= (u32)sent;
+    v->with = -1;
   }
+  return ALL;
+}
+/** The answer: n bytes, which are in out already, after the header. */
+static void answer(struct vfu *v, const struct header *q, u32 n, int fd) {
+  if (q->flags & NO_REPLY) return;
+  const struct header h = {q->id, q->command, (u32)sizeof h + n, REPLY, 0};
+  memcpy(v->out, &h, sizeof h);
+  v->from = 0;
+  v->left = h.size;
+  v->with = fd;
 }
 static void refuse(struct vfu *v, const struct header *q, int error) {
   if (q->flags & NO_REPLY) return;
   const struct header h = {q->id, q->command, sizeof h, REPLY | FAILED, (u32)error};
-  if (send(v->client, &h, sizeof h, MSG_NOSIGNAL) < 0) return;
+  memcpy(v->out, &h, sizeof h);
+  v->from = 0;
+  v->left = h.size;
+  v->with = -1;
 }
 
 // ----------------------------------------------------------------- regions
@@ -194,65 +235,96 @@ static void refuse(struct vfu *v, const struct header *q, int error) {
 static void bar0_read(struct card *c, u64 at, u8 *to, u32 n) {
   memset(to, 0xff, n);
   if (at >= 8 * MIB) {
-    for (u32 i = 0; i < n; i++) {
-      const u64 e = ggtt_entry_read(c, (u32)((at + i - 8 * MIB) / 8));
-      to[i] = (u8)(e >> ((at + i) % 8 * 8));
-    }
-    return;
-  }
-  if (at % 4 != 0 || n % 4 != 0) {
-    // (The hardware gives the byte that's meant; few drivers want that.)
-    const u32 v = mmio_read(c, (u32)(at & ~3ull));
-    for (u32 i = 0; i < n && at % 4 + i < 4; i++) to[i] = (u8)(v >> ((at % 4 + i) * 8));
-    return say(c, NOTE, "%u bytes of BAR 0 are read at %llx: registers have 4", n, (unsigned long long)at);
-  }
-  for (u32 i = 0; i < n; i += 4) {
-    const u32 v = mmio_read(c, (u32)(at + i));
-    memcpy(to + i, &v, 4);
-  }
-}
-static void bar0_write(struct card *c, u64 at, const u8 *from, u32 n) {
-  if (at >= 8 * MIB) {
-    if (at % 8 != 0 || n != 8)
-      say(c, WRONG, "%u bytes of the GGTT's table are written at %llx: an entry has 8, and half of one may be used as it is", n,
-          (unsigned long long)at);
     for (u32 i = 0; i < n;) {
       const u32 page = (u32)((at + i - 8 * MIB) / 8), skip = (u32)((at + i) % 8);
       const u32 part = n - i < 8 - skip ? n - i : 8 - skip;
-      u64 e = ggtt_entry_read(c, page);
-      memcpy((u8 *)&e + skip, from + i, part);
-      ggtt_entry_write(c, page, e);
+      const u64 e = ggtt_entry_read(c, page);
+      memcpy(to + i, (const u8 *)&e + skip, part);
+      if (c->o.trace) trace_entry(c, false, page, e);
       i += part;
     }
     return;
   }
-  if (at % 4 != 0 || n % 4 != 0)
-    return say(c, WRONG, "%u bytes of BAR 0 are written at %llx: registers have 4", n, (unsigned long long)at);
-  for (u32 i = 0; i < n; i += 4) {
-    u32 v;
-    memcpy(&v, from + i, 4);
-    mmio_write(c, (u32)(at + i), v);
+  // (A byte of a register is that byte; few drivers want one.)
+  if (at % 4 != 0 || n % 4 != 0) say(c, NOTE, "%u bytes of BAR 0 are read at %llx: registers have 4", n, (unsigned long long)at);
+  for (u32 i = 0; i < n;) {
+    const u32 skip = (u32)((at + i) % 4), part = n - i < 4 - skip ? n - i : 4 - skip;
+    const u32 v = mmio_read(c, (u32)(at + i - skip));
+    memcpy(to + i, (const u8 *)&v + skip, part);
+    if (c->o.trace) trace_register(c, false, (u32)(at + i - skip), v);
+    i += part;
   }
 }
+static void bar0_write(struct card *c, u64 at, const u8 *from, u32 n) {
+  if (at >= 8 * MIB) {
+    for (u32 i = 0; i < n;) {
+      const u32 page = (u32)((at + i - 8 * MIB) / 8), skip = (u32)((at + i) % 8);
+      const u32 part = n - i < 8 - skip ? n - i : 8 - skip;
+      const u64 old = ggtt_entry_read(c, page);
+      u64 e = old;
+      memcpy((u8 *)&e + skip, from + i, part);
+      // Linux writes them whole (xe_ggtt_set_pte's writeq). In halves, the one with the present bit last, nobody sees the difference.
+      if (part != 8 && (old & e & 1))
+        say(c, WRONG, "the GGTT's entry %x is there, and %u bytes of its 8 are written: until the others are, it leads somewhere else", page,
+            part);
+      ggtt_entry_write(c, page, e);
+      if (c->o.trace) trace_entry(c, true, page, e);
+      i += part;
+    }
+    return;
+  }
+  for (u32 i = 0; i < n;) {
+    const u32 skip = (u32)((at + i) % 4), part = n - i < 4 - skip ? n - i : 4 - skip;
+    const u32 reg = (u32)(at + i - skip);
+    u32 v = 0;
+    if (part != 4) {
+      const struct reg *r = reg_find(c, reg);
+      if (r != NULL) v = r->value;
+      say(c, UNKNOWN, "%u bytes of the register at %x are written: it has 4, and whether the card takes less isn't known", part, reg);
+    }
+    memcpy((u8 *)&v + skip, from + i, part);
+    if (c->o.trace) trace_register(c, true, reg, v);
+    mmio_write(c, reg, v);
+    i += part;
+  }
+}
+/** Accesses of BAR 0 have 1 to 8 bytes with QEMU. More at a time would be work for too long. */
+enum { AT_ONCE = 4096 };
+
 static u64 region_size(struct card *c, u32 region) {
   switch (region) {
   case BAR0: return 16 * MIB;
-  case BAR2: return 16 * GIB;
+  case BAR2: return c->o.bar2;
   case ROM: return c->vfu->rom != NULL ? 2 * MIB : 0;
   case CONFIG: return 4096;
   default: return 0;
   }
 }
+/** What of BAR 2 is memory: QEMU maps that. What's above, as BAR 2 has 16 GiB and the card 12, comes here, to be told. */
+static u64 mappable(struct card *c) { return c->o.bar2 < VRAM ? c->o.bar2 : VRAM; }
+
 static bool region_access(struct card *c, u32 region, u64 at, u8 *bytes, u32 n, bool write) {
   const u64 size = region_size(c, region);
   if (at > size || n > size - at) return false;
+  if (n == 0) return true;
   switch (region) {
-  case BAR0: write ? bar0_write(c, at, bytes, n) : bar0_read(c, at, bytes, n); return true;
+  case BAR0:
+    if (n > AT_ONCE) return false;
+    if (!pci_decodes(c, "BAR 0")) {
+      if (!write) memset(bytes, 0xff, n);
+      return true;
+    }
+    write ? bar0_write(c, at, bytes, n) : bar0_read(c, at, bytes, n);
+    return true;
   case BAR2: {
-    // (QEMU maps it: this is only for who can't.)
-    static u8 beyond[MOST];
-    u8 *p = at + n <= VRAM ? vram(c, at, n, "the CPU") : beyond;
-    memcpy(write ? p : bytes, write ? bytes : p, n);
+    u8 *p = at < VRAM && n <= VRAM - at ? vram(c, at, n, "the CPU") : NULL;
+    if (p != NULL) {
+      memcpy(write ? p : bytes, write ? bytes : p, n);
+      return true;
+    }
+    say(c, WRONG, "the CPU %s BAR 2 at %llx, and the card has %llu GiB of memory: BAR 2 is larger than that, SG_TILE_ADDR_RANGE (1083a0) says how much there is",
+        write ? "writes" : "reads", (unsigned long long)at, (unsigned long long)(VRAM / GIB));
+    if (!write) memset(bytes, 0xff, n);
     return true;
   }
   case ROM:
@@ -260,7 +332,15 @@ static bool region_access(struct card *c, u32 region, u64 at, u8 *bytes, u32 n, 
     memset(bytes, 0xff, n);
     if (at < c->vfu->rom_size) memcpy(bytes, c->vfu->rom + at, n <= c->vfu->rom_size - at ? n : c->vfu->rom_size - at);
     return true;
-  case CONFIG: write ? config_write(c, (u32)at, bytes, n) : config_read(c, (u32)at, bytes, n); return true;
+  case CONFIG:
+    if (write) {
+      if (c->o.trace) trace_config(c, true, (u32)at, bytes, n);
+      config_write(c, (u32)at, bytes, n);
+    } else {
+      config_read(c, (u32)at, bytes, n);
+      if (c->o.trace) trace_config(c, false, (u32)at, bytes, n);
+    }
+    return true;
   default: return false;
   }
 }
@@ -279,6 +359,20 @@ struct region {
   u32 argsz, flags, index, cap;
   u64 size, offset;
 };
+/** VFIO's capability that says which parts of a region can be mapped, here one: it goes right after struct region. */
+struct mapped {
+  u16 id, version;
+  u32 next, areas, reserved;
+  u64 offset, size;
+};
+struct interrupts {
+  u32 argsz, flags, index, count;
+};
+struct set_interrupts {
+  u32 argsz, flags, index, start, count;
+};
+/** Its flags: what comes with it, and what's to be done. */
+enum { WITH_NOTHING = 1, WITH_BOOLS = 2, WITH_EVENTFD = 4, TRIGGER = 0x20 };
 struct access {
   u64 offset;
   u32 region, count;
@@ -288,30 +382,33 @@ struct one_write {
   u32 region, count;
   u8 data[8];
 };
-#define VERSION_REPLY "{\"capabilities\":{\"max_msg_fds\":8,\"max_data_xfer_size\":1048576,\"write_multiple\":true}}"
+struct version {
+  u16 major, minor;
+};
 
-/** One message; false: whoever sent that isn't to be talked with. */
-static bool message(struct card *c) {
+/** The body of a message that's all there: n bytes of in, after the header. Fills in the answer, or refuses. */
+static void message(struct card *c, const struct header *q, const u8 *in, u32 n) {
   struct vfu *v = c->vfu;
-  struct header q;
-  if (!receive(v, &q, sizeof q)) return false;
-  if (q.size < sizeof q || q.size > sizeof v->in || (q.flags & 0xf) != 0) return false;
-  const u32 n = q.size - (u32)sizeof q;
-  if (!receive(v, v->in, n)) return false;
-  u8 *out = v->out + sizeof q;
-#define TAKE(type, name)                      \
-  type name;                                  \
-  if (n < sizeof name) return refuse(v, &q, EINVAL), true; \
-  memcpy(&name, v->in, sizeof name)
+  u8 *out = v->out + sizeof *q;
+#define TAKE(type, name)                             \
+  type name;                                         \
+  if (n < sizeof name) return refuse(v, q, EINVAL);  \
+  memcpy(&name, in, sizeof name)
 
-  switch (q.command) {
+  switch (q->command) {
   case VERSION: {
-    TAKE(u32, version);
-    if ((version & 0xffff) != 0) return refuse(v, &q, ENOTSUP), true;
-    memset(out, 0, 4);
-    memcpy(out + 4, VERSION_REPLY, sizeof VERSION_REPLY);
-    answer(v, &q, 4 + sizeof VERSION_REPLY, -1);
-    return true;
+    TAKE(struct version, theirs);
+    if (theirs.major != 0) return refuse(v, q, ENOTSUP);
+    const struct version ours = {0, 0};
+    memcpy(out, &ours, sizeof ours);
+    // Capabilities, only such as the client has too; without any the message is as short as it can be.
+    const u8 *caps = in + sizeof theirs;
+    const u32 length = n - (u32)sizeof theirs;
+    if (length == 0) return answer(v, q, sizeof ours, -1);
+    const bool several = memmem(caps, length, "\"write_multiple\"", 16) != NULL;
+    const int size = snprintf((char *)out + sizeof ours, 200, "{\"capabilities\":{\"max_msg_fds\":%d,\"max_data_xfer_size\":%d%s}}", FDS, MOST,
+                              several ? ",\"write_multiple\":true" : "");
+    return answer(v, q, (u32)(sizeof ours + (size_t)size + 1), -1);
   }
   case DMA_MAP: {
     TAKE(struct dma, d);
@@ -320,120 +417,160 @@ static bool message(struct card *c) {
       fd = v->fds[0];
       v->fds[0] = -1;
     }
+    // (A way to reach it that takes a file, and there's none.)
+    if (fd < 0 && (d.flags & 0xc)) return refuse(v, q, EINVAL);
     const int e = guest_map(c, d.iova, d.size, d.offset, fd, (d.flags & 2) != 0);
-    if (e != 0) return refuse(v, &q, e), true;
-    answer(v, &q, 0, -1);
-    return true;
+    return e != 0 ? refuse(v, q, e) : answer(v, q, 0, -1);
   }
   case DMA_UNMAP: {
     TAKE(struct undma, d);
     const int e = guest_unmap(c, d.iova, d.size, (d.flags & 2) != 0);
-    if (e != 0) return refuse(v, &q, e), true;
+    if (e != 0) return refuse(v, q, e);
     memcpy(out, &d, sizeof d);
-    answer(v, &q, sizeof d, -1);
-    return true;
+    return answer(v, q, sizeof d, -1);
   }
   case GET_INFO: {
     // A PCI device that can be reset.
-    const u32 info[4] = {16, 3, REGIONS, INTERRUPTS};
-    memcpy(out, info, sizeof info);
-    answer(v, &q, sizeof info, -1);
-    return true;
+    const struct interrupts info = {sizeof info, 3, REGIONS, INTERRUPTS};
+    memcpy(out, &info, sizeof info);
+    return answer(v, q, sizeof info, -1);
   }
   case GET_REGION_INFO: {
     TAKE(struct region, r);
-    if (r.index >= REGIONS) return refuse(v, &q, EINVAL), true;
+    if (r.index >= REGIONS) return refuse(v, q, EINVAL);
+    const u32 room = r.argsz;
     const u64 size = region_size(c, r.index);
-    const bool mapped = r.index == BAR2;
-    r = (struct region){sizeof r, size == 0 ? 0 : READABLE | (r.index == ROM ? 0 : WRITABLE) | (mapped ? MAPPABLE : 0), r.index, 0, size, 0};
+    r = (struct region){sizeof r, size == 0 ? 0 : READABLE | (r.index == ROM ? 0 : WRITABLE), r.index, 0, size, 0};
+    if (r.index != BAR2) {
+      memcpy(out, &r, sizeof r);
+      return answer(v, q, sizeof r, -1);
+    }
+    r.flags |= MAPPABLE;
+    const struct mapped part = {.id = 1, .version = 1, .areas = 1, .offset = 0, .size = mappable(c)};
+    if (part.size < size) {
+      // (A client whose room is too small for that sees by argsz how much it takes, and asks again.)
+      r.flags |= CAPABILITIES;
+      r.cap = sizeof r;
+      r.argsz = sizeof r + sizeof part;
+    }
     memcpy(out, &r, sizeof r);
-    answer(v, &q, sizeof r, mapped ? mem_fd(c) : -1);
-    return true;
+    memcpy(out + sizeof r, &part, sizeof part);
+    return answer(v, q, room >= r.argsz ? r.argsz : (u32)sizeof r, mem_fd(c));
   }
   case GET_IRQ_INFO: {
-    struct {
-      u32 argsz, flags, index, count;
-    } i;
-    if (n < sizeof i) return refuse(v, &q, EINVAL), true;
-    memcpy(&i, v->in, sizeof i);
-    if (i.index >= INTERRUPTS) return refuse(v, &q, EINVAL), true;
+    TAKE(struct interrupts, i);
+    if (i.index >= INTERRUPTS) return refuse(v, q, EINVAL);
     // By eventfd, and as many as there are from the start on.
-    i.argsz = sizeof i;
-    i.flags = i.index == MSI ? 9 : 0;
-    i.count = i.index == MSI ? 1 : 0;
+    i = (struct interrupts){sizeof i, i.index == MSI ? 9 : 0, i.index, i.index == MSI ? 1 : 0};
     memcpy(out, &i, sizeof i);
-    answer(v, &q, sizeof i, -1);
-    return true;
+    return answer(v, q, sizeof i, -1);
   }
   case SET_IRQS: {
-    struct {
-      u32 argsz, flags, index, start, count;
-    } i;
-    if (n < sizeof i) return refuse(v, &q, EINVAL), true;
-    memcpy(&i, v->in, sizeof i);
-    if (i.index >= INTERRUPTS) return refuse(v, &q, EINVAL), true;
-    // Which eventfd is signalled; none: it's off. (Masking is the guest's MSI capability's, which QEMU has.)
-    if (i.index == MSI && (i.flags & 0x20)) {
+    TAKE(struct set_interrupts, i);
+    if (i.index >= INTERRUPTS) return refuse(v, q, EINVAL);
+    const u32 there = i.index == MSI ? 1 : 0;
+    if (i.start > there || i.count > there - i.start) return refuse(v, q, EINVAL);
+    // (Masking it is the guest's, in the MSI's capability: pci.c.)
+    if (!(i.flags & TRIGGER)) return refuse(v, q, EINVAL);
+    if (i.index == MSI && i.count == 1 && !(i.flags & WITH_EVENTFD)) {
+      // One is to be sent as if the card had.
+      const bool wanted = (i.flags & WITH_BOOLS) == 0 || (n > sizeof i && in[sizeof i] != 0);
+      if (wanted) msi_send(c);
+      return answer(v, q, 0, -1);
+    }
+    if (i.index == MSI) {
+      // Which eventfd is signalled; none: it's off.
       if (v->msi >= 0) close(v->msi);
       v->msi = -1;
-      if ((i.flags & 4) && i.count > 0 && v->nfds > 0) {
+      if ((i.flags & WITH_EVENTFD) && i.count > 0 && v->nfds > 0) {
         v->msi = v->fds[0];
         v->fds[0] = -1;
+        // (So that writing to it never waits, whatever it is. An eventfd's flags are of all who have it, but QEMU's are like that anyway.)
+        fcntl(v->msi, F_SETFL, fcntl(v->msi, F_GETFL) | O_NONBLOCK);
       }
     }
-    answer(v, &q, 0, -1);
-    return true;
+    return answer(v, q, 0, -1);
   }
   case REGION_READ: {
     TAKE(struct access, a);
-    if (a.count > MOST || !region_access(c, a.region, a.offset, out + sizeof a, a.count, false))
-      return refuse(v, &q, EINVAL), true;
+    if (a.count > MOST || !region_access(c, a.region, a.offset, out + sizeof a, a.count, false)) return refuse(v, q, EINVAL);
     memcpy(out, &a, sizeof a);
-    answer(v, &q, sizeof a + a.count, -1);
-    return true;
+    return answer(v, q, (u32)sizeof a + a.count, -1);
   }
   case REGION_WRITE: {
     TAKE(struct access, a);
-    if (a.count > n - sizeof a || !region_access(c, a.region, a.offset, v->in + sizeof a, a.count, true))
-      return refuse(v, &q, EINVAL), true;
+    // (region_access only reads what's to be written.)
+    if (a.count > n - sizeof a || !region_access(c, a.region, a.offset, (u8 *)in + sizeof a, a.count, true)) return refuse(v, q, EINVAL);
     memcpy(out, &a, sizeof a);
-    answer(v, &q, sizeof a, -1);
-    return true;
+    return answer(v, q, sizeof a, -1);
   }
   case REGION_WRITE_MULTI: {
     TAKE(u64, count);
-    if (count > (n - 8) / sizeof(struct one_write)) return refuse(v, &q, EINVAL), true;
+    if (count > (n - 8) / sizeof(struct one_write)) return refuse(v, q, EINVAL);
     for (u64 i = 0; i < count; i++) {
       struct one_write w;
-      memcpy(&w, v->in + 8 + i * sizeof w, sizeof w);
-      if (w.count > 8 || !region_access(c, w.region, w.offset, w.data, w.count, true)) return refuse(v, &q, EINVAL), true;
+      memcpy(&w, in + 8 + i * sizeof w, sizeof w);
+      if (w.count > 8 || !region_access(c, w.region, w.offset, w.data, w.count, true)) return refuse(v, q, EINVAL);
     }
     memcpy(out, &count, 8);
-    answer(v, &q, 8, -1);
-    return true;
+    return answer(v, q, 8, -1);
   }
   case DEVICE_RESET:
-    card_reset(c);
-    answer(v, &q, 0, -1);
-    return true;
-  default: refuse(v, &q, ENOTSUP); return true;
+    anew(c);
+    return answer(v, q, 0, -1);
+  // (QEMU 11.1 asks for features, DMA buffers of BAR 2 among them. This is what it takes for "there's none": any other error it reports.)
+  case DEVICE_FEATURE: return refuse(v, q, ENOTTY);
+  default: return refuse(v, q, ENOTSUP);
   }
+}
+
+/** Goes on with whoever is there: ALL: a message was carried out; SOME: nothing more for now. */
+static enum how go_on(struct card *c) {
+  struct vfu *v = c->vfu;
+  enum how how = send_rest(v);
+  if (how != ALL) return how;
+  if ((how = receive(v, sizeof(struct header))) != ALL) return how;
+  struct header q;
+  memcpy(&q, v->in, sizeof q);
+  if (q.size < sizeof q || q.size > sizeof v->in || (q.flags & 0xf) != 0) {
+    v->why = "what it sends isn't vfio-user, or a message is too long";
+    return GONE;
+  }
+  if ((how = receive(v, q.size)) != ALL) return how;
+  v->have = 0;
+  message(c, &q, v->in + sizeof q, q.size - (u32)sizeof q);
+  drop_fds(v);
+  if (guest_gone(c)) {
+    v->why = "the file it shared the machine's memory by became shorter";
+    return GONE;
+  }
+  return send_rest(v) == GONE ? GONE : ALL;
 }
 
 void vfu_serve(struct card *c, i64 ns) {
   struct vfu *v = c->vfu;
-  struct pollfd p = {v->client >= 0 ? v->client : v->listening, POLLIN, 0};
+  struct pollfd p[2] = {{v->listening, POLLIN, 0}, {v->client, v->left > 0 ? POLLOUT : POLLIN, 0}};
   const struct timespec most = {ns / 1000000000, ns % 1000000000};
-  if (ppoll(&p, 1, ns < 0 ? NULL : &most, NULL) <= 0) return;
-  if (v->client < 0) {
-    v->client = accept4(v->listening, NULL, NULL, SOCK_CLOEXEC);
-    if (v->client >= 0) fprintf(stderr, "QEMU is there\n");
+  // (Signals are only let in here: main.c.)
+  sigset_t none;
+  sigemptyset(&none);
+  if (ppoll(p, v->client >= 0 ? 2 : 1, ns < 0 ? NULL : &most, &none) <= 0) return;
+  // (Some messages at a time, so that what's due comes in between.)
+  if (v->client >= 0 && p[1].revents != 0)
+    for (int i = 0; i < 64; i++) {
+      const enum how how = go_on(c);
+      if (how == GONE) hang_up(c);
+      if (how != ALL) break;
+    }
+  if (p[0].revents == 0 || (v->client >= 0 && p[1].revents != 0)) return;
+  const int came = accept4(v->listening, NULL, NULL, SOCK_CLOEXEC);
+  if (came < 0) return;
+  if (v->client >= 0) {
+    // (It would wait for its answers in vain.)
+    fprintf(stderr, "a second QEMU came, and was sent away: the card is one machine's at a time (start another b580, with a socket of its own)\n");
+    close(came);
     return;
   }
-  // (Some at a time, so that what's due comes in between.)
-  for (int i = 0; i < 64; i++) {
-    if (!message(c)) return hang_up(c, "it closed the socket, or sent what makes no sense");
-    drop_fds(v);
-    if (poll(&p, 1, 0) <= 0) return;
-  }
+  v->client = came;
+  fprintf(stderr, "QEMU is there\n");
 }

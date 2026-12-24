@@ -8,6 +8,7 @@ void work_add(struct card *c, bool (*f)(struct card *c)) {
   c->work[c->works++] = f;
 }
 void card_new(struct card *c) {
+  if (c->o.bar2 == 0) c->o.bar2 = 16 * GIB;
   now_ns(c);
   mem_new(c);
   regs_new(c);
