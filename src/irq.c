@@ -42,6 +42,10 @@ static const struct line {
     [FROM_MEDIA_GUC] = {"the media GT's GuC", 0, 24, 4, 16, {0x190038, true}, {0x1900e8, false}},
     [FROM_GSC] = {"the GSC", 0, 31, 4, 6, {0x190044, false}, {0x1900f4, false}},
 };
+struct irq_place irq_place(enum source from) {
+  const struct line *l = &LINES[from];
+  return (struct irq_place){l->bank, l->bit, l->irq_class, l->instance, l->enable.at, l->enable.upper};
+}
 struct irq {
   /** Reasons nobody has asked for yet. */
   u16 reasons[COUNT(LINES)];
@@ -79,6 +83,7 @@ static void signal_now(struct card *c) {
 }
 void irq_raise(struct card *c, enum source from, u32 reasons) {
   if ((u32)from >= COUNT(LINES)) return;
+  if ((u32)from < ENGINES) guc_engine_interrupt(c, (enum engine)from, reasons);
   const struct line *l = &LINES[from];
   const u32 let = reasons & half(c, l->enable) & ~half(c, l->mask);
   if (let == 0) return;

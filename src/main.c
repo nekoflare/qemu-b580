@@ -49,7 +49,9 @@ static _Noreturn void usage(int e) {
           "  --trace             says every access to a register, the GGTT and configuration space, in words\n"
           "  --watch-ggtt        looks at each write of an entry of the GGTT (that enough is waited for, Wa_22019338487), 80 us each\n"
           "  --guc-log           says what the driver tells GuC and what it answers; with --ucode, what it writes to its log\n"
-          "  --ucode             runs GuC's own code (a beginning: it starts and answers by registers, and schedules nothing)\n"
+          "  --guc-accesses FILE writes every access of GuC's own code (--ucode) to registers and memory into a file\n"
+          "  --ucode             runs GuC's own code, the file the driver loads, instead of what's done here in its place\n"
+          "  --record FOLDER     as long as there's such a folder, batches that draw or compute are written into it, with their memory\n"
           "  --verbose           says more\n");
   exit(e);
 }
@@ -74,7 +76,8 @@ int main(int n, char **args) {
       {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
       {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
       {"shaders", required_argument, NULL, 's'}, {"ucode", no_argument, NULL, 'u'},
-      {"guc-log", no_argument, NULL, 'l'},
+      {"guc-accesses", required_argument, NULL, 'a'},
+      {"guc-log", no_argument, NULL, 'l'},       {"record", required_argument, NULL, 'R'},
       {NULL, 0, NULL, 0},
   };
   for (int o; (o = getopt_long(n, args, "vh", options, NULL)) != -1;) switch (o) {
@@ -86,6 +89,7 @@ int main(int n, char **args) {
     case 't': c->o.trace = c->o.guc_log = c->o.watch_ggtt = true; break;
     case 'l': c->o.guc_log = true; break;
     case 'g': c->o.watch_ggtt = true; break;
+    case 'R': c->o.record = optarg; break;
     case 'o':
       if (strcmp(optarg, "hdmi") == 0) c->o.monitor = MONITOR_HDMI;
       else if (strcmp(optarg, "dp") == 0) c->o.monitor = MONITOR_DP;
@@ -93,6 +97,7 @@ int main(int n, char **args) {
       else usage(2);
       break;
     case 'u': c->o.ucode = true; break;
+    case 'a': c->o.guc_accesses = optarg; break;
     case 'e': c->o.explain = true; break;
     case 'M': explain_all(); return 0;
     case 's':
