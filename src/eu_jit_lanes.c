@@ -407,13 +407,13 @@ static u32 mask_of(struct jit *j, u32 id) {
   return r;
 }
 /**
- * Whether a flag is set for eight lanes, from a byte of the flags on; enough: for those that run. (Flags are written and read by 16 bits at
+ * Whether a flag is set for eight lanes, from a byte of the flags on: for those that run by a mask, or all (NOBODY). (Flags are written and read by 16 bits at
  * most, but for 32 lanes: more than was written at once takes the CPU long to read again.)
  */
-static u32 flags_of(struct jit *j, u32 byte, bool enough) {
+static u32 flags_of(struct jit *j, u32 byte, u32 id) {
   const int there = j->where[KEY_FLAG + byte];
   u32 r;
-  if (there >= 0 && (enough || !j->hold[there].partial)) r = (u32)there;
+  if (there >= 0 && (!j->hold[there].partial || j->hold[there].mask == id)) r = (u32)there;
   else {
     r = take(j);
     u32 bits[8];
@@ -891,7 +891,7 @@ static u32 reckon(struct jit *j, const struct plan *p, u32 g, u32 id) {
     x2(j, V_LOAD1, m, host(RAX));
     v3(j, VP_AND, m, m, bit);
     v3(j, VP_SAME, m, m, bit);
-  } else m = flags_of(j, flag_byte(i) + g, p->masked && !j->all);
+  } else m = flags_of(j, flag_byte(i) + g, p->masked && !j->all ? i->first / 8 + g : NOBODY);
   if (i->inverse) blend(j, r, b, in_register(j, a), m);
   else blend(j, r, a, in_register(j, b), m);
   return r;
@@ -929,7 +929,7 @@ void jit_mask(struct jit *j, const struct inst *i, bool predicated) {
 }
 /** Whether a predicate holds for a group: as it was before the instruction writes any flags. */
 static u32 holds_for(struct jit *j, const struct plan *p, const u32 *flag, u32 g) {
-  return p->conditional ? flag[g] : flags_of(j, flag_byte(&p->s->i) + g, p->masked && !j->all);
+  return p->conditional ? flag[g] : flags_of(j, flag_byte(&p->s->i) + g, p->masked && !j->all ? p->s->i.first / 8 + g : NOBODY);
 }
 /** Those of a group that are written: all ones or none each; -1: all of them. */
 static int who(struct jit *j, const struct plan *p, const u32 *flag, u32 g, u32 id) {
@@ -1160,6 +1160,7 @@ static void remember_flags(struct jit *j, const struct plan *p, const u32 *holds
     v2(j, V_LOAD, r, host(holds[g]));
     keep(j, r, KEY_FLAG + flag_byte(&p->s->i) + g, p->flags_after[g]);
     j->hold[r].partial = p->masked && !j->all;
+    j->hold[r].mask = (u8)(p->s->i.first / 8 + g);
     j->busy = before;
   }
 }
@@ -1255,7 +1256,7 @@ void jit_lanes(struct jit *j, const struct plan *p, u32 n) {
     }
     for (u32 g = groups; g < p->groups; g++) result[g] = result[0];
     if (p->predicated && p->conditional)
-      for (u32 g = 0; g < p->groups; g++) flag[g] = flags_of(j, flag_byte(i) + g, p->masked && !j->all);
+      for (u32 g = 0; g < p->groups; g++) flag[g] = flags_of(j, flag_byte(i) + g, p->masked && !j->all ? i->first / 8 + g : NOBODY);
     if (p->conditional) {
       const bool floats = type_float(i->dst.type);
       const u32 before = j->busy;

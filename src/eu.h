@@ -335,6 +335,8 @@ struct whose {
   u32 active, waiting, left;
   /** What eu_special() is given. */
   void *run;
+  /** Said by eu_jit_run(): it could go on, but not for so few instructions as are left. */
+  bool spent;
 };
 /** Goes on in translated code, for `most` instructions at most. false: it can't, and nothing's changed. */
 bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct landing *l, struct whose *w, u64 most, enum ran *ran);

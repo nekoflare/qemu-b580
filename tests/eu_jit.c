@@ -485,7 +485,9 @@ static bool same(const char *which, u32 turn) {
                {"accumulators' upper bits", ARF0 + ACC_HIGH, 128},
                {"accumulators", ARF0 + ACC, ACC_HIGH},
                {"flags", ARF0 + FLAGS, 16},
-               {"other registers", ARF0 + ADDRESS, ARF_END - ADDRESS}};
+               {"other registers", ARF0 + ADDRESS, ARF_END - ADDRESS},
+               // (Nobody writes there.)
+               {"what's behind the registers", ARF0 + ARF_END, ARF_BYTES - ARF_END + sizeof one.written}};
   const u8 *const a = registers(&one), *const b = registers(&other);
   bool good = true;
   for (u32 k = 0; k < COUNT(PARTS) && good; k++)
@@ -549,13 +551,16 @@ static bool both(const char *which, u32 threads, u32 longest, bool wild) {
     enum ran a = RUNS;
     for (u32 turn = 0; a == RUNS && one.ran < longest; turn++) {
       const u32 most = any(4) ? 1 + any(400) : 1 + any(30);
-      eu_ways.jit = NOT_TRANSLATED;
-      a = eu_run(&card, &one, most);
       eu_ways.jit = TRANSLATED_AT_ONCE;
       const enum ran b = eu_run(&card, &other, most);
+      // (Translated code ends a turn where a block does.)
+      const u64 these = other.ran - one.ran;
+      if (these > most) printf("%s, turn %u: %llu instructions, where %u are the most\n", which, turn, (unsigned long long)these, most);
+      eu_ways.jit = NOT_TRANSLATED;
+      a = eu_run(&card, &one, these == 0 ? 1 : these);
       bool good = same(which, turn);
       if (a != b && !quiet) printf("%s, turn %u: it's %u, not %u\n", which, turn, b, a);
-      good &= a == b;
+      good &= a == b && these <= most;
       if (!good) return false;
       if (a == WAITS) break;
     }
