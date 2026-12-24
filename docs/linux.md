@@ -3,12 +3,17 @@
 `tests/linux.sh NAME SECONDS [ARGUMENT...]` boots this computer's kernel in a
 VM with the card, and loads its `xe`, unmodified, with the firmware that's
 installed. Its log is in `tmp/NAME-serial.txt` then, what the card said of it
-in `tmp/NAME-card.txt`. Of the arguments, which go to the kernel's command line: `configfs.gt_types_allowed=primary`
-leaves the media GT out, `test=store` runs `tests/linux/store.c` in the end,
-`again=1` has xe unbound and bound a second time,
-`cat=info,tile0/gt0/mocs` shows files of the card's folder in debugfs,
-`drm.debug=0` makes xe say less, `MODULES="mei-gsc mtd-intel-dg"` in the
-environment loads those, too.
+in `tmp/NAME-card.txt`. The arguments go on the kernel's command line:
+
+| | |
+|---|---|
+| `configfs.gt_types_allowed=primary` | xe leaves the media GT alone |
+| `drm.debug=0` | xe says less, and is faster |
+| `again=1` | xe is unbound, and bound a second time |
+| `cat=info,tile0/gt0/mocs` | shows files of the card's folder in debugfs |
+| `test=store`, `gl`, `zink`, `vulkan` | what's run in the end: see below |
+
+`MODULES="mei-gsc mei_lb mtd-intel-dg"` in the environment loads those, too.
 
 xe starts on it whole, and its messages are, line for line, those it has on a
 real B580:
@@ -39,13 +44,40 @@ depend on the monitor, the time, and addresses: `info`, `i915_display_info`,
 `intel_display_caps`, `stolen_mm`, and of GT 0 `hwconfig`, `mocs`, `pat`,
 `steering`, `topology`, `register-save-restore`, `workarounds`, `tunings`.
 
-What's different, and why:
+## OpenGL and Vulkan
 
-- "DMC 1 program storage start incorrect", and "mmio[0]" to "[2]": now and then,
-  and not on a real card. xe's worker still writes DMC's program while the probe
-  already looks at it (`intel_dmc_enable_pipe`, which goes by the firmware's file
-  having been read). A write takes far longer here, as each one leaves the VM;
-  so the race is Linux's, and the card has nothing to do with it.
+`test=gl`, `test=zink` and `test=vulkan` have this computer's own Mesa in the VM,
+as it's installed, without windows. The pictures are in `tmp/NAME-files` then.
+
+- `gl`: the 351 pictures of `tests/mesa/gl.c` (128x96 each) by iris, and by
+  llvmpipe to compare with; `only=clears,triangles,textures` draws those alone.
+  349 are the same. The other two are an outline's colors and alpha to coverage,
+  which each does its own way; they're the same two without Linux
+  (`tests/mesa.sh`). iris takes 9 s for all, llvmpipe 10 s.
+- `zink`: the same pictures by OpenGL on Vulkan, which is anv: the same 349.
+- `vulkan`: `tests/linux/compute.c`, a compute shader on anv that works out
+  Mandelbrot's set in whole numbers, 256x256. The CPU works out the same, and all
+  65536 numbers are equal.
+
+The card finds nothing wrong with iris. Of anv's commands it tells one: on the
+compute engine it writes `00060002` to `CS_CHICKEN1` (2580), which is the render
+engine's, and is told that nothing happens. Whether a real card lets that one
+through isn't known here.
+
+## What's different, and why
+
+- **DMC's warning is one of Linux's own**: "DMC 1 program storage start
+  incorrect", "mmio[0]" to "[2]", with a stack trace each
+  (`intel_dmc.c`, `assert_dmc_loaded`). It isn't there on a real card; here
+  every boot with `drm.debug=0` has it, and few of the others, whose probe is
+  slower. A worker (`dmc_load_work_fn`) reads the firmware's file, takes it apart
+  and writes it to the card, while the probe goes on. As soon as the file is taken
+  apart (`has_dmc_id_fw`), `intel_dmc_enable_pipe()` compares what the card has
+  with it, though the worker is still writing. On a real card that takes the worker
+  a moment; here every write leaves the VM, so that the probe catches up with
+  it. The warnings come before "Finished loading DMC firmware" each time, and
+  what they name is there afterwards (`i915_dmc_info`). The card does nothing
+  wrong, and there's nothing in it to repair.
 - `tile0/gt1/pat` is all zeroes on a real card, though xe writes the media GT's
   table there as it does the main one's, and here it reads as written. Why isn't
   known.

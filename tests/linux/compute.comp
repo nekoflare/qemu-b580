@@ -1,0 +1,19 @@
+#version 450
+// A picture by whole numbers alone, so that it's the same on every machine: Mandelbrot's set, with 12 bits
+// behind the point.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) buffer Picture { uint count[]; };
+layout(push_constant) uniform Size { int width, height; };
+void main() {
+  ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+  int cx = at.x * 3 * 4096 / width - 2 * 4096 - 1024, cy = at.y * 3 * 4096 / height - 3 * 2048, x = 0, y = 0;
+  uint n = 0u;
+  while (n < 100u && x * x + y * y < 4 * 4096 * 4096) {
+    int next = ((x * x - y * y) >> 12) + cx;
+    y = ((2 * x * y) >> 12) + cy;
+    x = next;
+    n++;
+  }
+  // (A thread's own number is in it too: each of them has to have been there.)
+  count[at.y * width + at.x] = n | uint(at.x ^ at.y) << 16;
+}

@@ -59,8 +59,10 @@ static u32 sync_new(void) {
 static bool sync_wait(u32 handle) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
-  struct drm_syncobj_wait w = {.handles = (u64)(uintptr_t)&handle, .count_handles = 1,
-                               .timeout_nsec = (t.tv_sec + 2) * 1000000000ll + t.tv_nsec, .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT};
+  struct drm_syncobj_wait w = {.handles = (u64)(uintptr_t)&handle,
+                               .count_handles = 1,
+                               .timeout_nsec = (t.tv_sec + 2) * 1000000000ll + t.tv_nsec,
+                               .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT};
   if (ask(DRM_IOCTL_SYNCOBJ_WAIT, &w) != 0) return false;
   struct drm_syncobj_array a = {.handles = (u64)(uintptr_t)&handle, .count_handles = 1};
   return ask(DRM_IOCTL_SYNCOBJ_RESET, &a) == 0;
@@ -75,12 +77,14 @@ static u32 *buffer(u32 region, bool cards, u64 at, u32 sync, const char *what) {
   step(ask(DRM_IOCTL_XE_GEM_CREATE, &g) == 0, name);
   struct drm_xe_gem_mmap_offset m = {.handle = g.handle};
   void *cpu = MAP_FAILED;
-  if (ask(DRM_IOCTL_XE_GEM_MMAP_OFFSET, &m) == 0) cpu = mmap(NULL, BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, card, (off_t)m.offset);
+  if (ask(DRM_IOCTL_XE_GEM_MMAP_OFFSET, &m) == 0)
+    cpu = mmap(NULL, BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, card, (off_t)m.offset);
   snprintf(name, sizeof name, "%s: the CPU has it", what);
   step(cpu != MAP_FAILED, name);
   struct drm_xe_sync done = {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = sync};
   struct drm_xe_vm_bind b = {.vm_id = vm, .num_binds = 1, .num_syncs = 1, .syncs = (u64)(uintptr_t)&done};
-  b.bind = (struct drm_xe_vm_bind_op){.obj = g.handle, .pat_index = cards ? PLAIN : SNOOPED, .range = BYTES, .addr = at, .op = DRM_XE_VM_BIND_OP_MAP};
+  b.bind = (struct drm_xe_vm_bind_op){
+      .obj = g.handle, .pat_index = cards ? PLAIN : SNOOPED, .range = BYTES, .addr = at, .op = DRM_XE_VM_BIND_OP_MAP};
   snprintf(name, sizeof name, "%s: the card has it", what);
   step(ask(DRM_IOCTL_XE_VM_BIND, &b) == 0 && sync_wait(sync), name);
   return cpu == MAP_FAILED ? NULL : cpu;
@@ -88,7 +92,8 @@ static u32 *buffer(u32 region, bool cards, u64 at, u32 sync, const char *what) {
 
 int main(void) {
   // (It would be this computer's own card anywhere else.)
-  if (access("/modules/order", F_OK) != 0 || getppid() != 1) return fprintf(stderr, "this is for the VM of tests/linux.sh\n"), 2;
+  if (access("/modules/order", F_OK) != 0 || getppid() != 1)
+    return fprintf(stderr, "this is for the VM of tests/linux.sh\n"), 2;
   setvbuf(stdout, NULL, _IOLBF, 0);
   card = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
   step(card >= 0, "/dev/dri/renderD128 opens");
@@ -104,8 +109,9 @@ int main(void) {
   int ours = -1, cards = -1;
   for (u32 i = 0; i < memory->num_mem_regions; i++) {
     const struct drm_xe_mem_region *r = &memory->mem_regions[i];
-    printf("store: memory %u: %s, %llu MiB, pages of %u KiB\n", r->instance, r->mem_class == DRM_XE_MEM_REGION_CLASS_VRAM ? "the card's" : "the machine's",
-           r->total_size / MIB, r->min_page_size / 1024);
+    printf("store: memory %u: %s, %llu MiB, pages of %u KiB\n", r->instance,
+           r->mem_class == DRM_XE_MEM_REGION_CLASS_VRAM ? "the card's" : "the machine's", r->total_size / MIB,
+           r->min_page_size / 1024);
     *(r->mem_class == DRM_XE_MEM_REGION_CLASS_VRAM ? &cards : &ours) = r->instance;
   }
   step(ours >= 0 && cards >= 0, "both kinds of memory");
@@ -152,7 +158,8 @@ int main(void) {
                             .address = BATCH_AT + i * 1024, .num_batch_buffer = 1};
     snprintf(name, sizeof name, "%s %u: its batch ends", classes[e.engine_class], e.engine_instance);
     step(ask(DRM_IOCTL_XE_EXEC, &x) == 0 && sync_wait(sync), name);
-    snprintf(name, sizeof name, "%s %u: the numbers are there (%08x, %08x)", classes[e.engine_class], e.engine_instance, in_ours[i], in_cards[i]);
+    snprintf(name, sizeof name, "%s %u: the numbers are there (%08x, %08x)", classes[e.engine_class], e.engine_instance,
+             in_ours[i], in_cards[i]);
     errno = 0;
     step(in_ours[i] == number && in_cards[i] == ~number, name);
     if (copies) {

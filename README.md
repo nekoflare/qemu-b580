@@ -73,7 +73,8 @@ There:
   on HDMI or on DisplayPort, whose cable can be pulled
 - the power controller's mailbox, sensors, the flash (to be read)
 
-Linux's `xe` starts on it, unmodified: [docs/linux.md](docs/linux.md).
+Linux's `xe` starts on it, unmodified, and Mesa's drivers for OpenGL and Vulkan
+(iris and anv) draw through it: [docs/linux.md](docs/linux.md).
 
 Not there: tessellation, geometry and mesh shaders, ray tracing, coarse and
 conservative rasterization; video (the media engines take contexts, and decode

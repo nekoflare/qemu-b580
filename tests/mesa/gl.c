@@ -4,6 +4,7 @@
 //
 //   gl OUT [NAME...]       draws them (those whose names begin so) into a file
 //   gl -c THIS THAT        compares two files; -p too: writes those that differ as PPMs
+//   gl -a FILE             writes all of a file's pictures as PPMs, tmp/NAME-NUMBER-is.ppm
 #define GL_GLEXT_PROTOTYPES
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -1000,8 +1001,25 @@ static int compare(const char *a, const char *b, bool shows) {
   return bad != 0;
 }
 
+static int show_all(const char *path) {
+  FILE *f = fopen(path, "rb");
+  char title[64];
+  int size[2];
+  if (f == NULL) return 2;
+  while (fread(title, 64, 1, f) == 1 && fread(size, 8, 1, f) == 1) {
+    const size_t n = (size_t)size[0] * (size_t)size[1];
+    float *p = malloc(n * 16);
+    if (p == NULL || fread(p, 16, n, f) != n) return 2;
+    ppm(title, "is", p, size[0], size[1]);
+    free(p);
+  }
+  fclose(f);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   if (argc >= 4 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-p") == 0)) return compare(argv[2], argv[3], argv[1][1] == 'p');
+  if (argc == 3 && strcmp(argv[1], "-a") == 0) return show_all(argv[2]);
   if (argc < 2) return 2;
   EGLDisplay d = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL);
   if (!eglInitialize(d, NULL, NULL)) return printf("no EGL\n"), 1;

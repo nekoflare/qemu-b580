@@ -3,20 +3,42 @@
 # and powers off. Nothing of the computer's is passed to it, and its kernel, modules and firmware are only read; what's made of
 # them stays in tmp/. ARGUMENTs go on the kernel's command line ("xe.guc_log_level=5"; "drm.debug=0" to hear less);
 # "configfs.gt_types_allowed=primary" has it leave the media GT alone;
-# "test=store" runs tests/linux/store.c in the end, "again=1" binds xe a second time, "after=SECONDS" waits so long before it looks at what there is.
-# EXTRA=FOLDER puts all that's in there into the guest's root (tests/render_linux.sh), so test=PROGRAM may be one of its.
+# "again=1" binds xe a second time, "after=SECONDS" waits so long before it looks at what there is; "cat=info,tile0/gt0/mocs"
+# shows files of the card's folder in debugfs. What's run in the end:
+#   test=store   tests/linux/store.c, which has only xe's own interface;
+#   test=gl      the pictures of tests/mesa/gl.c, by this computer's own Mesa: iris, and its rasterizer to compare with
+#                ("only=clears,triangles,textures": those whose names begin so); test=zink: by OpenGL on Vulkan (anv);
+#   test=vulkan  tests/linux/compute.c, a compute shader on anv.
+#   test=PROGRAM another of the root's; EXTRA=FOLDER puts all that's in there into it (tests/render_linux.sh).
+# What they leave in /tmp, pictures above all, is in tmp/NAME-files then.
 # MODULES="mei-gsc mtd-intel-dg" loads more than xe. What came of it: tmp/NAME-serial.txt (the guest's log), tmp/NAME-card.txt
 # (what the card said), tmp/NAME-monitor.ppm (what's on the monitor in the end).
 cd "$(dirname "$0")/.." || exit 1
 [ $# -ge 2 ] || { sed -n '2,/^cd /s/^# //p' "$0"; exit 2; }
 H=$PWD N=$1 S=$2; shift 2
 K=/usr/lib/modules/$(uname -r); [ -r "$K/vmlinuz" ] || { echo "there's no kernel in $K"; exit 1; }
-R=tmp/$N-root; rm -rf "$R"; mkdir -p "$R"/{lib/firmware,modules,dev,proc,sys,tmp}
+R=tmp/$N-root; rm -rf "$R" "tmp/$N-files"; mkdir -p "$R"/{lib/firmware,modules,dev,proc,sys,tmp} "tmp/$N-files"
 
-for p in init store; do
-  [ -e "tests/linux/$p.c" ] || continue
-  ${CC:-clang} -O2 -g -std=gnu17 -Wall -Wextra -static -o "$R/$p" "tests/linux/$p.c" $([ $p = store ] && echo -I/usr/include/libdrm) || exit 1
-done
+cc() { ${CC:-clang} -O2 -g -std=gnu17 -Wall -Wextra "$@" || exit 1; }
+cc -static -o "$R/init" tests/linux/init.c
+# Files of this computer's, where they're there, too, and the libraries they take; of our own programs the libraries alone.
+own() {
+  local f g
+  for f; do
+    for g in "$f" $(ldd "$f" 2>/dev/null | grep -o '/[^ :]*'); do
+      [[ $g != /* || -e $R$g ]] || install -Dm755 "$g" "$R$g" || exit 1
+    done
+  done
+}
+case " $* " in
+*" test=store "*) cc -static -I/usr/include/libdrm -o "$R/store" tests/linux/store.c ;;
+*" test=gl "* | *" test=zink "*) cc -Wno-unused-result -o "$R/gl" tests/mesa/gl.c -lEGL -lOpenGL -lm
+  own "$R/gl" /usr/lib/libEGL_mesa.so.0 /usr/lib/gbm/dri_gbm.so /usr/share/glvnd/egl_vendor.d/50_mesa.json ;;&
+*" test=vulkan "*) glslc -mfmt=c -o "tmp/$N-files/compute.spv.h" tests/linux/compute.comp || exit 1
+  cc "-Itmp/$N-files" -o "$R/compute" tests/linux/compute.c -lvulkan; own "$R/compute" ;;&
+*" test=vulkan "* | *" test=zink "*)
+  own /usr/lib/libvulkan.so.1 /usr/lib/libvulkan_intel.so /usr/share/vulkan/icd.d/intel_icd.json ;;
+esac
 # xe and what it takes, in the order modprobe would load it. (The kernel unpacks them itself.)
 for m in $MODULES xe; do modprobe --show-depends "$m" || exit 1; done | awk '$1 == "insmod" && !seen[$2]++ {print $2}' > "tmp/$N-modules.txt"
 while read -r m; do cp "$m" "$R/modules/"; echo "${m##*/}"; done < "tmp/$N-modules.txt" > "$R/modules/order"
@@ -26,6 +48,8 @@ while read -r m; do cp "$m" "$R/modules/"; echo "${m##*/}"; done < "tmp/$N-modul
 [ -z "$EXTRA" ] || cp -a "$EXTRA"/. "$R"/ || exit 1
 (cd "$R" && find . | cpio -o -H newc --owner 0:0 --quiet) > "tmp/$N-initrd.img" || exit 1
 
+# (A disk for what comes back: an archive, from its first byte on.)
+truncate -s 0 "tmp/$N-files.img"; truncate -s 1G "tmp/$N-files.img"
 rm -f "tmp/$N-serial.txt" "tmp/$N-monitor.ppm" "tmp/$N.sock"
 NO_COLOR=1 ${B580:-./b580} --verbose --picture "tmp/$N-end.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
 trap 'kill $CARD $WATCH 2>/dev/null' EXIT
@@ -39,11 +63,13 @@ $VM timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu h
   -display none -audio none -vga none -serial "file:tmp/$N-serial.txt" \
   -object memory-backend-memfd,id=ram,size=4G,share=on -device pcie-root-port,id=port1,chassis=1 \
   -device "{\"driver\":\"vfio-user-pci\",\"bus\":\"port1\",\"socket\":{\"type\":\"unix\",\"path\":\"$H/tmp/$N.sock\"}}" \
-  -kernel "$K/vmlinuz" -initrd "tmp/$N-initrd.img" \
+  -drive "if=virtio,format=raw,file=tmp/$N-files.img" -kernel "$K/vmlinuz" -initrd "tmp/$N-initrd.img" \
   -append "console=tty0 console=ttyS0 loglevel=8 log_buf_len=8M drm.debug=0x6 panic=-1 $*"
 E=$?; kill $WATCH 2>/dev/null; [ $E != 124 ] || echo "it hadn't ended after $S s"
 kill $CARD 2>/dev/null; wait $CARD; trap - EXIT
-rm -rf "$R" "tmp/$N-initrd.img" "tmp/$N-end.ppm"
+(cd "tmp/$N-files" && [ "$(head -c 6 "../$N-files.img" | tr -d '\0')" ] && cpio -i --quiet --no-absolute-filenames < "../$N-files.img")
+rm -f "tmp/$N-files/compute.spv.h"
+rm -rf "$R" "tmp/$N-initrd.img" "tmp/$N-end.ppm" "tmp/$N-files.img"; rmdir "tmp/$N-files" 2>/dev/null
 # What went wrong, once each, by Linux and by the card.
 grep -aE '\*ERROR\*|WARNING: |drm_WARN|BUG: |Oops|Kernel panic|failed with error|timed? ?out' "tmp/$N-serial.txt" | sed 's/^\[ *[0-9.]*\] //' |
   grep -v 'clocksource: ' | awk '!seen[$0]++' | head -40 | sed 's/^/linux: /'
@@ -51,4 +77,4 @@ grep -aE '\*ERROR\*|WARNING: |drm_WARN|BUG: |Oops|Kernel panic|failed with error
 grep -aE ' (WRONG|DANGER|unknown) |a bug of the card' "tmp/$N-card.txt" | sed 's/^ *[0-9.]* //' |
   awk '{k = $0; gsub(/[0-9a-f]*[0-9][0-9a-f]*/, "#", k); if (!(k in n)) {o[++m] = k; f[k] = $0} n[k]++}
        END {for (i = 1; i <= m && i <= 60; i++) print "card: " f[o[i]] (n[o[i]] > 1 ? " (and " n[o[i]] - 1 " more)" : "")}'
-grep -aE '^(init|store): ' "tmp/$N-serial.txt"
+grep -aE '^(init|store|compute): |pictures are|pixels are off|GL error|^Mesa|^llvmpipe|^zink|isn.t in both' "tmp/$N-serial.txt"

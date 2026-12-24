@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,14 +71,16 @@ static void load(const char *file) {
     }
   const int f = open(path, O_RDONLY | O_CLOEXEC);
   const double began = seconds();
-  if (f < 0 || syscall(SYS_finit_module, f, parameters, strstr(file, ".ko.") != NULL ? MODULE_INIT_COMPRESSED_FILE : 0) != 0)
+  if (f < 0 ||
+      syscall(SYS_finit_module, f, parameters, strstr(file, ".ko.") != NULL ? MODULE_INIT_COMPRESSED_FILE : 0) != 0)
     tell("%s isn't loaded: %s", name, strerror(errno));
   else if (strcmp(name, "xe") == 0)
     tell("xe is loaded, in %.1f s", seconds() - began);
   if (f >= 0) close(f);
 }
 
-/** xe's own settings that have to be there before it takes the card ("configfs.gt_types_allowed=primary": no media GT). */
+/** xe's own settings that have to be there before it takes the card ("configfs.gt_types_allowed=primary": no media GT).
+ */
 static bool configures(void) { return strstr(arguments, "configfs.") != NULL; }
 static bool write_file(const char *path, const char *text) {
   const int f = open(path, O_WRONLY | O_CLOEXEC);
@@ -127,7 +130,8 @@ static void what_there_is(void) {
   const ssize_t n = readlink(path, text, sizeof text - 1);
   text[n < 0 ? 0 : n] = 0;
   tell("the card is %s, its driver %s", where != NULL ? where : "nowhere", n < 0 ? "none" : strrchr(text, '/') + 1);
-  for (const char *const *p = (const char *const[]){"/dev/dri/card0", "/dev/dri/renderD128", "/dev/fb0", NULL}; *p != NULL; p++)
+  for (const char *const *p = (const char *const[]){"/dev/dri/card0", "/dev/dri/renderD128", "/dev/fb0", NULL};
+       *p != NULL; p++)
     tell("%s %s", *p, stat(*p, &s) == 0 ? "is there" : "isn't there");
   DIR *d = opendir("/sys/class/drm");
   for (struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
@@ -141,7 +145,8 @@ static void what_there_is(void) {
   }
   if (d != NULL) closedir(d);
 }
-/** What the command line has as cat=PATH,PATH: files of debugfs and sysfs; those without a slash in front are of the card's in debugfs. */
+/** What the command line has as cat=PATH,PATH: files of debugfs and sysfs; those without a slash in front are of the
+ * card's in debugfs. */
 static void show(const char *paths) {
   static char list[2048];
   char *rest = list, text[1 << 16], path[512];
@@ -156,15 +161,79 @@ static void show(const char *paths) {
     if (f >= 0) close(f);
   }
 }
-static void run(const char *program) {
+/** Runs a program with these arguments, and says how it ended and how long it took. */
+static int run(const char *const *words) {
+  const double began = seconds();
   const pid_t p = fork();
   if (p == 0) {
-    execl(program, program, (char *)NULL);
+    execv(words[0], (char *const *)(uintptr_t)words);
     _exit(127);
   }
   int status = 0;
   waitpid(p, &status, 0);
-  tell("%s ended with %d", program, WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status));
+  const int e = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+  tell("%s ended with %d, after %.1f s", words[0], e, seconds() - began);
+  return e;
+}
+/** Draws with the card and with Mesa's own rasterizer, and compares: tests/mesa/gl.c. "only=clears,textures": those
+ * alone. */
+static void draw(const char *driver) {
+  const char *card[40] = {"/gl", "/tmp/card.bin"}, *soft[40] = {"/gl", "/tmp/soft.bin"};
+  static char names[2048];
+  const char *only = argument("only");
+  snprintf(names, sizeof names, "%s", only != NULL ? only : "");
+  char *rest = names;
+  for (int i = 2; i < 39 && rest != NULL && names[0] != 0; i++) card[i] = soft[i] = strsep(&rest, ",");
+  if (driver != NULL) setenv("MESA_LOADER_DRIVER_OVERRIDE", driver, 1);
+  run(card);
+  unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
+  setenv("LIBGL_ALWAYS_SOFTWARE", "true", 1);
+  // (Without its short cuts in filtering textures.)
+  setenv("GALLIVM_PERF", "no_brilinear,no_rho_approx,no_aos_sampling,no_quad_lod", 1);
+  run(soft);
+  unsetenv("LIBGL_ALWAYS_SOFTWARE");
+  unsetenv("GALLIVM_PERF");
+  // (All of the card's pictures come back, and of those that differ what they should be.)
+  run((const char *const[]){"/gl", "-p", "/tmp/card.bin", "/tmp/soft.bin", NULL});
+  run((const char *const[]){"/gl", "-a", "/tmp/card.bin", NULL});
+  unlink("/tmp/card.bin");
+  unlink("/tmp/soft.bin");
+}
+/** All files of /tmp, as an archive (cpio's "newc") on the disk that tests/linux.sh made for it. */
+static void send(void) {
+  const int disk = open("/dev/vda", O_WRONLY | O_CLOEXEC);
+  FILE *out = disk >= 0 ? fdopen(disk, "wb") : NULL;
+  if (out == NULL) return;
+  static char block[1 << 16];
+  int number = 0;
+  DIR *d = opendir("/tmp");
+  for (struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
+    char path[600];
+    struct stat s;
+    snprintf(path, sizeof path, "/tmp/%s", e->d_name);
+    FILE *f = stat(path, &s) == 0 && S_ISREG(s.st_mode) ? fopen(path, "rb") : NULL;
+    if (f == NULL) continue;
+    const int name = (int)strlen(e->d_name) + 1;
+    fprintf(out, "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x", ++number, 0100644, 0, 0, 1, 0,
+            (unsigned)s.st_size, 0, 0, 0, 0, name, 0);
+    fwrite(e->d_name, 1, (size_t)name, out);
+    fwrite("\0\0\0", 1, (size_t)(-(110 + name) & 3), out);
+    // (As long as was said, whatever happens to the file.)
+    for (off_t left = s.st_size; left > 0;) {
+      const size_t want = left < (off_t)sizeof block ? (size_t)left : sizeof block, n = fread(block, 1, want, f);
+      memset(block + n, 0, want - n);
+      fwrite(block, 1, want, out);
+      left -= (off_t)want;
+    }
+    fwrite("\0\0\0", 1, (size_t)(-s.st_size & 3), out);
+    fclose(f);
+  }
+  if (d != NULL) closedir(d);
+  fprintf(out, "070701%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08x%08xTRAILER!!!%c%c%c%c", 0, 0, 0, 0, 1, 0, 0, 0,
+          0, 0, 0, 11, 0, 0, 0, 0, 0);
+  if (fflush(out) != 0 || fsync(disk) != 0) tell("the files aren't written: %s", strerror(errno));
+  else tell("%d files are sent", number);
+  fclose(out);
 }
 
 int main(void) {
@@ -201,9 +270,17 @@ int main(void) {
   if (cat != NULL) show(cat);
   const char *test = argument("test");
   if (test != NULL) {
-    char path[300];
-    snprintf(path, sizeof path, "/%s", test);
-    run(path);
+    char kind[32];
+    snprintf(kind, sizeof kind, "%s", test);
+    // (Nothing's kept between two boots, so that each shader is compiled.)
+    setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+    char program[40];
+    snprintf(program, sizeof program, "/%s", kind);
+    if (strcmp(kind, "gl") == 0) draw(NULL);
+    else if (strcmp(kind, "zink") == 0) draw("zink");
+    else if (strcmp(kind, "vulkan") == 0) run((const char *const[]){"/compute", "/tmp/compute.ppm", NULL});
+    else run((const char *const[]){program, NULL});
+    send();
   }
   // (xe switches the display off when the machine goes: tests/linux.sh takes its picture now.)
   tell("a picture, please");
