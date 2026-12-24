@@ -117,10 +117,10 @@ void guc_switched(struct card *c, enum engine e, u64 to, u64 away, bool fresh, u
 }
 /**
  * What the GT's memory unit has to tell it: line 24, c5f4's bit 13, and which of it in c65c, where written 1s take it back. Bit 8 is that a
- * TLB's invalidation is done (it looks at PVC_GUC_TLB_INV_DESC0 itself, too, and isn't told here), 10 page faults, 11 their answers, 12 access
- * counters.
+ * TLB's invalidation is done (it looks at PVC_GUC_TLB_INV_DESC0 after it has written that, too, but not if there's another by then), 10 page
+ * faults, 11 their answers, 12 access counters.
  */
-enum { MEMORY_LINE = 24, MEMORY_CAUSE = 0xc5f4, MEMORY = 0xc65c, FAULTS = BIT(10), ANSWERS = BIT(11) };
+enum { MEMORY_LINE = 24, MEMORY_CAUSE = 0xc5f4, MEMORY = 0xc65c, TLB_DONE = BIT(8), FAULTS = BIT(10), ANSWERS = BIT(11) };
 /**
  * The queues it gave for that at its start, by the GGTT, from what the ADS says of them (guc_um_init_params): where (31:12), how large (4 KiB,
  * twice as large for each in 3:1), and that it's on (bit 0); the upper half; its head, which it writes; and the tail, all in bytes.
@@ -129,6 +129,16 @@ enum { FAULT_QUEUE = 0xcf88, ANSWER_QUEUE = 0xcfa8, HEAD = 8, TAIL = 12 };
 /** How far the page faults' queue is written in memory: only when that's its tail it's read. (The others have no such register.) */
 enum { FAULTS_THERE = 0xcfbc };
 
+static void memory_raise(struct ucode *k, u32 cause) {
+  k->others[MEMORY / 4] |= cause;
+  xt_interrupt(k->x, MEMORY_LINE, true);
+}
+bool guc_tlb_done(struct card *c, int gt) {
+  struct ucode *k = c->guc == NULL ? NULL : uc_of(c, gt)->ucode;
+  if (k == NULL || !k->runs) return false;
+  memory_raise(k, TLB_DONE);
+  return true;
+}
 /** Puts words into one of the queues; false: there's none, or no place in it. */
 static bool memory_tells(struct ucode *k, u32 queue, const u32 *w, u32 bytes, u32 cause) {
   u32 *const q = &k->others[queue / 4];
@@ -137,8 +147,7 @@ static bool memory_tells(struct ucode *k, u32 queue, const u32 *w, u32 bytes, u3
   if (!ggtt_write(k->u->c, (q[0] & 0xfffff000) + tail, w, bytes, "the card")) return false;
   q[TAIL / 4] = next;
   if (queue == FAULT_QUEUE) k->others[FAULTS_THERE / 4] = next;
-  k->others[MEMORY / 4] |= cause;
-  xt_interrupt(k->x, MEMORY_LINE, true);
+  memory_raise(k, cause);
   return true;
 }
 void guc_page_fault(struct card *c, enum engine e, u32 asid, u64 va, bool write) {

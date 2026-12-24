@@ -225,11 +225,16 @@ static u32 tlb_write(struct card *c, struct reg *r, u32 now, u32 old) {
     guc_page_fault_answered(c, gt_of(r->at) == 1, now, peek(c, r->at + 4));
     return 0;
   }
-  // DESC0's bit 0 has it done; DESC1's bit 6 says it's the GGTT's, all of it (xe_guc_tlb_inval.c).
+  // DESC0's bit 0 has it done; DESC1's bit 6 says it's the GGTT's, all of it (xe_guc_tlb_inval.c). The rest is what GuC's own code writes when
+  // it's asked for others (7000): bit 1 for one address space's, whose ASID is 31:12, 4 KiB << 8:3 of it from DESC1's 31:12 and DESC2 on.
   if (now & 1) {
-    if (!(peek(c, r->at + 4) & BIT(6)))
+    const u32 how = peek(c, r->at + 4);
+    const bool by_guc = guc_tlb_done(c, gt_of(r->at) == 1);
+    if (!(how & BIT(6)) && !by_guc)
       say(c, WRONG, "PVC_GUC_TLB_INV_DESC0 is written, and DESC1 (cf80) doesn't say what's to be forgotten (bit 6: all of it)");
-    tlb_forget_ggtt(c);
+    if ((how & BIT(6)) || !by_guc) tlb_forget_ggtt(c);
+    else if (now & 2) tlb_forget(c, now >> 12, (u64)peek(c, r->at + 8) << 32 | (how & 0xfffff000), (u64)PAGE << FIELD(now, 8, 3));
+    else tlb_forget(c, ONES, 0, ~0ull);
   }
   return 0;
 }
@@ -267,6 +272,7 @@ static void both(struct card *c, int which) {
   r->keeps = true;
   // (In a steered range, and Linux writes these two without steering all the same.)
   reg(c, gt + 0xcf80, "PVC_GUC_TLB_INV_DESC1", 0, ONES)->steering = UNSTEERED;
+  reg(c, gt + 0xcf84, "PVC_GUC_TLB_INV_DESC2", 0, ONES)->steering = UNSTEERED;
   r = reg(c, gt + 0xcf7c, "PVC_GUC_TLB_INV_DESC0", 0, ONES);
   r->write = tlb_write;
   r->steering = UNSTEERED;

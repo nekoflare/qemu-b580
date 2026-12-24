@@ -78,6 +78,8 @@ void guc_switched(struct card *c, enum engine e, u64 to, u64 away, bool fresh, u
 void guc_engine_interrupt(struct card *c, enum engine e, u32 reasons);
 /** What an engine that GuC's own code (--ucode) runs read or wrote isn't mapped: a page fault, for which it waits then. */
 void guc_page_fault(struct card *c, enum engine e, u32 asid, u64 va, bool write);
+/** A TLB's invalidation by PVC_GUC_TLB_INV_DESC0 of that GT is done; whether that was GuC's own code's. */
+bool guc_tlb_done(struct card *c, int gt);
 /** By PVC_GUC_TLB_INV_DESC0 and 1 of that GT, GuC's own code answers one, with the host's words (struct xe_guc_pagefault_reply). */
 void guc_page_fault_answered(struct card *c, int gt, u32 w0, u32 w1);
 /** It met an address that isn't there, or a command it can't carry out: the context is done for. */

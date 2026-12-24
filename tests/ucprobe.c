@@ -785,6 +785,11 @@ static void step(const char *w) {
   else if (sscanf(w, "go:%u", &a) == 1) TELL(2, 0x1000, a);
   else if (sscanf(w, "dereg:%u", &a) == 1) TELL(2, 0x4503, a);
   else if (sscanf(w, "say:%x:%x:%x:%x", &a, &b, &d, &e) >= 1) { const u32 m[4] = {a, b, d, e}; u32 n = 1; for (const char *p = w + 4; *p; p++) n += *p == ':'; tell(0, m, n); }
+  else if (strncmp(w, "tlb:", 4) == 0) { // the words of 7000 after its number
+    u32 m[8] = {0x7000, 77}, n = 2;
+    for (const char *p = w + 4; n < 8 && sscanf(p, "%x", &m[n]) == 1; n++) { p = strchr(p, ':'); if (p == NULL) { n++; break; } p++; }
+    tell(2, m, n);
+  }
   else if (sscanf(w, "rings:%u", &a) == 1) rings_again(a);
   else if (sscanf(w, "mmio:%x:%x:%x:%x", &a, &b, &d, &e) >= 1) printf("  %9.3f by registers: %08x\n", at_ms(), asks(a, b, d, e));
   else if (sscanf(w, "t:%f", &ms) == 1) spend(ms);

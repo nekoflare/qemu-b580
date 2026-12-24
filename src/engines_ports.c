@@ -20,6 +20,8 @@ static void start(struct card *c, struct engine_state *e) {
     for (u32 i = 0; i + 1 < COUNT(e->next); i++) e->next[i] = e->next[i + 1];
     e->next[COUNT(e->next) - 1] = 0;
     engine_give(c, e, descriptor, true);
+    // Nothing of its space is in the TLBs then: while no engine has a context GuC's own code says at once that an invalidation is done.
+    tlb_forget(c, e->space.asid, 0, ~0ull);
   }
 }
 /** What says so to GuC's own code. `fresh`: by what the ports were just loaded with. */
