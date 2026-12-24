@@ -5,67 +5,33 @@
 // (gen_lsc_desc_decode), how registers are filled from brw_eu.h
 // (brw_lsc_msg_addr_len), surfaces from isl_surface_state.c. Messages to
 // images (TGM) are the renderer's.
-#include "eu.h"
+//
+// All of them can be done here, a lane and a number after the other. For those
+// that most are eu_mem_lanes.h has quicker ways, which are chosen when an
+// instruction is read (eu_memory_ready()); where one of those finds anything
+// odd, before it has changed anything, the message is done here instead.
+#include "eu_mem.h"
 #include "eu_float.h"
 #include <string.h>
 
-/** Operations. */
-enum {
-  LOAD,
-  LOAD_SOME = 2,
-  LOAD_BLOCK,
-  STORE,
-  STORE_SOME = 6,
-  STORE_BLOCK,
-  ADD_ONE,
-  SUB_ONE,
-  A_LOAD,
-  A_STORE,
-  A_ADD,
-  A_SUB,
-  A_MIN,
-  A_MAX,
-  A_UMIN,
-  A_UMAX,
-  A_SWAP_IF,
-  A_FADD,
-  A_FSUB,
-  A_FMIN,
-  A_FMAX,
-  A_FSWAP_IF,
-  A_AND,
-  A_OR,
-  A_XOR,
-  FENCE = 31,
-};
-/** How an address is told: all of it, in a surface by its state's place, or by a slot of the binding table. */
-enum { FLAT, BINDLESS, STATE_AT, SLOT };
-/** The slot of a binding table that is none. */
-enum { STATELESS = 255 };
-
-/** A buffer, or scratch memory. */
-struct place {
-  /** Where its first byte is, and how many there are; bytes of them that count, if they're this thread's part of more. */
-  u64 at, size;
-  bool there;
-};
-
-// (All of this is the host's thread's own: several are in here at once.)
-enum { REMEMBERED = 64, STATES = 16 };
-struct memory_seen {
-  /** By their numbers, + 1: for reading, for writing. */
-  struct {
-    u64 page;
-    u8 *at;
-  } pages[2][REMEMBERED];
-  struct {
-    u64 state;
-    u32 number;
-    struct place place;
-  } places[STATES];
-};
-static _Thread_local struct memory_seen seen;
-void eu_memory_forget(void) { memset(&seen, 0, sizeof seen); }
+_Thread_local struct memory_seen eu_seen;
+void eu_memory_forget(void) {
+  eu_seen.age++;
+  eu_seen.key += ADDRESS_BITS / PAGE + 1;
+  if (eu_seen.key == 0) {
+    memset(eu_seen.pages, 0, sizeof eu_seen.pages);
+    eu_seen.key = ADDRESS_BITS / PAGE + 1;
+  }
+  for (u32 n = 0; n < PLACES_KEPT; n++) eu_seen.places[n].state = 0;
+}
+void eu_memory_for(struct card *c, const struct space *s, u64 looks) {
+  if (eu_seen.age != 0 && eu_seen.card == c && eu_seen.root == s->root && eu_seen.asid == s->asid && eu_seen.looks == looks) return;
+  eu_memory_forget();
+  eu_seen.card = c;
+  eu_seen.root = s->root;
+  eu_seen.asid = s->asid;
+  eu_seen.looks = looks;
+}
 
 /** One message, while it's done. */
 struct access {
@@ -89,24 +55,39 @@ static bool fault(const struct access *a, u64 va, bool write) {
          write ? "writes to" : "reads", (unsigned long long)va, write ? ", or not to be written" : "");
   return false;
 }
-/** The byte that's at va, whose page has all that's asked for. */
-static u8 *find(const struct access *a, u64 va, bool write) {
-  const u64 page = va / PAGE;
-  const u32 n = (u32)(page ^ page >> 6) % REMEMBERED;
-  if (seen.pages[write][n].page == page + 1) return seen.pages[write][n].at + va % PAGE;
+/** Looks for a page by the tables, and keeps it; but one that loses what's written is another each time, and said to be `null`. */
+static u8 *look_for(struct card *c, struct thread *t, u64 page, bool write, bool *null) {
   u64 left;
-  u32 pat;
-  u8 *const at = space_at(a->c, &a->t->job->space, page * PAGE, &left, &pat, write, a->t->job->who);
+  u32 pat = 0;
+  u8 *const at = space_at(c, &t->job->space, page * PAGE, &left, &pat, write, t->job->who);
+  *null = write && (pat & NULL_PAGE);
   if (at == NULL || left < PAGE) return NULL;
-  seen.pages[write][n].page = page + 1;
-  seen.pages[write][n].at = at;
-  return at + va % PAGE;
+  // (A surface may reach beyond all addresses.)
+  if (*null || page > ADDRESS_BITS / PAGE) return at;
+  struct page_seen *const p = page_seen(page, write);
+  p->page = page + eu_seen.key;
+  p->at = at;
+  return at;
 }
+u8 *eu_memory_page(struct card *c, struct thread *t, u64 page, bool write) {
+  bool null;
+  u8 *const at = look_for(c, t, page, write, &null);
+  return null ? NULL : at;
+}
+/** The byte that's at va, whose page has all that's asked for; null: what's written there is lost. */
+static u8 *find(const struct access *a, u64 va, bool write, bool *null) {
+  const u64 page = va / PAGE;
+  const struct page_seen *const p = page_seen(page, write);
+  *null = false;
+  u8 *const at = page <= ADDRESS_BITS / PAGE && p->page == page + eu_seen.key ? p->at : look_for(a->c, a->t, page, write, null);
+  return at == NULL ? NULL : at + va % PAGE;
+}
+static bool inside(const struct access *a, u64 at, u32 n) { return n <= a->place.size && at <= a->place.size - n; }
 /** n bytes from or to memory, 8 at most, at `at` of what the message is to. false: a fault. */
 static bool copy(const struct access *a, u64 at, void *reg, u32 n, bool write) {
   if (a->bytes != NULL) {
     // Beyond the end of shared memory nothing is read, and nothing written.
-    if (at + n > a->place.size || at + n < at) {
+    if (!inside(a, at, n)) {
       eu_say(a->c, a->t, a->s, WRONG, "%s 0x%llx, which is beyond %s: it has %llu bytes", write ? "it writes to" : "it reads",
              (unsigned long long)at, a->m->sfid == TO_SLM ? "the group's shared memory" : "the URB", (unsigned long long)a->place.size);
       if (!write) memset(reg, 0, n);
@@ -118,7 +99,7 @@ static bool copy(const struct access *a, u64 at, void *reg, u32 n, bool write) {
   }
   if (!a->flat) {
     // Buffers know how large they are: so do their readers rely on it (robustBufferAccess).
-    if (!a->place.there || at + n > a->place.size || at + n < at) {
+    if (!inside(a, at, n)) {
       if (!write) memset(reg, 0, n);
       return true;
     }
@@ -128,7 +109,8 @@ static bool copy(const struct access *a, u64 at, void *reg, u32 n, bool write) {
     const u64 va = at + done;
     u32 part = n - done;
     if (part > PAGE - va % PAGE) part = (u32)(PAGE - va % PAGE);
-    u8 *const p = find(a, va, write);
+    bool null;
+    u8 *const p = find(a, va, write, &null);
     if (p == NULL) return fault(a, va, write);
     if (write) memcpy(p, (u8 *)reg + done, part);
     else memcpy((u8 *)reg + done, p, part);
@@ -137,32 +119,38 @@ static bool copy(const struct access *a, u64 at, void *reg, u32 n, bool write) {
   return true;
 }
 
-/** Reads a surface's state: a buffer, scratch memory (of which each thread has a part), or nothing. */
-static bool read_place(struct access *a, u64 state) {
-  const u32 n = (u32)(state / 64) % STATES;
-  if (seen.places[n].state == state + 1 && seen.places[n].number == a->t->number) {
-    a->place = seen.places[n].place;
-    return true;
-  }
-  u32 w[16];
-  u64 at = 0;
-  if (!space_read(a->c, &a->t->job->space, state, w, sizeof w, a->t->job->who, &at)) return fault(a, at, false);
-  const u32 type = w[0] >> 29, pitch = (w[3] & 0x3ffff) + 1;
-  const u64 base = (w[8] | (u64)w[9] << 32) & 0xffffffffffffull;
+/** Keeps what a surface's state says: a buffer, scratch memory (of which each thread has a part), or nothing. false: it's none of those. */
+static bool keep_state(u64 state, const u32 *w) {
+  const u32 n = place_kept(state), type = w[0] >> 29, pitch = (w[3] & 0x3ffff) + 1;
+  const u64 base = (w[8] | (u64)w[9] << 32) & ADDRESS_BITS;
   // (Elements less one: 7 bits, 14 and 11 of them.)
   const u64 elements = 1 + ((w[2] & 0x7f) | (u64)(w[2] >> 16 & 0x3fff) << 7 | (u64)(w[3] >> 21) << 21);
-  struct place p = {0};
-  switch (type) {
-  case 4: p = (struct place){base, elements * pitch, true}; break;
-  case 6: p = (struct place){base + (u64)a->t->number * pitch, pitch, true}; break;
-  case 7: break;
-  default:
-    eu_say(a->c, a->t, a->s, WRONG, "the surface's state at 0x%llx is of type %u, not of a buffer (4): UGM can't go to it", (unsigned long long)state, type);
+  if (type != 4 && type != 6 && type != 7) return false;
+  eu_seen.places[n].place = type == 4 ? (struct place){base, elements * pitch} : type == 6 ? (struct place){base, pitch} : (struct place){0, 0};
+  eu_seen.places[n].each = type == 6 ? pitch : 0;
+  eu_seen.places[n].state = state + 1;
+  return true;
+}
+bool eu_memory_state(struct card *c, struct thread *t, u64 state) {
+  u32 w[16];
+  u64 at;
+  return space_read(c, &t->job->space, state, w, sizeof w, t->job->who, &at) && keep_state(state, w);
+}
+static bool read_place(struct access *a, u64 state) {
+  const u32 n = place_kept(state);
+  a->place = (struct place){0, 0};
+  if (eu_seen.places[n].state != state + 1) {
+    u32 w[16];
+    u64 at = 0;
+    if (!space_read(a->c, &a->t->job->space, state, w, sizeof w, a->t->job->who, &at)) return fault(a, at, false);
+    if (!keep_state(state, w)) {
+      eu_say(a->c, a->t, a->s, WRONG, "the surface's state at 0x%llx is of type %u, not of a buffer (4): UGM can't go to it", (unsigned long long)state,
+             w[0] >> 29);
+      return true;
+    }
   }
-  a->place = p;
-  seen.places[n].state = state + 1;
-  seen.places[n].number = a->t->number;
-  seen.places[n].place = p;
+  a->place = eu_seen.places[n].place;
+  a->place.at += a->t->number * eu_seen.places[n].each;
   return true;
 }
 
@@ -178,7 +166,7 @@ static u64 as_type(double d, float f, u32 size) {
   return v;
 }
 /** What's in memory then. */
-static u64 atomic(u32 op, u64 was, u64 x, u64 y, u32 size) {
+u64 eu_atomic(u32 op, u64 was, u64 x, u64 y, u32 size) {
   const u32 up = 64 - 8 * size;
   const i64 a = (i64)(was << up) >> up, b = (i64)(x << up) >> up;
   const u64 mask = ~0ull >> up;
@@ -224,6 +212,28 @@ static u64 atomic(u32 op, u64 was, u64 x, u64 y, u32 size) {
   (void)k;
   (void)h;
   return was;
+}
+
+#define DO_ATOMIC(TYPE) { \
+    TYPE old = __atomic_load_n((TYPE *)(void *)here, __ATOMIC_SEQ_CST); \
+    while (!__atomic_compare_exchange_n((TYPE *)(void *)here, &old, (TYPE)eu_atomic(op, old, x, y, size), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {} \
+    return old; \
+  }
+/** Several of the host's threads may want the same number. Gives what was there. */
+static u64 atomic_at(u8 *here, u32 op, u64 x, u64 y, u32 size) {
+  // (Memory that's only read may be mapped so.)
+  if (op == A_LOAD) {
+    if (size == 2) return __atomic_load_n((u16 *)(void *)here, __ATOMIC_SEQ_CST);
+    if (size == 4) return __atomic_load_n((u32 *)(void *)here, __ATOMIC_SEQ_CST);
+    return size == 8 ? __atomic_load_n((u64 *)(void *)here, __ATOMIC_SEQ_CST) : 0;
+  }
+  switch (size) {
+  case 2: DO_ATOMIC(u16)
+  case 4: DO_ATOMIC(u32)
+  case 8: DO_ATOMIC(u64)
+  }
+  // (Bytes have none.)
+  return 0;
 }
 
 // ------------------------------------------------------------ blocks of rows
@@ -278,61 +288,25 @@ static bool block(struct access *a, bool write) {
 
 // ----------------------------------------------------------------- messages
 
-/** One number for each lane in mask, between memory (from[n] bytes on from at) and registers, where it's room bytes. */
-static inline __attribute__((always_inline)) void row(u8 *at, const u32 *from, u8 *reg, u32 mask, u32 size, u32 room, bool write) {
-  for (u32 m = mask; m != 0; m &= m - 1) {
-    const u32 n = (u32)__builtin_ctz(m);
-    if (write) memcpy(at + from[n], reg + n * room, size);
-    else {
-      u64 x = 0;
-      memcpy(&x, at + from[n], size);
-      memcpy(reg + n * room, &x, room);
-    }
+static const u8 IN_MEMORY[8] = {1, 2, 4, 8, 1, 2, 2, 0}, IN_REGISTERS[8] = {1, 2, 4, 8, 4, 4, 4, 0};
+static const u8 NUMBERS[8] = {1, 2, 3, 4, 8, 16, 32, 64};
+/** How a message lies in registers: bytes from one number of a vector to the next, and registers of addresses, of data, and of what comes back. */
+struct shape {
+  u32 step, addresses, given, total;
+};
+/** By the registers it has: of addresses, of data, for what comes back (ONES: nobody wants that). */
+static struct shape shape_of(u32 op, bool turned, u32 lanes, u32 room, u32 address, u32 many, u32 from0, u32 from1, u32 to) {
+  const bool write = op == STORE || op == STORE_SOME;
+  // Registers that a number for each lane takes: as for 16 lanes, or for 32. Mesa counts by the lanes there are if they're
+  // fewer (lsc_msg_addr_len()), so that 8 of 64 bits are one register: that's so here, too, if the message is no longer than that.
+  for (u32 slots = lanes > 16 ? 32 : 16;; slots = 8) {
+    struct shape s = {.step = turned ? 0 : (slots * room + 63) / 64 * 64, .addresses = turned ? 1 : (slots * address + 63) / 64};
+    s.total = turned ? (many * room + 63) / 64 : many * s.step / 64;
+    if (write) s.given = s.total;
+    else if (op >= ADD_ONE) s.given = (op == A_SWAP_IF || op == A_FSWAP_IF ? 2 : op == ADD_ONE || op == SUB_ONE || op == A_LOAD ? 0 : 1) * s.step / 64;
+    if (lanes > 8 || turned || slots == 8) return s;
+    if (from0 >= s.addresses && from1 >= s.given && (write || to >= s.total)) return s;
   }
-}
-/**
- * What most messages are: numbers for each lane that all lie in one page, so that it's looked for only once. at is where each lane's
- * begin, which are the numbers of a vector there are (bits of some), and how they lie in registers, a row every step bytes.
- */
-static bool in_a_page(const struct access *a, const u64 *at, u32 some, u32 size, u32 room, u32 step, bool write) {
-  const u32 mask = a->m->lanes, first = (u32)__builtin_ctz(mask), all = a->m->width == 32 ? ONES : BIT(a->m->width) - 1;
-  u64 low = at[first], high = low;
-  bool next = mask == all && size == 4 && room == 4;
-  for (u32 m = mask; m != 0; m &= m - 1) {
-    const u32 n = (u32)__builtin_ctz(m);
-    low = at[n] < low ? at[n] : low;
-    high = at[n] > high ? at[n] : high;
-    next &= at[n] == at[first] + 4ull * n;
-  }
-  high += (32u - (u32)__builtin_clz(some)) * size;
-  u8 *p;
-  if (high < low || high - low > PAGE) return false;
-  if (a->bytes != NULL) {
-    if (high > a->place.size) return false;
-    p = a->bytes + low;
-  } else {
-    if (!a->flat && (!a->place.there || high > a->place.size)) return false;
-    const u64 va = low + (a->flat ? 0 : a->place.at);
-    if (va / PAGE != (va + (high - low) - 1) / PAGE) return false;
-    p = find(a, va, write);
-    if (p == NULL) return false;
-  }
-  u32 from[LANES];
-  for (u32 m = mask; m != 0; m &= m - 1) from[__builtin_ctz(m)] = (u32)(at[__builtin_ctz(m)] - low);
-  // (An answer may lie where the addresses do: they have been read.)
-  u8 *reg = write ? (u8 *)a->m->from[1] : a->m->to;
-  for (u32 s = some; s != 0; s &= s - 1, reg += step) {
-    u8 *const q = p + (u32)__builtin_ctz(s) * size;
-    if (next && write) memcpy(q, reg, 4 * a->m->width);
-    else if (next) memcpy(reg, q, 4 * a->m->width);
-    else if (size == 4) row(q, from, reg, mask, 4, 4, write);
-    else if (size == 8) row(q, from, reg, mask, 8, 8, write);
-    else if (size == 2 && room == 4) row(q, from, reg, mask, 2, 4, write);
-    else if (size == 1 && room == 4) row(q, from, reg, mask, 1, 4, write);
-    else if (size == 2) row(q, from, reg, mask, 2, 2, write);
-    else row(q, from, reg, mask, 1, 1, write);
-  }
-  return true;
 }
 
 bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct message *m) {
@@ -387,8 +361,6 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
   }
 
   // Its numbers: how large in memory and in registers, which of a vector, and how they lie.
-  static const u8 IN_MEMORY[8] = {1, 2, 4, 8, 1, 2, 2, 0}, IN_REGISTERS[8] = {1, 2, 4, 8, 4, 4, 4, 0};
-  static const u8 NUMBERS[8] = {1, 2, 3, 4, 8, 16, 32, 64};
   const u32 kind = d >> 9 & 7, size = IN_MEMORY[kind], room = IN_REGISTERS[kind];
   if (size == 0 || wide == 0) {
     eu_say(c, t, s, WRONG, "there are no such numbers, or addresses (descriptor bits 11:9 and 8:7)");
@@ -406,17 +378,8 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
     eu_say(c, t, s, WRONG, "a vector for each lane has 8 numbers at most");
     return true;
   }
-  // Registers that a number for each lane takes: as for 16 lanes, or for 32. Mesa counts by the lanes there are if they're
-  // fewer (lsc_msg_addr_len()), so that 8 of 64 bits are one register: that's so here, too, if the message is no longer than that.
-  u32 slots = lanes > 16 ? 32 : 16, step, addresses, total, given;
-  for (;; slots = 8) {
-    step = turned ? 0 : (slots * room + 63) / 64 * 64;
-    addresses = turned ? 1 : (slots * address + 63) / 64;
-    total = turned ? (many * room + 63) / 64 : many * step / 64;
-    given = atomics ? (op == A_SWAP_IF || op == A_FSWAP_IF ? 2 : op == ADD_ONE || op == SUB_ONE || op == A_LOAD ? 0 : 1) * step / 64 : write ? total : 0;
-    if (lanes > 8 || turned || slots == 8) break;
-    if (m->from_grfs[0] >= addresses && m->from_grfs[1] >= given && (write || m->to == NULL || m->to_grfs >= total)) break;
-  }
+  const struct shape shape = shape_of(op, turned, lanes, room, address, many, m->from_grfs[0], m->from_grfs[1], m->to == NULL ? ONES : m->to_grfs);
+  const u32 step = shape.step, addresses = shape.addresses, given = shape.given, total = shape.total;
   if (m->from_grfs[0] < addresses) {
     eu_say(c, t, s, WRONG, "%u registers of addresses, where %u are needed", m->from_grfs[0], addresses);
     return false;
@@ -445,9 +408,15 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
     places[n] = at;
   }
   if (m->lanes == 0 || many == 0 || (!write && !atomics && m->to == NULL)) return true;
-  if (!atomics && !turned && kind != 6 && in_a_page(&a, places, some ? mask : BIT(many) - 1, size, room, step, write)) return true;
 
+  // (An answer may lie where the message does: all of that is read first, and the answer written then.)
   u8 answer[8 * 4 * 64 * 2];
+  u64 x[LANES] = {0}, y[LANES] = {0};
+  for (u32 n = 0; n < lanes && atomics; n++) {
+    const u32 bytes = room < 4 ? room : size;
+    if (given > 0) memcpy(&x[n], m->from[1] + n * room, bytes);
+    if (given * 64 > step) memcpy(&y[n], m->from[1] + step + n * room, bytes);
+  }
   for (u32 n = 0; n < lanes; n++) {
     if (!(m->lanes >> n & 1)) continue;
     u64 at = places[n];
@@ -458,46 +427,29 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
       at -= at % size;
     }
     if (atomics) {
-      u64 was = 0, x = 0, y = 0;
-      const u32 bytes = room < 4 ? room : size;
-      if (given > 0) memcpy(&x, m->from[1] + n * room, bytes);
-      if (given * 64 > step) memcpy(&y, m->from[1] + step + n * room, bytes);
-      bool good = true;
-      // Several of the host's threads may want the same number.
+      u64 was = 0;
       u8 *here = NULL;
-      if (a.bytes != NULL) here = at + size <= a.place.size ? a.bytes + at : NULL;
-      else if (a.flat || (a.place.there && at + size <= a.place.size)) {
-        here = find(&a, at + (a.flat ? 0 : a.place.at), op != A_LOAD);
-        good = here != NULL;
-        if (!good) return fault(&a, at + (a.flat ? 0 : a.place.at), op != A_LOAD);
+      if (!a.flat && !inside(&a, at, size)) here = NULL;
+      else if (a.bytes != NULL) here = a.bytes + at;
+      else {
+        u64 va = at + (a.flat ? 0 : a.place.at);
+        if (va % size != 0) {
+          eu_say(c, t, s, WRONG, "its surface begins at 0x%llx, which isn't a multiple of %u, as it has to be for atomics", (unsigned long long)a.place.at, size);
+          va -= va % size;
+        }
+        bool null;
+        here = find(&a, va, op != A_LOAD, &null);
+        if (here == NULL) return fault(&a, va, op != A_LOAD);
+        // (There's 0, whatever is done with it.)
+        if (null) here = NULL;
       }
-      if (here != NULL) switch (size) {
-        case 1: break;
-        case 2: {
-          u16 old = __atomic_load_n((u16 *)here, __ATOMIC_SEQ_CST);
-          while (!__atomic_compare_exchange_n((u16 *)here, &old, (u16)atomic(op, old, x, y, 2), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
-          was = old;
-          break;
-        }
-        case 4: {
-          u32 old = __atomic_load_n((u32 *)here, __ATOMIC_SEQ_CST);
-          while (!__atomic_compare_exchange_n((u32 *)here, &old, (u32)atomic(op, old, x, y, 4), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
-          was = old;
-          break;
-        }
-        case 8: {
-          u64 old = __atomic_load_n((u64 *)here, __ATOMIC_SEQ_CST);
-          while (!__atomic_compare_exchange_n((u64 *)here, &old, atomic(op, old, x, y, 8), false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
-          was = old;
-          break;
-        }
-        }
+      if (here != NULL) was = atomic_at(here, op, x[n], y[n], size);
       if (m->to != NULL) memcpy(m->to + n * room, &was, room);
       continue;
     }
     if (turned && size == room) {
       // (Read first, written then: an answer may lie where the address does.)
-      if (write) return a.flat || a.bytes != NULL || a.place.there ? copy(&a, at, (u8 *)m->from[1], many * size, true) : true;
+      if (write) return copy(&a, at, (u8 *)m->from[1], many * size, true);
       if (m->to == NULL) return true;
       if (!a.flat && at + many * size > a.place.size && at < a.place.size) {
         // Part of it is beyond the end: that's 0.
@@ -513,15 +465,15 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
       if (some && !(mask >> v & 1)) continue;
       const u32 reg = turned ? k * room : k * step + n * room;
       k++;
-      u64 x = 0;
+      u64 one = 0;
       if (write) {
-        memcpy(&x, m->from[1] + reg, room);
-        if (kind == 6) x >>= 16;
-        if (!copy(&a, at + v * size, &x, size, true)) return false;
+        memcpy(&one, m->from[1] + reg, room);
+        if (kind == 6) one >>= 16;
+        if (!copy(&a, at + v * size, &one, size, true)) return false;
       } else {
-        if (!copy(&a, at + v * size, &x, size, false)) return false;
-        if (kind == 6) x <<= 16;
-        memcpy(answer + reg, &x, room);
+        if (!copy(&a, at + v * size, &one, size, false)) return false;
+        if (kind == 6) one <<= 16;
+        memcpy(answer + reg, &one, room);
       }
     }
   }
@@ -533,4 +485,72 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
   return true;
 }
 
-void eu_memory_ready(struct step *s, u32 grfs) {}
+// ----------------------------------------------------------------- made ready
+
+bool eu_memory_of(const struct inst *i, u32 grfs, struct sending *m) {
+  const u32 d = i->descriptor, op = d & 63, sfid = i->function, from0 = d >> 25 & 15, back = d >> 20 & 31, from1 = i->second_length;
+  if (i->descriptor_in_a0 || i->ends || (sfid != TO_UGM && sfid != TO_SLM && sfid != TO_URB)) return false;
+  // (Registers that aren't there, and whatever else is odd, eu_send() and eu_memory() have something to say of.)
+  const struct operand *const a = &i->src[0], *const b = &i->src[1], *const to = &i->dst;
+  if (from0 == 0 || a->file != GRF || a->nr + from0 > grfs || (from1 != 0 && (b->file != GRF || b->nr + from1 > grfs)) ||
+      (back != 0 && to->file == GRF && to->nr + back > grfs) || (i->extended_in_a0 && !i->bindless))
+    return false;
+  const bool write = op == STORE || op == STORE_SOME, some = op == LOAD_SOME || op == STORE_SOME, answers = to->file == GRF && back != 0;
+  if (op > A_XOR || op == 1 || op == 5 || op == LOAD_BLOCK || op == STORE_BLOCK || (op < STORE && !answers)) return false;
+  const u32 how = d >> 29 & 3, kind = d >> 9 & 7, size = IN_MEMORY[kind], room = IN_REGISTERS[kind], address = 1u << (d >> 7 & 3);
+  const bool turned = !some && (d >> 15 & 1);
+  // (Of a vector its first numbers are asked for, whatever way that's told.)
+  const u32 mask = d >> 12 & 15, many = some ? (u32)__builtin_popcount(mask) : NUMBERS[d >> 12 & 7];
+  if (many == 0 || (some && mask != BIT(many) - 1) || size == 0 || kind == 6 || address < 4 || (turned ? i->lanes != 1 || size < 4 || size != room : many > 8))
+    return false;
+  if (op >= ADD_ONE && (turned || size < 4 || size != room || sfid == TO_URB)) return false;
+  const struct shape shape = shape_of(op, turned, i->lanes, room, address, many, from0, from1, answers ? back : ONES);
+  if (from0 < shape.addresses || from1 < shape.given || (!write && answers && back < shape.total)) return false;
+
+  *m = (struct sending){.addresses = a->nr * GRF_BYTES,
+                        .data = from1 != 0 ? b->nr * GRF_BYTES : 0,
+                        .to = answers ? to->nr * GRF_BYTES : ONES,
+                        .step = shape.step,
+                        .rows = i->lanes > 16 ? 2 : 1,
+                        .many = (u8)(op >= ADD_ONE ? 1 : many),
+                        .size = (u8)size,
+                        .room = (u8)room,
+                        .op = (u8)op,
+                        .how = (u8)how,
+                        .sfid = (u8)sfid,
+                        .wide = address == 8,
+                        .block = turned};
+  m->span = m->many * size;
+  if (sfid != TO_UGM && (how != FLAT || address != 4)) return false;
+  if (how == FLAT || how == SLOT) {
+    // (Which slot, or how much to add, is hardly ever in a0.)
+    if (i->extended_in_a0) return false;
+    m->stateless = how == SLOT && i->extended >> 24 == STATELESS;
+    m->state = (i->extended >> 24) * 4;
+    m->more = how == FLAT ? signed_bits(i->extended >> 12, 20) : m->stateless ? 0 : signed_bits(i->extended >> 12 & 4095, 12);
+  } else {
+    m->more = signed_bits((i->extra >> 19) << 4 | (i->extra >> 12 & 15), 17);
+    m->in_a0 = i->extended_in_a0;
+    m->a0 = i->extended_from;
+    m->state = i->extended;
+  }
+  // (A buffer by addresses of 64 bits: nobody does that.)
+  if (sfid == TO_UGM && address == 8 && how != FLAT && !m->stateless) return false;
+  return true;
+}
+void eu_memory_ready(struct step *s, u32 grfs) {
+  struct sending m;
+  if (!eu_memory_of(&s->i, grfs, &m)) return;
+  struct sending *const kept = eu_keep(sizeof *kept);
+  *kept = m;
+  s->sending = kept;
+#ifdef __x86_64__
+  static int newer = -1;
+  if (newer < 0) newer = __builtin_cpu_supports("x86-64-v3") != 0;
+  if (newer) {
+    s->send = eu_memory_v3(kept);
+    return;
+  }
+#endif
+  s->send = eu_memory_any(kept);
+}

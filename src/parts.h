@@ -179,7 +179,7 @@ struct thread {
   u64 surfaces, bindless, binding_table;
   /** General State Base Address: surface 255 is all of memory from there on ("stateless"). */
   u64 general;
-  /** Shared local memory of its group. */
+  /** Shared local memory of its group, all threads of which are run by the same one of the host's. */
   u8 *slm;
   u32 slm_bytes;
   /** The URB, if its messages are to be carried out here: handles are places in it, in bytes. NULL: urb is asked. */

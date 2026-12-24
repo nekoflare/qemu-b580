@@ -9,6 +9,7 @@
 //   eu_math.c    the math unit's functions, and the systolic array
 //   eu_waits.c   what has to be waited for, and whether it was
 //   eu_mem.c     messages to memory (images are render.c's)
+//   eu_mem_any.c the same for sixteen lanes at once, for what's usual
 //
 // Where facts are from is said by the names of Mesa's files
 // (src/intel/compiler/gen, brw and jay) or of the PRM, Intel's manual.
@@ -276,7 +277,7 @@ struct step {
   /** Of a send, for threads that aren't looked at closely: eu_send(), or one that's quicker as it knows what the descriptor says. */
   send_fn *send;
   /** What that one knows: eu_mem.c's. */
-  const struct sending *sending;
+  struct sending *sending;
   // eu_fast.c's.
   void (*kernel)(void *to, const void *const *from, u32 rows, u32 pick);
   /** Which lanes' results hold for the condition; NULL: nobody asks. */
@@ -308,8 +309,12 @@ send_fn eu_send;
 bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct message *m);
 /** Works out what a send to memory says, once: gives it s->send and s->sending, if it's one of those that there's a quicker way for. */
 void eu_memory_ready(struct step *s, u32 grfs);
-/** Whatever was found by addresses is to be looked for again: tables and surfaces may have changed. For the host's thread that calls it. */
-void eu_memory_forget(void);
+/**
+ * What was found by addresses is kept, by each of the host's threads for itself, from one shader's thread to the next: as long as it's for the
+ * same address space, and eu_look() wasn't called. Whoever has threads run while the card goes on has to have it forgotten besides, before he
+ * goes on himself: tables and surfaces may have changed.
+ */
+void eu_memory_for(struct card *c, const struct space *s, u64 looks);
 
 // ------------------------------------------------------------------ waiting
 

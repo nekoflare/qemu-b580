@@ -380,7 +380,7 @@ static u8 *lead(struct card *c, const struct space *s, u64 va, u64 n, u64 *left,
   va = plain(va);
   struct way *w = way(c, s, va, who);
   if (w == NULL) return NULL;
-  if (pat != NULL) *pat = w->pat;
+  if (pat != NULL) *pat = w->pat | (w->entry & 0x200 ? NULL_PAGE : 0);
   const u64 e = w->entry;
   if (e & 0x200) {
     *left = PAGE - va % PAGE;
