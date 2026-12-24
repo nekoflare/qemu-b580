@@ -226,6 +226,8 @@ bool window_turn(struct card *c) {
   struct window *w = c->window;
   for (SDL_Event e; SDL_PollEvent(&e);) {
     if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
+    // U: the monitor's cable, out and in again.
+    if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_U && !e.key.repeat) display_plug(c, !display_plugged(c)), w->next = 0;
     if (e.type == SDL_EVENT_WINDOW_EXPOSED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) w->next = 0;
   }
   const u64 now = now_ns(c);

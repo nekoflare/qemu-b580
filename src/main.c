@@ -9,9 +9,10 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t ends;
-static volatile sig_atomic_t asked;
+static volatile sig_atomic_t asked, plugs;
 static void on_signal(int s) {
   if (s == SIGUSR1) asked = 1;
+  else if (s == SIGUSR2) plugs = 1;
   else ends = 1;
 }
 /** How long the window may go without being looked at. */
@@ -36,6 +37,7 @@ static _Noreturn void usage(int e) {
           "  -device '{\"driver\":\"vfio-user-pci\",\"socket\":{\"type\":\"unix\",\"path\":\"SOCKET\"}}'\n\n"
           "  --rom FILE          the option ROM (rom/b580.rom beside this program, if make rom has made it; none: without one)\n"
           "  --window            shows the monitor in a window\n"
+          "  --monitor KIND      what's plugged in: hdmi (as it is unless said), dp, none; SIGUSR2 pulls its cable, or puts it in again\n"
           "  --picture FILE      writes what the monitor shows there in the end, and at SIGUSR1\n"
           "  --fatal KIND        stops the card at the first that's said of a kind: wrong, danger, unknown\n"
           "  --bar2 SIZE         how large BAR 2 is, the window to video memory: 256M to 16G (as it is unless said)\n"
@@ -60,7 +62,8 @@ int main(int n, char **args) {
       {"rom", required_argument, NULL, 'r'},     {"window", no_argument, NULL, 'w'},
       {"picture", required_argument, NULL, 'p'}, {"fatal", required_argument, NULL, 'f'},
       {"bar2", required_argument, NULL, 'b'},    {"vram", required_argument, NULL, 'm'},
-      {"trace", no_argument, NULL, 't'},         {"verbose", no_argument, NULL, 'v'},
+      {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
+              {"verbose", no_argument, NULL, 'v'},
       {"help", no_argument, NULL, 'h'},
       {NULL, 0, NULL, 0},
   };
@@ -70,6 +73,12 @@ int main(int n, char **args) {
     case 'p': c->o.picture = optarg; break;
     case 'v': c->o.verbose = true; break;
     case 't': c->o.trace = true; break;
+    case 'o':
+      if (strcmp(optarg, "hdmi") == 0) c->o.monitor = MONITOR_HDMI;
+      else if (strcmp(optarg, "dp") == 0) c->o.monitor = MONITOR_DP;
+      else if (strcmp(optarg, "none") == 0) c->o.monitor = MONITOR_NONE;
+      else usage(2);
+      break;
     case 'b':
       c->o.bar2 = size_of(optarg);
       if (c->o.bar2 < 256 * MIB || c->o.bar2 > 16 * GIB || (c->o.bar2 & (c->o.bar2 - 1)) != 0) usage(2);
@@ -102,12 +111,14 @@ int main(int n, char **args) {
   sigaction(SIGINT, &act, NULL);
   sigaction(SIGTERM, &act, NULL);
   sigaction(SIGUSR1, &act, NULL);
+  sigaction(SIGUSR2, &act, NULL);
   // (They come while the card waits, and at no other time: vfu_serve.)
   sigset_t signals;
   sigemptyset(&signals);
   sigaddset(&signals, SIGINT);
   sigaddset(&signals, SIGTERM);
   sigaddset(&signals, SIGUSR1);
+  sigaddset(&signals, SIGUSR2);
   sigprocmask(SIG_BLOCK, &signals, NULL);
   if (c->o.window && !window_open(c)) {
     fprintf(stderr, "b580: there's no window to be had\n");
@@ -122,6 +133,8 @@ int main(int n, char **args) {
     }
     if (asked && c->o.picture != NULL) picture_write(c, c->o.picture);
     asked = 0;
+    if (plugs) display_plug(c, !display_plugged(c));
+    plugs = 0;
     vfu_serve(c, next);
   }
   if (c->o.picture != NULL) picture_write(c, c->o.picture);

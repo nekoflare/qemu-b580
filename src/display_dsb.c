@@ -24,6 +24,8 @@ struct dsb {
   /** Vblanks it waits for. */
   u32 blanks;
   u32 polls;
+  /** The line it waited for has come: however late this program was to see it, it's that line. */
+  bool line_came;
 };
 static struct dsb all[PIPES][DSBS];
 
@@ -75,11 +77,15 @@ static bool step(struct card *c, struct dsb *d) {
   case 6: {
     // A line, or a window of lines that it's to be in, or out of: as PIPEDSL counts.
     if (!p->runs) break;
-    const u32 from = op == 3 ? w[0] & 0xfffff : w[0] & 0xfffff, to = op == 3 ? from : (w[1] & 0xff) << 12 | w[0] >> 20;
+    const u32 from = w[0] & 0xfffff, to = op == 3 ? from : (w[1] & 0xff) << 12 | w[0] >> 20;
     const u32 now = pipe_line(c, p);
     const bool in = now >= from && now <= to;
-    if (in == (op != 6)) return true;
+    if (in == (op != 6) || d->line_came) {
+      d->line_came = false;
+      return true;
+    }
     d->next = here;
+    d->line_came = true;
     later(c, pipe_until(c, p, op == 6 ? to + 1 : from), run, d);
     return false;
   }
@@ -155,6 +161,7 @@ static u32 tail_write(struct card *c, struct reg *r, u32 now, u32 old) {
   if (d->next >= now) return now;
   d->busy = true;
   d->polls = 0;
+  d->line_came = false;
   d->blanks = ctrl & WAIT_FOR_BLANK && d->p->runs ? 1 : 0;
   if (d->blanks == 0) later(c, 1 * US, run, d);
   return now;

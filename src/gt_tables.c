@@ -123,8 +123,11 @@ void ggtt_entry_write(struct card *c, u32 page, u64 entry) {
         "(Wa_22019338487: write 0 there after every 1100 at most)");
   if (was == entry) return;
   const char *shown = display_uses(c, page);
-  if (shown != NULL)
+  // (A picture has thousands of them: only the first of several in a row is said.)
+  static u32 last_shown;
+  if (shown != NULL && page != last_shown + 1)
     say(c, WRONG, "the GGTT's entry of %08x is changed, which %s shows: the picture goes wrong, or the display stops", page * PAGE, shown);
+  if (shown != NULL) last_shown = page;
   if (!is_late(m, page)) {
     if (m->n_undrained == UNDRAINED) ggtt_drained(c, false);
     m->undrained[m->n_undrained].page = page;

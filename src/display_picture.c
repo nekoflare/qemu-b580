@@ -39,6 +39,18 @@ static void fetch(struct surface *s, u32 x, u32 y, u8 *to, u32 n) {
       part = 512 - x % 512;
     } else if (s->tiling == 5) {
       // Tile4: 128 bytes by 32 rows, of pieces of 16 bytes by 4 rows; four in a row, two rows of them, and so on (Mesa's isl_tiled_memcpy.c draws it).
+      if (x % 128 == 0 && n >= 128) {
+        // All of a tile's row at once: most pictures come this way.
+        const u8 *tile = page_at(s, s->at + y / 32 * s->stride * 32 + x / 128 * PAGE);
+        const u32 row = ((y / 4 & 1) << 2 | (y / 4 & 6) << 3) * 64 + y % 4 * 16;
+        if (tile == NULL) memset(to, 0, 128);
+        else
+          for (u32 k = 0; k < 8; k++) memcpy(to + k * 16, tile + row + ((k & 3) | (k & 4) << 1) * 64, 16);
+        to += 128;
+        x += 128;
+        n -= 128;
+        continue;
+      }
       const u32 cx = x / 16 % 8, cy = y / 4 % 8;
       const u32 piece = (cx & 3) | (cy & 1) << 2 | (cx & 4) << 1 | (cy & 6) << 3;
       at = y / 32 * s->stride * 32 + x / 128 * PAGE + piece * 64 + y % 4 * 16 + x % 16;
@@ -183,6 +195,12 @@ static bool scaler(struct card *c, const struct pipe *p, u32 binding, u32 *x, u3
   return false;
 }
 
+/** Nothing is seen behind it: what's there needn't be drawn. */
+static bool covers(const struct layer *l, const struct canvas *of) {
+  return l->on && FIELD(l->live[CTL], 27, 23) == 8 && l->live[STRIDE] != 0 && l->live[POS] == 0 && FIELD(l->live[COLOR_CTL], 5, 4) < 2 &&
+         !(l->live[KEYMSK] >> 31) && (l->live[SIZE] & 0xffff) + 1 >= of->width && (l->live[SIZE] >> 16) + 1 >= of->height;
+}
+
 enum { WIDEST = 8192 };
 static void draw_plane(struct card *c, struct pipe *p, int layer, const struct canvas *to) {
   static u8 bytes[WIDEST * 8 + 16], chroma[WIDEST * 4 + 16];
@@ -218,10 +236,16 @@ static void draw_plane(struct card *c, struct pipe *p, int layer, const struct c
   const enum alpha kind = FIELD(color, 5, 4) == 1 ? OPAQUE : FIELD(color, 5, 4);
   const u32 turned = FIELD(ctl, 1, 0);
   const bool upside = turned == 2, mirrored = ((ctl >> 8) & 1) != (turned == 2);
+  // What needs nothing done to it goes straight to where it's shown.
+  const bool plain = format == 8 && !f.swapped && kind == OPAQUE && all == 255 && !is_scaled && !mirrored;
   u32 last = ONES;
   for (u32 row = 0; row < h && y + row < to->height; row++) {
     u32 from = is_scaled ? (u32)((u64)row * height / h) : row;
     if (upside) from = height - 1 - from;
+    if (plain) {
+      fetch(&s, ox * 4, oy + from, (u8 *)(to->pixels + (size_t)(y + row) * to->width + x), shown * 4);
+      continue;
+    }
     if (from != last) {
       if (planar) {
         fetch(&y_surface, 0, (luma->live[OFFSET] >> 16) + from, bytes, width * cpp);
@@ -285,7 +309,8 @@ const u32 *display_picture(struct card *c, u32 *width, u32 *height) {
   to.pixels = d->picture;
   const u32 bottom = peek(c, 0x70034 + (u32)p->i * 0x1000);
   const u32 behind = argb(0, FIELD(bottom, 29, 22), FIELD(bottom, 19, 12), FIELD(bottom, 9, 2));
-  for (size_t i = 0; i < made; i++) to.pixels[i] = behind;
+  if (!covers(&p->layer[1], &to))
+    for (size_t i = 0; i < made; i++) to.pixels[i] = behind;
   for (int i = 1; i < LAYERS; i++)
     if (p->layer[i].on) draw_plane(c, p, i, &to);
   if (p->layer[0].on) draw_pointer(c, p, &to);

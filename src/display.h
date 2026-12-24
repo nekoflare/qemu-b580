@@ -226,6 +226,9 @@ bool i2c_start(struct card *c, u32 address, bool read);
 u8 i2c_get(struct card *c);
 bool i2c_put(struct card *c, u8 v);
 void i2c_stop(struct card *c);
+bool monitor_is_dp(struct card *c);
+/** DisplayPort's side channel: a request of n bytes, and its answer of at most 20, whose length is given; 0: nobody's there. */
+u32 aux_ask(struct card *c, const struct port *q, const u8 *ask, u32 n, u8 *answer);
 
 // ----------------------------------------------------------- display_dmc.c
 

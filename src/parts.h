@@ -226,6 +226,9 @@ void display_reset(struct card *c);
 const u32 *display_picture(struct card *c, u32 *width, u32 *height);
 /** Why the picture is what it is, in a line: "1920x1080 at 100 Hz on HDMI", "dark: the port's PLL isn't locked". */
 const char *display_status(struct card *c);
+/** The monitor's cable is put in, or pulled; whether it's in. */
+void display_plug(struct card *c, bool in);
+bool display_plugged(struct card *c);
 /** What keeps a page of the GGTT in use (a plane's name), or NULL. */
 const char *display_uses(struct card *c, u32 page);
 bool window_open(struct card *c);

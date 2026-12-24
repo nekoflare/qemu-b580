@@ -95,8 +95,9 @@ static void firmware(struct card *c) {
   // Wells: PW1, PW2 and pipes A to C, asked for in the driver's register, not in the BIOS's.
   poke(c, 0x45404, 0xa80a);
   power_update(c);
+  // (It lights an HDMI monitor only: what it does with others nobody has seen.)
   struct port *q = monitor_port(c);
-  if (q == NULL) return;
+  if (q == NULL || monitor_is_dp(c)) return;
   static const u32 lit[][2] = {
       // 1920x1080 at 60 Hz, as CTA-861's 16.
       {0x60000, 0x0897077f}, {0x60004, 0x0897077f}, {0x60008, 0x080307d7}, {0x6000c, 0x04640437}, {0x60010, 0x04640437},

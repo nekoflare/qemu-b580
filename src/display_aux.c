@@ -10,8 +10,17 @@ enum { OVER = 1 << 30, INTERRUPTS = 1 << 29, TIMED_OUT = 1 << 28, GARBLED = 1 <<
 static void answered(struct card *c, void *arg) {
   struct port *q = arg;
   const u32 v = peek(c, aux_at(q));
-  // (Nobody's there.)
-  turn(c, aux_at(q), SEND, OVER | TIMED_OUT);
+  // Bytes are in the words with the first one highest.
+  u8 ask[20], answer[20] = {0};
+  const u32 n = FIELD(v, 24, 20);
+  for (u32 i = 0; i < 20; i++) ask[i] = (u8)(peek(c, aux_at(q) + 4 + i / 4 * 4) >> (24 - i % 4 * 8));
+  const u32 got = n <= 20 ? aux_ask(c, q, ask, n, answer) : 0;
+  if (got > 0) {
+    for (u32 i = 0; i < 5; i++)
+      poke(c, aux_at(q) + 4 + i * 4, (u32)answer[i * 4] << 24 | (u32)answer[i * 4 + 1] << 16 | (u32)answer[i * 4 + 2] << 8 | answer[i * 4 + 3]);
+    turn(c, aux_at(q), SEND | 31 << 20, OVER | got << 20);
+  } else
+    turn(c, aux_at(q), SEND, OVER | TIMED_OUT);
   if (v & INTERRUPTS) happened(c, &c->display->of_pica, q->i == 0 ? 1 << 6 : 1u << (7 + q->i));
 }
 static u32 aux_write(struct card *c, struct reg *r, u32 now, u32 old) {
@@ -28,8 +37,10 @@ static u32 aux_write(struct card *c, struct reg *r, u32 now, u32 old) {
     say(c, WRONG, "port %s's AUX channel is asked to send without power (DP_AUX_CH_CTL bits 19, 18): nothing comes", q->name);
     return v | OVER | TIMED_OUT;
   }
-  static const u64 most[] = {400, 600, 800, 1600};
-  later(c, most[FIELD(now, 27, 26)] * US, answered, q);
+  // A bit takes a microsecond; and somebody who isn't there takes as long as it's waited for.
+  static const u64 most[] = {400, 600, 800, 4000};
+  const bool there = monitor_is_dp(c) && monitor_port(c) == q;
+  later(c, (there ? 60 + FIELD(now, 24, 20) * 8 : most[FIELD(now, 27, 26)]) * US, answered, q);
   return v | SEND;
 }
 
@@ -58,6 +69,13 @@ static u32 pica_detector_write(struct card *c, struct reg *r, u32 now, u32 old) 
   return (now & ~events) | (old & events & ~now);
 }
 
+/** DP_TP_CTL: what a transcoder sends to a DisplayPort; once it's been idle (pattern 2) for a while, DP_TP_STATUS says so. */
+static u32 transport_write(struct card *c, struct reg *r, u32 now, u32 old) {
+  const bool idle = now >> 31 && FIELD(now, 10, 8) == 2;
+  turn(c, r->at + 4, 1 << 25, idle ? 1 << 25 : 0);
+  return now;
+}
+
 void aux_reset(struct card *c) {
   struct display *d = c->display;
   for (int i = 0; i < PORTS; i++) never(c, answered, &d->port[i]);
@@ -70,6 +88,11 @@ void aux_new(struct card *c) {
     does(dreg(c, aux_at(q), named("DP_AUX_CH_CTL_%s", q->name), 0, ONES, 0), NULL, aux_write, q);
     dregs(c, aux_at(q) + 4, 5, named("DP_AUX_CH_DATA_%s", q->name), 0, 0);
     if (i > 0) does(dreg(c, q->phy + 0x70, named("PORT_HOTPLUG_CTL_%s", q->name), 0, ONES, 0), NULL, pica_detector_write, q);
+  }
+  for (u32 i = 0; i < PIPES; i++) {
+    const u32 well = i == 0 ? PW1 : (u32)PWA << i;
+    does(dreg(c, 0x60540 + i * 0x1000, named("DP_TP_CTL_%c", 'A' + (int)i), 0, ONES, well), NULL, transport_write, NULL);
+    dreg(c, 0x60544 + i * 0x1000, named("DP_TP_STATUS_%c", 'A' + (int)i), 0, ONES, well);
   }
   // (Port B's is asked for its state, too: it's there for a port this card hasn't got.)
   dregs(c, 0x64110, 6, "DP_AUX_CH_B", 0, 0);

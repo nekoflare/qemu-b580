@@ -214,6 +214,8 @@ struct options {
   u32 fatal;
   /** A window for the monitor. */
   bool window;
+  /** What's plugged in: a monitor on HDMI, one on DisplayPort, or none. */
+  enum { MONITOR_HDMI, MONITOR_DP, MONITOR_NONE } monitor;
   /** Where a picture of the monitor is written at the end, and at SIGUSR1; NULL: nowhere. */
   const char *picture;
   /** Every access is said, in words. */
