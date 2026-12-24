@@ -1,0 +1,874 @@
+// An execution unit's code as SPIR-V (src/gpu_code*.c) against eu.c: programs
+// made at random, each run by some dozens of threads at once, whose registers
+// have to be the same then.
+//
+//   gpu_code                 all of it, on llvmpipe (which has to be there)
+//   gpu_code -d NAME         on the device that has this in its name
+//   gpu_code -n N -k K       so many programs of each kind, of so many instructions; EU_SEED=N: others
+//   gpu_code KIND            only instructions, functions, programs or wild ones
+//   gpu_code -l -o N KIND    only the Nth of those programs, and what it is if it's wrong; with -m: made as small as can be
+//   gpu_code -w DIRECTORY    writes each module there, and does no more with it
+//   gpu_code -v              has spirv-val look at each
+#include "../src/gpu_code.h"
+#include "../src/gpu_device.h"
+#include "eu_encode.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static int failures, checks;
+static bool loud;
+void say(struct card *c, enum kind kind, const char *fmt, ...) {}
+_Noreturn void bug(const char *fmt, ...) {
+  va_list args;
+  va_start(args, fmt);
+  vfprintf(stderr, fmt, args);
+  va_end(args);
+  fputc('\n', stderr);
+  exit(3);
+}
+u64 now_ns(struct card *c) { return 1000; }
+static void check(bool good, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void check(bool good, const char *fmt, ...) {
+  checks++;
+  if (good || failures++ > 30) return;
+  va_list args;
+  va_start(args, fmt);
+  printf("gpu_code: ");
+  vprintf(fmt, args);
+  putchar('\n');
+  va_end(args);
+}
+
+// ----------------------------------------------------------------- memory
+
+struct region {
+  u64 at, size;
+  u8 *bytes;
+};
+static struct region regions[16];
+static u32 regions_n;
+u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who) {
+  for (u32 n = 0; n < regions_n; n++) {
+    const struct region *r = &regions[n];
+    if (va < r->at || va >= r->at + r->size) continue;
+    *left = r->at + r->size - va;
+    return r->bytes + (va - r->at);
+  }
+  return NULL;
+}
+bool space_read(struct card *c, const struct space *s, u64 va, void *to, u64 n, who_t who, u64 *fault) {
+  u64 left;
+  u32 pat;
+  const u8 *from = space_at(c, s, va, &left, &pat, false, who);
+  if (from == NULL || left < n) {
+    *fault = va;
+    return false;
+  }
+  memcpy(to, from, n);
+  return true;
+}
+
+// ------------------------------------------------------------------ chance
+
+static u64 seed = 1;
+static u32 any(u32 below) {
+  seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+  return (u32)((seed >> 33) % below);
+}
+static u32 bits32(void) { return any(1u << 16) << 16 | any(1u << 16); }
+/** Numbers of all sorts, many of which are where something begins or ends. */
+static u32 number(u32 type) {
+  static const u32 FLOATS_THERE[] = {0,          0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000, 0x00000001,
+                                     0x007fffff, 0x00800000, 0x7f7fffff, 0x4f000000, 0xcf000000, 0x4f800000, 0x3f000000, 0x40200000,
+                                     0x477fe000, 0x477ff000, 0x33800000, 0x38800000, 0x387fc000, 0x3effffff, 0x4b000001, 0x42ff0000};
+  static const u32 WHOLE_ONES[] = {0, 1, ONES, 0x7fffffff, 0x80000000, 0x8000, 0x7fff, 0xffff, 0x80, 0x7f, 0xff, 31, 32, 33, 0x10000};
+  const u32 how = any(4);
+  if (type == HF && how < 3) {
+    const u16 a = (u16)(how == 0 ? any(65536) : 0x3000 + any(0x2000));
+    return a | (u32)(how == 0 ? any(65536) : 0x3000 + any(0x2000)) << 16;
+  }
+  if (type_float(type)) return how == 0 ? FLOATS_THERE[any(COUNT(FLOATS_THERE))] : how == 1 ? bits32() : (0x3c000000 + any(0x08000000)) | any(2) << 31;
+  return how == 0 ? WHOLE_ONES[any(COUNT(WHOLE_ONES))] : how == 1 ? any(1000) : bits32();
+}
+
+// ------------------------------------------------------------------ a device
+
+enum { CODE = 0x100000, THREADS = 64 };
+static struct gpu_device *device;
+static struct gpu_buffer near, back;
+/** Where things are in the two buffers. */
+enum { STARTS = 0, GIVEN = 0x10000, HOWS = 0, LEFTS = 0x1000, REGISTERS = 0x10000 };
+static const char *write_to;
+static bool validate;
+/** Instructions of a program that's made. */
+static u32 length = 100;
+static double compiling;
+static u64 gpu_time, words_made;
+
+struct shader {
+  u32 code[4096], n;
+  u32 grfs, lanes, cr0;
+  /** How many instructions it's long, for what's said. */
+  u32 steps;
+  struct inst list[1024];
+};
+static struct thread before[THREADS], cpu[THREADS];
+static struct gpu_made made;
+/** A thread's register, of those that came back; NULL: it didn't. */
+static const u8 *came_back(u32 thread, u32 grf) {
+  u32 each = 0, at = 0;
+  for (u32 r = 0; r < GRFS; r++) {
+    const bool kept = made.kept[r / 64] >> (r % 64) & 1;
+    if (r < grf) at += kept;
+    each += kept;
+  }
+  if (!(made.kept[grf / 64] >> (grf % 64) & 1)) return NULL;
+  return (const u8 *)back.map + REGISTERS + (thread * each + at) * 64;
+}
+
+static double seconds(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+/** Has a shader's threads run there. false: it can't be (which made.why says), or was told. */
+static bool run_there(const struct shader *x, const char *name, bool all) {
+  const struct gpu_ask ask = {.code = (const u8 *)x->code, .bytes = x->n * 4, .grfs = x->grfs, .lanes = x->lanes, .cr0 = x->cr0,
+                              .given = {{GPU_THREAD, 0, 128}}, .can = gpu_device_can(device)};
+  if (!gc_make(&ask, &made, all)) return false;
+  words_made += made.count;
+  if (write_to != NULL || validate) {
+    char path[300], command[700];
+    snprintf(path, sizeof path, "%s/%s.spv", write_to != NULL ? write_to : "tmp", name);
+    FILE *const f = fopen(path, "wb");
+    if (f == NULL) bug("%s can't be written", path);
+    fwrite(made.words, 4, made.count, f);
+    fclose(f);
+    if (validate) {
+      snprintf(command, sizeof command, "spirv-val --target-env vulkan1.3 --scalar-block-layout %s", path);
+      check(system(command) == 0, "%s: spirv-val doesn't take it", name);
+    }
+  }
+  const double from = seconds();
+  struct gpu_pipeline *const p = gpu_pipeline_new(device, made.words, made.count, made.subgroup);
+  compiling += seconds() - from;
+  if (loud) fprintf(stderr, "%s: %u words, compiled in %.2f s\n", name, made.count, seconds() - from);
+  free(made.words);
+  check(p != NULL, "%s: the device doesn't take the module", name);
+  if (p == NULL) return false;
+  struct gpu_start *const starts = (void *)((u8 *)near.map + STARTS);
+  for (u32 t = 0; t < THREADS; t++) {
+    starts[t] = (struct gpu_start){.lanes = before[t].lanes, .number = t};
+    memcpy((u8 *)near.map + GIVEN + t * 128 * 64, before[t].grf, 128 * 64);
+  }
+  memset(back.map, 0, REGISTERS);
+  const struct gpu_push push = {.threads = THREADS, .budget = 1000, .starts = near.at + STARTS, .given = {near.at + GIVEN}, .hows = back.at + HOWS,
+                                .lefts = back.at + LEFTS, .registers = back.at + REGISTERS};
+  u64 ns = 0;
+  bool good = gpu_begin(device);
+  if (good) gpu_dispatch(device, p, &push, sizeof push, (THREADS + made.invocations - 1) / made.invocations);
+  const u64 number = good ? gpu_submit(device) : 0;
+  good = number != 0 && gpu_wait(device, number, &ns);
+  gpu_time += ns;
+  check(good, "%s: the device didn't do it: %s", name, gpu_device_lost(device));
+  gpu_pipeline_free(device, p);
+  return good;
+}
+static const struct job job = {.who = "test", .space = {.root = 1}};
+static void bring_code(struct card *c, const struct shader *x) {
+  static u32 runs;
+  u8 *const code = regions[0].bytes;
+  memset(code, 0, regions[0].size);
+  memcpy(code, x->code, x->n * 4);
+  runs++;
+  memcpy(code + regions[0].size - 4, &runs, 4);
+  eu_look(c);
+  eu_invalidate(c);
+  c->o.shaders = SHADERS_NONE;
+}
+/** The same by eu.c: so many instructions of it. */
+static void run_here(struct card *c, const struct shader *x, u64 most) {
+  bring_code(c, x);
+  for (u32 t = 0; t < THREADS; t++) {
+    struct thread *const p = &cpu[t];
+    *p = before[t];
+    eu_begin(p);
+    p->job = &job;
+    p->kind = "shader";
+    p->instructions = CODE;
+    p->instruction_base = CODE;
+    p->grfs = x->grfs;
+    p->cr0 = x->cr0;
+    p->number = t;
+    while (p->ran < most && eu_run(c, p, most - p->ran) == RUNS) {}
+  }
+}
+
+static bool same_numbers(u32 type, u32 a, u32 b) {
+  if (a == b) return true;
+  // (One that's none is as good as another.)
+  if (type == F) return (a & 0x7fffffff) > 0x7f800000 && (b & 0x7fffffff) > 0x7f800000;
+  if (type != HF && type != BF) return false;
+  const u32 none = type == HF ? 0x7c00 : 0x7f80;
+  for (u32 h = 0; h < 32; h += 16) {
+    const u32 p = a >> h & 0xffff, q = b >> h & 0xffff;
+    if (p != q && !((p & 0x7fff) > none && (q & 0x7fff) > none)) return false;
+  }
+  return true;
+}
+/** How far apart two floats are, in units in the last place. */
+static u32 apart(u32 a, u32 b) {
+  const i64 x = a >> 31 ? -(i64)(a & 0x7fffffff) : (i64)a, y = b >> 31 ? -(i64)(b & 0x7fffffff) : (i64)b;
+  const i64 d = x > y ? x - y : y - x;
+  return d > ONES ? ONES : (u32)d;
+}
+
+// -------------------------------------------------- an instruction at a time
+
+/** One made at random, that the hardware would take: it reads r8 to r24, and writes to `to` and the one after it, or an accumulator. */
+static bool make(struct inst *i, u32 to, bool functions) {
+  static const u8 OPS[] = {OP_ADD,  OP_ADD,  OP_MUL,  OP_MUL, OP_MAD,  OP_MAD,  OP_MOV,  OP_MOV, OP_MOV,  OP_MOV,  OP_SEL,  OP_SEL,
+                           OP_CMP,  OP_CMP,  OP_AND,  OP_OR,  OP_XOR,  OP_NOT,  OP_SHL,  OP_SHR, OP_ASR,  OP_FRC,  OP_RNDD, OP_RNDU,
+                           OP_RNDZ, OP_RNDE, OP_BFE,  OP_BFI1, OP_BFI2, OP_BFN,  OP_LZD, OP_FBL,  OP_FBH, OP_CBIT, OP_CSEL, OP_BFREV,
+                           OP_ADD3, OP_MAC,  OP_AVG,  OP_ROL, OP_ROR,  OP_CMPN, OP_ADDC, OP_SUBB, OP_MACH, OP_MACL, OP_DP4A, OP_SRND};
+  static const u8 TYPES[] = {F, F, F, F, F, F, UD, UD, UD, D, D, D, UW, W, HF, HF, UB, B, UQ, Q, BF, DF};
+  static const u8 FUNCTIONS[] = {M_INV, M_LOG, M_EXP, M_SQRT, M_RSQ, M_SIN, M_COS};
+  *i = (struct inst){.op = functions ? OP_MATH : OPS[any(COUNT(OPS))], .bytes = 16};
+  u32 sources;
+  i->form = (u8)eu_form(i->op, &sources);
+  i->sources = (u8)sources;
+  i->lanes = (u8)(any(3) == 0 ? 1u << any(6) : any(4) == 0 ? 1 : any(3) == 0 ? 32 : 16);
+  if (i->lanes <= 16 && any(8) == 0) i->first = 16;
+  i->no_mask = any(3) == 0;
+  i->saturate = any(6) == 0;
+  if (i->op == OP_CMP || i->op == OP_CMPN || i->op == OP_CSEL || any(6) == 0) i->cond = (u8)(1 + any(6));
+  if (i->cond != C_NONE && any(12) == 0) i->cond = any(2) ? C_U : C_O;
+  if (i->op == OP_SEL) {
+    if (any(2)) i->cond = C_NONE, i->predicate = P_NORMAL;
+    else i->cond = (u8)(1 + any(6));
+  } else if (any(4) == 0) i->predicate = (u8)(1 + any(3));
+  i->inverse = any(2);
+  i->flag = (u8)(i->lanes == 32 || i->first ? any(4) * 2 : any(8));
+  if (i->op == OP_MATH) i->function = FUNCTIONS[any(COUNT(FUNCTIONS))];
+  if (i->op == OP_BFN) i->function = (u8)any(256);
+  const u32 common = i->op == OP_MATH && any(4) ? F : TYPES[any(COUNT(TYPES))];
+  struct operand *all[4] = {&i->dst, &i->src[0], &i->src[1], &i->src[2]};
+  for (u32 k = 0; k <= sources; k++) {
+    struct operand *o = all[k];
+    o->type = (u8)(any(4) || i->op == OP_MATH ? common : TYPES[any(COUNT(TYPES))]);
+    if (i->op == OP_SRND) o->type = k == 0 ? HF : F;
+    // (Nobody knows what most do with the other kind.)
+    if ((i->op >= OP_NOT && i->op <= OP_XOR) || (i->op >= OP_SHR && i->op <= OP_SHL) || (i->op >= OP_BFN && i->op <= OP_ROL) || i->op >= OP_BFREV ||
+        (i->op >= OP_MACH && i->op <= OP_MACL && i->op != OP_SRND))
+      while (type_float(o->type)) o->type = TYPES[any(COUNT(TYPES))];
+    if (i->op >= OP_FRC && i->op <= OP_RNDZ)
+      while (!type_float(o->type)) o->type = TYPES[any(COUNT(TYPES))];
+    if (i->op == OP_BFI2) o->type = D;
+    if (i->op == OP_DP4A) o->type = any(2) ? D : UD;
+    if ((i->op == OP_MACH || i->op == OP_MACL || i->op == OP_ADDC || i->op == OP_SUBB) && any(4)) o->type = any(2) && i->op < OP_ADDC ? D : UD;
+    const u32 size = type_size(o->type);
+    o->file = GRF;
+    o->nr = (u8)(8 + any(8) * 2);
+    o->sub = (u8)(any(2) ? 0 : any(64) / size * size);
+    if (k == 0) {
+      o->nr = (u8)to;
+      o->hstride = (u8)(any(3) ? 1 : 1u << any(3));
+      if (any(8) == 0) o->file = ARF, o->nr = A_NULL << 4, o->sub = 0;
+      else if (any(8) == 0) o->file = ARF, o->nr = (u8)(A_ACC << 4 | any(4) * 2);
+      continue;
+    }
+    o->negate = any(6) == 0;
+    o->abs = any(8) == 0;
+    if (any(6) == 0 && k != 2) {
+      o->file = IMM;
+      o->negate = o->abs = false;
+      if (any(4) == 0 && sources < 3) o->type = (u8)(type_float(o->type) ? VF : any(2) ? V : UV);
+      o->imm = number(o->type);
+      if (size == 2) o->imm = (o->imm & 0xffff) * 0x10001;
+      if (size == 8 && sources == 1) o->imm |= (u64)number(F) << 32;
+      continue;
+    }
+    // (Of an accumulator only integers can be told here: what's none is another there.)
+    if (any(10) == 0 && !type_float(o->type)) o->file = ARF, o->nr = (u8)(A_ACC << 4 | any(4) * 2);
+    const u32 how = any(4);
+    if (how == 0 || i->lanes == 1) o->vstride = 0, o->width = 1, o->hstride = 0;
+    else if (how == 1) {
+      const u8 rows[][3] = {{8, 8, 1}, {1, 4, 0}, {4, 2, 2}, {2, 2, 1}, {16, 8, 2}, {4, 4, 1}, {0, 4, 1}, {8, 4, 2}};
+      const u32 r = any(COUNT(rows));
+      o->vstride = rows[r][0], o->width = rows[r][1], o->hstride = rows[r][2];
+    } else o->vstride = (u8)(any(3) ? 1 : 1u << any(4)), o->width = 1, o->hstride = 0;
+  }
+  if (sources == 3 && i->dst.sub + (i->lanes - 1u) * i->dst.hstride * type_size(i->dst.type) >= 128) return false;
+  // (Nobody mixes doubles with other floats when there are three sources: nothing's known of that.)
+  for (u32 k = 1; k <= sources && sources == 3; k++)
+    if ((all[k]->type == DF) != (i->dst.type == DF)) return false;
+  // (The condition would go by what's cut off of it, too.)
+  if (i->op == OP_FRC) i->cond = C_NONE;
+  // (An accumulator of floats would have what's none in it.)
+  if (i->dst.file == ARF && i->dst.nr >> 4 == A_ACC && type_float(i->dst.type)) return false;
+  return eu_refuses(i, 256) == NULL;
+}
+/** As it's read again: with what three sources can't say left out. */
+static bool add(struct shader *x, const struct inst *i) {
+  struct inst read;
+  eu_encode(i, x->code + x->n);
+  if (eu_decode(x->code + x->n, &read) != NULL || eu_refuses(&read, x->grfs) != NULL || read.op != i->op || read.lanes != i->lanes ||
+      read.dst.nr != i->dst.nr || read.dst.type != i->dst.type) {
+    memset(x->code + x->n, 0, 16);
+    return false;
+  }
+  x->list[x->steps++] = read;
+  x->n += 4;
+  return true;
+}
+static struct inst move(u32 type, u32 to_file, u32 to, u32 from, u32 lanes) {
+  struct inst i = {.op = OP_MOV, .form = FORM_ONE, .bytes = 16, .sources = 1, .lanes = (u8)lanes, .no_mask = true};
+  i.dst = (struct operand){.file = (u8)to_file, .nr = (u8)to, .type = (u8)type, .hstride = 1};
+  i.src[0] = (struct operand){.file = GRF, .nr = (u8)from, .type = (u8)type, .vstride = 1, .width = 1};
+  if (lanes == 1) i.src[0].vstride = 0;
+  return i;
+}
+/** Flags and accumulators begin with something. */
+static void begin(struct shader *x) {
+  struct inst i = move(UD, ARF, A_FLAG << 4, 4, 1);
+  for (u32 f = 0; f < 4; f++) {
+    i.dst.nr = (u8)(A_FLAG << 4 | f);
+    i.src[0].sub = (u8)(f * 4);
+    add(x, &i);
+  }
+  for (u32 a = 0; a < 8; a++) {
+    i = move(UD, ARF, A_ACC << 4 | a, 40 + a, 16);
+    add(x, &i);
+  }
+}
+/** And end as registers that can be compared. */
+static void end(struct shader *x) {
+  for (u32 f = 0; f < 4; f++) {
+    struct inst i = move(UD, GRF, 5, A_FLAG << 4 | f, 1);
+    i.src[0].file = ARF;
+    i.dst.sub = (u8)(f * 4);
+    add(x, &i);
+  }
+  for (u32 a = 0; a < 8; a++) {
+    struct inst i = move(UD, GRF, 40 + a, A_ACC << 4 | a, 16);
+    i.src[0].file = ARF;
+    add(x, &i);
+  }
+}
+
+static u32 done_of[128], refused_n;
+static u32 furthest[16][THREADS];
+static void instructions(struct card *c, u32 many, bool functions) {
+  static struct shader x;
+  const struct gpu_can *const can = gpu_device_can(device);
+  char name[80];
+  for (u32 n = 0; n < many; n++) {
+    memset(&x, 0, sizeof x);
+    x.grfs = 256;
+    x.lanes = 32;
+    x.cr0 = any(3) == 0 && can->keeps32 ? CR_KEEP_F | CR_KEEP_DF | CR_KEEP_HF : any(2) ? CR_KEEP_HF : 0;
+    if (any(8) == 0 && can->to_zero32) x.cr0 |= 3 << CR_ROUND;
+    begin(&x);
+    for (u32 to = 48; to < 254 && to < 48 + 2 * length; to += 2) {
+      struct inst i;
+      do {
+        while (!make(&i, to, functions)) {}
+      } while (!add(&x, &i));
+    }
+    end(&x);
+    // Registers of all sorts.
+    for (u32 t = 0; t < THREADS; t++) {
+      memset(&before[t], 0, sizeof before[t]);
+      before[t].lanes = t % 4 == 0 ? ONES : t % 4 == 1 ? 0xffff : bits32() | 1;
+      for (u32 at = 0; at < 128 * 16; at++) ((u32 *)before[t].grf)[at] = number(x.list[any(x.steps)].src[0].type);
+    }
+    snprintf(name, sizeof name, "%s%u", functions ? "functions" : "instructions", n);
+    if (!run_there(&x, name, true)) {
+      check(false, "%s can't be: %s", name, made.why);
+      continue;
+    }
+    run_here(c, &x, x.steps);
+    // Of what's wrong the first instruction is told: others may have gone by the flags it set.
+    u32 wrong = 0, worst = ONES;
+    static char told[400];
+    for (u32 t = 0; t < THREADS; t++) {
+      const u32 how = ((u32 *)((u8 *)back.map + HOWS))[t];
+      const struct gpu_left *const left = &((struct gpu_left *)(void *)((u8 *)back.map + LEFTS))[t];
+      if (how != GPU_STOPPED || left->ip != x.n * 4) {
+        // It stopped at one that can't be had there: that's to be seen by itself.
+        if (t == 0) refused_n++;
+        check(how == GPU_STOPPED && left->why == GPU_BY_CODE, "%s: thread %u ended as %u, at byte %x, for %u", name, t, how, left->ip, left->why);
+        if (how != GPU_STOPPED) break;
+      }
+      const u32 stopped = left->ip / 16;
+      if (t == 0)
+        for (u32 k = 0; k < stopped; k++) done_of[x.list[k].op]++;
+      if (left->ip != x.n * 4) {
+        char text[200];
+        eu_text(&x.list[stopped], text, sizeof text);
+        if (t == 0 && loud) printf("%s: it stops at %s\n", name, text);
+        break;
+      }
+      const u8 *const want = cpu[t].grf[0], *got = NULL;
+      for (u32 at = 0; at < 256 * 64; at += 4) {
+        u32 a, b;
+        if (at % 64 == 0) got = came_back(t, at / 64);
+        if (got == NULL) continue;
+        memcpy(&a, want + at, 4);
+        memcpy(&b, got + at % 64, 4);
+        if (a == b) continue;
+        const u32 r = at / 64, k = r >= 48 ? 12 + (r - 48) / 2 : 0;
+        const struct inst *const i = &x.list[k];
+        if (r >= 48 && same_numbers(i->dst.type, a, b)) continue;
+        // (The card itself cuts off what frc's result has too much; eu_slow.c rounds it. The device may be that card.)
+        if (r >= 48 && i->op == OP_FRC && (i->dst.type == DF || (i->dst.type == F && a == b + 1))) continue;
+        if (r >= 48 && i->dst.type == DF) {
+          u64 p, q;
+          memcpy(&p, want + (at & ~7u), 8);
+          memcpy(&q, got + at % 64 / 8 * 8, 8);
+          if ((p & ~(1ull << 63)) > 0x7ffull << 52 && (q & ~(1ull << 63)) > 0x7ffull << 52) continue;
+        }
+        if (functions && r >= 48 && i->dst.type == F && i->cond == C_NONE) {
+          const u32 far = apart(a, b);
+          u32 *const f = &furthest[i->function][0];
+          if (far > f[0]) f[0] = far, f[1] = a, f[2] = b;
+          continue;
+        }
+        if (functions) continue;
+        wrong++;
+        if (k >= worst) continue;
+        worst = k;
+        char text[200];
+        eu_text(i, text, sizeof text);
+        int used = snprintf(told, sizeof told, "thread %u, cr0 %x: r%u.%u (byte) has %08x, not %08x: %s", t, x.cr0, r, at % 64, b, a, r >= 48 ? text : "(flags or accumulators)");
+        for (u32 q = 0; q < i->sources && r >= 48; q++) {
+          const u32 lane = (at - (i->dst.nr * 64u + i->dst.sub)) / (i->dst.hstride * type_size(i->dst.type));
+          const i32 p = i->src[q].file == IMM ? -1 : eu_lane(&before[t], i, &i->src[q], true, lane);
+          if (p >= 0 && p < 128 * 64) used += snprintf(told + used, sizeof told - (size_t)used, "; source %u: %08x %08x", q, *(u32 *)(void *)(before[t].grf[0] + (p & ~3)), *(u32 *)(void *)(before[t].grf[0] + (p & ~3) + 4));
+        }
+      }
+    }
+    check(wrong == 0, "%s: %s", name, told);
+  }
+}
+
+// ------------------------------------------------------------ whole programs
+
+/** While one's written: places that are named before they're known. */
+enum { LABELS = 256 };
+struct writer {
+  struct shader *x;
+  u32 at[LABELS], labels;
+  struct {
+    u32 step, jip, uip;
+  } jumps[256];
+  u32 jumps_n;
+  /** The place the lanes that don't go on wait at next: of the innermost if or loop. Of the innermost loop: its end. */
+  u32 inner, loop_end, end;
+  u32 depth;
+};
+static u32 label(struct writer *w) { return w->labels++; }
+static void here(struct writer *w, u32 l) { w->at[l] = w->x->n * 4; }
+static struct inst with_lanes(u32 op, u32 lanes) {
+  struct inst i = {.op = (u8)op, .bytes = 16, .lanes = (u8)lanes};
+  u32 sources;
+  i.form = (u8)eu_form(op, &sources);
+  i.sources = (u8)sources;
+  return i;
+}
+static struct operand grf(u32 type, u32 nr) { return (struct operand){.file = GRF, .type = (u8)type, .nr = (u8)nr, .vstride = 1, .width = 1, .hstride = 0}; }
+static struct operand constant(u32 type, u32 v) { return (struct operand){.file = IMM, .type = (u8)type, .imm = v}; }
+static struct operand to_grf(u32 type, u32 nr) { return (struct operand){.file = GRF, .type = (u8)type, .nr = (u8)nr, .hstride = 1}; }
+static struct operand nowhere(u32 type) { return (struct operand){.file = ARF, .type = (u8)type, .nr = A_NULL << 4, .hstride = 1}; }
+static void put(struct writer *w, struct inst i) {
+  if (w->x->steps < COUNT(w->x->list) && w->x->n + 4 <= COUNT(w->x->code) && !add(w->x, &i)) {
+    char text[200];
+    eu_text(&i, text, sizeof text);
+    bug("the test makes something the hardware doesn't do: %s: %s", text, eu_refuses(&i, w->x->grfs));
+  }
+}
+static void jump(struct writer *w, u32 op, u32 flag, u32 jip, u32 uip) {
+  struct inst i = with_lanes(op, op == OP_JMPI ? 1 : w->x->lanes);
+  if (flag < 8) i.predicate = P_NORMAL, i.flag = (u8)flag, i.inverse = any(2);
+  i.src[0].file = IMM;
+  if (op == OP_JMPI) i.no_mask = true;
+  if (op == OP_GOTO) i.branch_control = any(3) == 0;
+  if (w->jumps_n == COUNT(w->jumps)) return;
+  w->jumps[w->jumps_n].step = w->x->steps;
+  w->jumps[w->jumps_n].jip = jip;
+  w->jumps[w->jumps_n++].uip = uip;
+  put(w, i);
+}
+static void patch(struct writer *w) {
+  for (u32 k = 0; k < w->jumps_n; k++) {
+    struct inst *const i = &w->x->list[w->jumps[k].step];
+    const u32 at = w->jumps[k].step * 16;
+    i->jip = (i32)(w->at[w->jumps[k].jip] - at);
+    i->uip = (i32)(w->at[w->jumps[k].uip] - at);
+    eu_encode(i, w->x->code + w->jumps[k].step * 4);
+  }
+}
+/** Registers a program computes with: r8 to r15, that begin as they're given; loops count in r16 on. */
+static u32 some_register(void) { return 8 + any(8); }
+static void compare(struct writer *w, u32 flag) {
+  struct inst i = with_lanes(OP_CMP, w->x->lanes);
+  i.cond = (u8)(1 + any(6));
+  i.flag = (u8)flag;
+  i.dst = nowhere(D);
+  i.src[0] = grf(D, some_register());
+  i.src[1] = any(2) ? grf(D, some_register()) : constant(D, any(3) ? any(8) : bits32());
+  put(w, i);
+}
+static u32 some_flag(const struct writer *w) { return w->x->lanes == 32 ? any(4) * 2 : any(8); }
+static void compute(struct writer *w) {
+  static const u8 OPS[] = {OP_ADD, OP_ADD, OP_ADD, OP_XOR, OP_AND, OP_OR, OP_MOV, OP_SEL, OP_SHL, OP_SHR, OP_MAD, OP_AVG, OP_ADDC, OP_CMP};
+  struct inst i = with_lanes(OPS[any(COUNT(OPS))], any(4) == 0 ? 1 : any(5) == 0 ? 8 : w->x->lanes);
+  if (i.lanes == 8 && any(2)) i.first = 8;
+  i.no_mask = i.lanes == 1 || any(5) == 0;
+  i.dst = to_grf(D, some_register());
+  if (i.lanes == 1) i.dst.sub = (u8)(any(16) * 4);
+  for (u32 k = 0; k < i.sources; k++) {
+    i.src[k] = any(5) == 0 && k == 1 && i.sources == 2 ? constant(D, bits32()) : grf(D, some_register());
+    if (i.lanes == 1 || any(6) == 0)
+      if (i.src[k].file == GRF) i.src[k].vstride = 0, i.src[k].sub = (u8)(any(16) * 4);
+  }
+  if (i.op == OP_MAD) i.src[2].type = W;
+  if (i.op == OP_ADDC) i.dst.type = i.src[0].type = i.src[1].type = UD;
+  i.flag = (u8)(i.first ? any(4) * 2 : some_flag(w));
+  i.inverse = any(2);
+  if (i.op == OP_SEL) i.predicate = P_NORMAL;
+  else if (any(4) == 0) i.predicate = (u8)(1 + any(3));
+  if (i.op == OP_CMP || (i.op != OP_SEL && i.op != OP_ADDC && any(6) == 0)) i.cond = (u8)(1 + any(6));
+  put(w, i);
+}
+/** A program goes on with nothing new after so many. */
+static u32 most_steps = 60;
+static void statements(struct writer *w, u32 many);
+static void statement(struct writer *w) {
+  const u32 how = any(w->depth < 4 ? 14 : 8), inner = w->inner, loop_end = w->loop_end;
+  if (w->x->steps > most_steps) return;
+  if (how < 5) compute(w);
+  else if (how < 7 && w->loop_end != ONES) {
+    const u32 f = some_flag(w);
+    compare(w, f);
+    if (any(2)) jump(w, OP_BREAK, f, w->inner, w->loop_end);
+    else jump(w, OP_CONT, f, w->inner, w->loop_end);
+  } else if (how == 7) {
+    // All of them go, or none.
+    const u32 over = label(w);
+    jump(w, OP_JMPI, any(4) * 2, over, over);
+    compute(w);
+    compute(w);
+    here(w, over);
+  } else if (how < 11) {
+    const u32 f = some_flag(w), other = label(w), fi = label(w), behind = label(w);
+    const bool both = any(2);
+    compare(w, f);
+    jump(w, OP_IF, f, both ? other : fi, fi);
+    w->depth++;
+    w->inner = both ? other : fi;
+    statements(w, 1 + any(4));
+    if (both) {
+      jump(w, OP_ELSE, 8, fi, fi);
+      here(w, other);
+      w->inner = fi;
+      statements(w, 1 + any(4));
+    }
+    here(w, fi);
+    jump(w, OP_ENDIF, 8, behind, behind);
+    here(w, behind);
+    w->depth--;
+    w->inner = inner;
+  } else if (how == 11) {
+    const u32 f = some_flag(w), to = label(w), behind = label(w);
+    compare(w, f);
+    jump(w, OP_GOTO, f, to, to);
+    statements(w, 1 + any(3));
+    here(w, to);
+    jump(w, OP_JOIN, 8, behind, behind);
+    here(w, behind);
+  } else {
+    const u32 f = some_flag(w), from = label(w), end = label(w), counter = 16 + w->depth;
+    struct inst i = with_lanes(OP_MOV, w->x->lanes);
+    i.dst = to_grf(D, counter);
+    i.src[0] = constant(D, 0);
+    put(w, i);
+    here(w, from);
+    w->inner = w->loop_end = end;
+    w->depth++;
+    i = with_lanes(OP_ADD, w->x->lanes);
+    i.dst = to_grf(D, counter);
+    i.src[0] = grf(D, counter);
+    i.src[1] = constant(D, 1);
+    put(w, i);
+    statements(w, 1 + any(4));
+    here(w, end);
+    // (Who breaks or goes on comes here first: what's done here is done by those who go on. The end's own flag is by the counter.)
+    const u32 test = label(w);
+    here(w, test);
+    jump(w, OP_WHILE, f, from, from);
+    // Each lane goes round as often as its own number says, at the most.
+    struct inst c = with_lanes(OP_CMP, w->x->lanes);
+    c.cond = C_L;
+    c.flag = (u8)f;
+    c.dst = nowhere(D);
+    c.src[0] = grf(D, counter);
+    c.src[1] = grf(D, 6);
+    // (Before the last thing in the loop.)
+    struct inst last = w->x->list[w->x->steps - 1];
+    last.inverse = false;
+    w->x->steps--;
+    w->x->n -= 4;
+    w->jumps_n--;
+    memset(w->x->code + w->x->n, 0, 16);
+    here(w, end);
+    put(w, c);
+    w->jumps[w->jumps_n].step = w->x->steps;
+    w->jumps[w->jumps_n].jip = w->jumps[w->jumps_n].uip = from;
+    w->jumps_n++;
+    put(w, last);
+    w->depth--;
+    w->inner = inner;
+    w->loop_end = loop_end;
+  }
+}
+static void statements(struct writer *w, u32 many) {
+  for (u32 k = 0; k < many; k++) statement(w);
+}
+
+/** What a thread sent to somebody who isn't there: that's what's compared of it. */
+static struct sent_to {
+  u32 lanes, bytes, times;
+  u8 of[46 * 64];
+} sent[2][THREADS];
+static u32 side;
+static bool gets(struct card *c, struct thread *t, const struct message *m) {
+  struct sent_to *const s = &sent[side][t->number % THREADS];
+  if (m->sfid == TO_GATEWAY) return true;
+  s->lanes = m->lanes;
+  s->bytes = 0;
+  s->times++;
+  for (u32 k = 0; k < 2; k++)
+    for (u32 n = 0; n < m->from_grfs[k]; n++) memcpy(s->of + s->bytes, m->from[k] + 64 * n, 64), s->bytes += 64;
+  if (m->to != NULL) memset(m->to, 0, m->to_grfs * 64);
+  return true;
+}
+static void send_it(struct shader *x, u32 from, u32 many, u32 more_from, u32 more, bool ends) {
+  struct inst i = with_lanes(OP_SEND, ends ? 8 : x->lanes);
+  i.function = ends ? TO_GATEWAY : TO_SAMPLER;
+  i.ends = i.no_mask = ends;
+  i.descriptor = ends ? 0x02000010 : many << 25;
+  i.dst = nowhere(UD);
+  i.src[0] = (struct operand){.file = GRF, .nr = (u8)from, .type = UD};
+  i.src[1] = more == 0 ? nowhere(UD) : (struct operand){.file = GRF, .nr = (u8)more_from, .type = UD};
+  i.second_length = (u8)more;
+  if (!add(x, &i)) bug("the test's last message isn't one");
+}
+/** Has eu.c go on with a thread to its end; false: that's too far off. */
+static bool goes_on(struct card *c, struct thread *p, u32 number_of_it) {
+  p->job = &job;
+  p->kind = "shader";
+  p->instructions = p->instruction_base = CODE;
+  p->number = number_of_it;
+  p->sampler = p->typed = p->pixel = p->urb = p->gateway = p->rays = gets;
+  enum ran r = RUNS;
+  for (u64 end = p->ran + 60000; r == RUNS && p->ran < end;) r = eu_run(c, p, 4096);
+  return r != RUNS;
+}
+static u32 stopped_for[8], ended_there;
+/** The threads of a program: on the device, whose rest the CPU does; and all on the CPU. What they send has to be the same. */
+static void whole(struct card *c, const struct shader *x, const char *name) {
+  if (!run_there(x, name, false)) {
+    check(false, "%s can't be: %s", name, made.why);
+    return;
+  }
+  memset(sent, 0, sizeof sent);
+  bring_code(c, x);
+  for (u32 t = 0; t < THREADS; t++) {
+    struct thread *const p = &cpu[t];
+    *p = before[t];
+    eu_begin(p);
+    p->grfs = x->grfs;
+    p->cr0 = x->cr0;
+    side = 0;
+    if (!goes_on(c, p, t)) continue;
+    // And what's left of it by the device.
+    const u32 how = ((u32 *)((u8 *)back.map + HOWS))[t];
+    const struct gpu_left *const left = &((struct gpu_left *)(void *)((u8 *)back.map + LEFTS))[t];
+    if (how == GPU_ENDED) {
+      ended_there++;
+      check(sent[0][t].times == 0, "%s: thread %u ended on the device, and it should have sent something", name, t);
+      continue;
+    }
+    check(how == GPU_STOPPED, "%s: thread %u ended as %u", name, t, how);
+    if (how != GPU_STOPPED) return;
+    stopped_for[left->why & 7]++;
+    *p = before[t];
+    eu_begin(p);
+    p->grfs = x->grfs;
+    p->cr0 = x->cr0;
+    p->number = t;
+    memset(p->grf, 0xee, sizeof p->grf);
+    p->job = &job;
+    p->instructions = p->instruction_base = CODE;
+    // (It begins, and does nothing yet.)
+    eu_run(c, p, 0);
+    p->ip = left->ip;
+    p->left = left->left;
+    p->cr0 = left->unused[0];
+    memcpy(p->arf + CONTROL, &p->cr0, 4);
+    memcpy(p->at, left->at, sizeof p->at);
+    memcpy(p->arf + FLAGS, left->flags, 16);
+    memcpy(p->arf + ADDRESS, left->address_register, 32);
+    for (u32 r = 0; r < GRFS; r++)
+      if (came_back(t, r) != NULL) memcpy(p->grf[r], came_back(t, r), 64);
+    side = 1;
+    const u32 ip = left->ip;
+    check(goes_on(c, p, t), "%s: thread %u, which stopped at byte %x (%u), doesn't end on the CPU", name, t, ip, left->why);
+    const struct sent_to *const a = &sent[0][t], *const b = &sent[1][t];
+    if (a->times == b->times && a->lanes == b->lanes && memcmp(a->of, b->of, a->bytes) == 0) continue;
+    u32 at = 0;
+    while (at < a->bytes && a->of[at] == b->of[at]) at++;
+    check(false, "%s: thread %u of lanes %08x stopped at byte %x (%u): it sent %u times (not %u) for lanes %x (%x), and byte %u of that is %02x, not %02x", name, t,
+          before[t].lanes, ip, left->why, b->times, a->times, b->lanes, a->lanes, at, b->of[at], a->of[at]);
+    if (loud) {
+      printf("lanes are at");
+      for (u32 k = 0; k < x->lanes; k++) printf(" %x", left->at[k]);
+      printf(", left %x; the way it went on the CPU:\n", left->left);
+      *p = before[t];
+      eu_begin(p);
+      p->grfs = x->grfs;
+      p->job = &job;
+      p->instructions = p->instruction_base = CODE;
+      p->sampler = p->gateway = gets;
+      for (u32 k = 0; k < 80 && eu_run(c, p, 1) == RUNS; k++) {
+        u32 here_now = 0;
+        for (u32 n = 0; n < x->lanes; n++) here_now |= (u32)(p->at[n] == p->ip) << n;
+        printf("%x:%x ", p->ip, here_now & p->lanes & ~p->left);
+      }
+      putchar('\n');
+    }
+    for (u32 k = 0; k < x->steps && loud; k++) {
+      char text[200];
+      eu_text(&x->list[k], text, sizeof text);
+      printf("%4x %s\n", k * 16, text);
+    }
+    return;
+  }
+}
+/** Which of them alone is done; and whether what's wrong with it is made smaller: whatever of it doesn't matter becomes nop. */
+static u32 only_one = ONES;
+static bool smaller;
+static void make_smaller(struct card *c, struct shader *x, const char *name) {
+  const bool told = loud;
+  loud = false;
+  for (u32 k = 0; k + 2 < x->steps; k++) {
+    const struct inst was = x->list[k];
+    x->list[k] = (struct inst){.op = OP_NOP, .form = FORM_NOP, .bytes = 16, .lanes = 1};
+    eu_encode(&x->list[k], x->code + 4 * k);
+    const int before_it = failures;
+    failures = 100;
+    whole(c, x, name);
+    if (failures == 100) {
+      x->list[k] = was;
+      eu_encode(&was, x->code + 4 * k);
+    }
+    failures = before_it;
+  }
+  loud = told;
+  whole(c, x, name);
+}
+static void programs(struct card *c, u32 many, bool wild) {
+  static struct shader x;
+  char name[80];
+  for (u32 n = 0; n < many; n++) {
+    memset(&x, 0, sizeof x);
+    x.grfs = 128;
+    x.lanes = 16;
+    x.cr0 = 0;
+    struct writer w = {.x = &x, .loop_end = ONES};
+    w.inner = w.end = label(&w);
+    for (u32 f = 0; f < 4; f++) {
+      struct inst i = move(UD, ARF, A_FLAG << 4 | f, 4, 1);
+      i.src[0].sub = (u8)(f * 4);
+      put(&w, i);
+    }
+    if (!wild) statements(&w, 3 + any(8));
+    else {
+      static const u8 JUMPS[] = {OP_IF, OP_ELSE, OP_ENDIF, OP_WHILE, OP_BREAK, OP_CONT, OP_HALT, OP_GOTO, OP_JOIN, OP_JMPI, OP_BRC, OP_BRD};
+      const u32 length_of_it = 10 + any(30);
+      u32 places[64];
+      for (u32 k = 0; k < length_of_it; k++) places[k] = label(&w);
+      for (u32 k = 0; k < length_of_it; k++) {
+        here(&w, places[k]);
+        // (Backwards only now and then: most of those never end.)
+        const u32 ahead = k + 1 + any(length_of_it - k), a = any(6) == 0 ? any(length_of_it) : ahead, further = a + any(length_of_it - (a < length_of_it ? a : 0) + 1);
+        const u32 to = a >= length_of_it ? w.end : places[a], uip = further >= length_of_it ? w.end : places[further];
+        if (any(3) == 0) jump(&w, JUMPS[any(COUNT(JUMPS))], any(4) ? some_flag(&w) : 8, to, uip);
+        else compute(&w);
+      }
+    }
+    here(&w, w.end);
+    send_it(&x, 8, 8, 16, 8, false);
+    send_it(&x, 0, 1, 0, 0, true);
+    patch(&w);
+    for (u32 t = 0; t < THREADS; t++) {
+      memset(&before[t], 0, sizeof before[t]);
+      before[t].lanes = t % 4 == 0 ? 0xffff : bits32() & 0xffff;
+      if (before[t].lanes == 0) before[t].lanes = 1;
+      for (u32 at = 0; at < 128 * 16; at++) ((u32 *)before[t].grf)[at] = at / 16 == 6 ? any(6) : any(2) ? any(8) : number(D);
+    }
+    snprintf(name, sizeof name, "%s%u", wild ? "wild" : "program", n);
+    const int failed = failures;
+    if (only_one == ONES || only_one == n) whole(c, &x, name);
+    if (smaller && failures != failed) make_smaller(c, &x, name);
+  }
+}
+
+int main(int argc, char **args) {
+  static struct card card;
+  u32 many = 6;
+  const char *name = "llvmpipe", *only = NULL;
+  for (int k = 1; k < argc; k++) {
+    if (strcmp(args[k], "-d") == 0 && k + 1 < argc) name = args[++k];
+    else if (strcmp(args[k], "-n") == 0 && k + 1 < argc) many = (u32)atol(args[++k]);
+    else if (strcmp(args[k], "-w") == 0 && k + 1 < argc) write_to = args[++k];
+    else if (strcmp(args[k], "-k") == 0 && k + 1 < argc) length = (u32)atol(args[++k]);
+    else if (strcmp(args[k], "-o") == 0 && k + 1 < argc) only_one = (u32)atol(args[++k]);
+    else if (strcmp(args[k], "-m") == 0) smaller = true;
+    else if (strcmp(args[k], "-v") == 0) validate = true;
+    else if (strcmp(args[k], "-l") == 0) loud = true;
+    else only = args[k];
+  }
+  if (getenv("EU_SEED") != NULL) seed = (u64)atol(getenv("EU_SEED")) + 1;
+  char why[200];
+  device = gpu_device_open(name, why, sizeof why);
+  if (device == NULL) {
+    printf("gpu_code: nothing's tried, as there's no device %s: %s\n", name, why);
+    return 0;
+  }
+  if (!gpu_buffer_new(device, &near, 4 * MIB, GPU_FAR) || !gpu_buffer_new(device, &back, 4 * MIB, GPU_FAR)) bug("no memory of the device's");
+  regions[regions_n++] = (struct region){CODE, 16 * PAGE, aligned_alloc(PAGE, 16 * PAGE)};
+  eu_new(&card);
+  if (only == NULL || strcmp(only, "instructions") == 0) instructions(&card, many, false);
+  if (only == NULL || strcmp(only, "functions") == 0) instructions(&card, only == NULL ? 1 : many, true);
+  if (only == NULL || strcmp(only, "programs") == 0) programs(&card, many, false);
+  if (only == NULL || strcmp(only, "wild") == 0) programs(&card, many, true);
+  u32 kinds = 0, done = 0;
+  for (u32 n = 0; n < COUNT(done_of); n++) kinds += done_of[n] != 0, done += done_of[n];
+  static const char *const NAMES[16] = {[M_INV] = "inv", [M_LOG] = "log", [M_EXP] = "exp", [M_SQRT] = "sqrt", [M_RSQ] = "rsq", [M_SIN] = "sin", [M_COS] = "cos"};
+  for (u32 f = 0; f < 16; f++)
+    if (NAMES[f] != NULL && furthest[f][0] != 0) printf("%s is at most %u units in the last place off (%08x, not %08x)\n", NAMES[f], furthest[f][0], furthest[f][2], furthest[f][1]);
+  printf("gpu_code: of threads of whole programs %u ended there, %u stopped by code, %u for a page, %u as it took long, %u for something odd\n", ended_there, stopped_for[0],
+         stopped_for[1], stopped_for[2], stopped_for[3]);
+  printf("gpu_code: %s: %u instructions of %u kinds, %u programs that stopped early; %.1f s for %.1f million words of SPIR-V, %.2f ms on the device\n",
+         gpu_device_name(device), done, kinds, refused_n, compiling, (double)words_made * 1e-6, (double)gpu_time * 1e-6);
+  gpu_buffer_free(device, &near);
+  gpu_buffer_free(device, &back);
+  gpu_device_close(device);
+  printf("gpu_code: %d checks, %d failed\n", checks, failures);
+  return failures != 0;
+}
