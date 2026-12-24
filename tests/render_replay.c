@@ -7,7 +7,7 @@
 //   render_replay FILE...       draws them, and compares memory with what they say it is then
 //   render_replay -m FILE       draws it with mistakes in it, and looks whether they're told
 //   render_replay -t HOW FILE   draws it again and again, and says how long that takes (speed.sh); HOW is as --shaders has it
-//   render_replay -w FILE       draws it, and writes into the file what memory is then, but for what's never the same (the time)
+//   render_replay -w FILE       draws it, and writes into the file what memory is then, but for pages that aren't the same each time
 //
 // A file is, in words of 64 bits: "B580draw", the batch's address, how many
 // pieces there are, and for each its address, its size (whole pages), and
@@ -168,7 +168,7 @@ static bool compare(FILE *f, const char *name, struct off *o) {
       const int right = getc_unlocked(f), off = right - is[k];
       o->off += off != 0;
       if ((off > 1 || off < -1) && wrong++ >= all / 1000 + 10 && wrong < all / 1000 + 14)
-        printf("%s: the byte at %llx is %02x, not %02x\n", name, (unsigned long long)(there[i][0] + k), is[k], right);
+        fprintf(stderr, "%s: the byte at %llx is %02x, not %02x\n", name, (unsigned long long)(there[i][0] + k), is[k], right);
     }
   }
   free(there);
@@ -176,7 +176,7 @@ static bool compare(FILE *f, const char *name, struct off *o) {
   o->far = wrong;
   // (When it was drawn is in there, too.)
   const bool good = wrong * 1000 <= all;
-  if (!good) printf("%s: %llu bytes, of which %llu are something else\n", name, (unsigned long long)all, (unsigned long long)wrong);
+  if (!good) fprintf(stderr, "%s: %llu bytes, of which %llu are something else\n", name, (unsigned long long)all, (unsigned long long)wrong);
   return good;
 }
 
@@ -249,39 +249,44 @@ static int times(const char *name, int counter) {
   return good ? 0 : 1;
 }
 
-/** Writes at the end of a file what memory is afterwards, as far as it was written, and is the same a second time. */
+/**
+ * Writes at the end of a file what memory is afterwards, as far as it was written. Pages that aren't the same each time are left out: those with the
+ * time it was drawn at, and shaders' scratch memory, which goes by which of the card's threads one had.
+ */
 static int write_after(const char *name) {
   FILE *f = fopen(name, "r+b");
   if (f == NULL) return fprintf(stderr, "there's no %s\n", name), 2;
   u64 batch;
   const u32 space = load(f, name, &batch);
   const long end = ftell(f);
-  u8 **was = copies();
-  if (!draw(space, batch, false)) return 1;
-  u8 **then = copies();
-  put_back(was);
-  usleep(2000);
-  if (!draw(space, batch, false)) return 1;
-  // Pages that were written, without words that aren't the same.
-  u64 n = 0, size = 0;
-  static u64 there[1 << 20][2];
-  static const u8 *bytes[1 << 20];
+  u8 **was = copies(), **then = NULL;
+  u8 **differs = calloc(pieces_n, sizeof *differs);
+  for (u64 i = 0; i < pieces_n; i++) differs[i] = calloc(piece[i].size / PAGE + 1, 1);
+  for (int turn = 0; turn < 8; turn++) {
+    c->o.shaders = turn % 2 ? SHADERS_NONE : SHADERS_SOME;
+    if (turn > 0) put_back(was);
+    if (!draw(space, batch, false)) return 1;
+    if (turn == 0) then = copies();
+    for (u64 i = 0; i < pieces_n; i++)
+      for (u64 p = 0; then[i] != NULL && p < piece[i].size; p += PAGE)
+        differs[i][p / PAGE] |= memcmp(then[i] + p, vram(c, piece[i].at + p, PAGE, "the test"), PAGE) != 0;
+  }
+  // (A page after a page is one with it, as long as they're of one piece.)
+  u64 n = 0, size = 0, left_out = 0, of = 0;
+  static u64 there[1 << 16][2];
+  static const u8 *bytes[1 << 16];
   for (u64 i = 0; i < pieces_n; i++) {
-    if (then[i] == NULL) continue;
-    const u8 *again = vram(c, piece[i].at, piece[i].size, "the test");
-    for (u64 p = 0; p < piece[i].size; p += PAGE) {
-      const u64 many = piece[i].size - p < PAGE ? piece[i].size - p : PAGE;
-      if (memcmp(was[i] + p, then[i] + p, many) == 0 && memcmp(then[i] + p, again + p, many) == 0) continue;
-      for (u64 k = p; k < p + many; k += 8) {
-        if (memcmp(then[i] + k, again + k, 8) != 0) continue;
-        const u64 va = piece[i].va + k;
-        if (n > 0 && there[n - 1][0] + there[n - 1][1] == va) there[n - 1][1] += 8;
-        else {
-          if (n == COUNT(there)) bug("%s: there's too much of it", name);
-          there[n][0] = va, there[n][1] = 8, bytes[n++] = then[i] + k;
-        }
-        size += 8;
+    for (u64 p = 0; then[i] != NULL && p < piece[i].size; p += PAGE) {
+      left_out += differs[i][p / PAGE];
+      if (differs[i][p / PAGE] || memcmp(was[i] + p, then[i] + p, PAGE) == 0) continue;
+      size += PAGE;
+      if (n > 0 && of == i && there[n - 1][0] + there[n - 1][1] == piece[i].va + p) {
+        there[n - 1][1] += PAGE;
+        continue;
       }
+      if (n == COUNT(there)) bug("%s: there's too much of it", name);
+      of = i;
+      there[n][0] = piece[i].va + p, there[n][1] = PAGE, bytes[n++] = then[i] + p;
     }
   }
   fseek(f, end, SEEK_SET);
@@ -289,7 +294,8 @@ static int write_after(const char *name) {
   fwrite(&n, 8, 1, f);
   fwrite(there, 16, n, f);
   for (u64 i = 0; i < n; i++) fwrite(bytes[i], 1, there[i][1], f);
-  printf("%s: %llu bytes afterwards, in %llu pieces\n", name, (unsigned long long)size, (unsigned long long)n);
+  printf("%s: %llu KiB afterwards; %llu KiB aren't the same each time, and left out\n", name, (unsigned long long)size / 1024,
+         (unsigned long long)left_out * (PAGE / 1024));
   return fclose(f) == 0 ? 0 : 2;
 }
 
