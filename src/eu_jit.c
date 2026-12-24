@@ -77,7 +77,7 @@ struct building {
   u32 jumps_n;
   /** What's behind the code: ways that are seldom gone. */
   struct seldom {
-    enum { SPENT, STUCK_THERE, PARTED, NOT_ALL } what;
+    enum { SPENT, LEFT_THERE, STUCK_THERE, PARTED, NOT_ALL } what;
     u8 *from;
     u32 ip, undone;
     u16 place;
@@ -238,8 +238,6 @@ static bool look_for_places(struct building *b, struct program *p) {
     const struct inst *const i = &s->i;
     const u32 ip = b->root + slot * 8, next = ip + i->bytes, jip = ip + (u32)i->jip, uip = ip + (u32)i->uip;
     if (!i->no_mask && i->form != FORM_NOP && i->op != OP_SYNC && i->op != OP_JMPI) p->need |= (i->lanes == 32 ? ONES : BIT(i->lanes) - 1) << i->first;
-    // (Something that lies across another: nobody writes that.)
-    if (i->bytes == 16 && slot + 1 < SPAN && (b->at[slot + 1] != NULL || b->marks[slot + 1] != 0)) return false;
     if (stops(b, s, ip) || changes(s)) {
       // eu.c goes on from there, and may leave lanes that wait.
       const u32 ends[3] = {next, jip, uip};
@@ -273,6 +271,9 @@ static bool look_for_places(struct building *b, struct program *p) {
       break;
     }
   }
+  // A jump into the middle of an instruction: nobody writes that, and blocks count on each going on where the next begins.
+  for (u32 slot = 0; slot + 1 < SPAN; slot++)
+    if (b->at[slot] != NULL && b->at[slot]->i.bytes == 16 && (b->at[slot + 1] != NULL || b->marks[slot + 1] != 0)) return false;
   // (Lanes that wait are only met where a block begins; and what's long is cut, so that it needn't have much left to do.)
   b->places_n = 0;
   for (u32 slot = 0, since = 0; slot < SPAN; slot++) {
@@ -486,11 +487,13 @@ static void leave_at(struct jit *j, u32 ip) {
 /** What C does of an instruction. undone: how many of its block are behind it. */
 static void by_c(struct jit *j, const struct plan *p, u32 ip, u32 undone) {
   const struct inst *const i = &p->s->i;
+  // (Each block is there twice; and messages are always C's.)
+  j->counts.calls += j->all && p->what != P_SEND;
   jit_flush(j, false);
   if (p->what == P_SEND && i->ends && !j->all) {
     // Lanes that wait elsewhere never come here any more: that's eu.c's to say.
     gr(j, CMP, ACTIVE, G(total));
-    seldom(j, jcc(j, NOT_EQUAL), SPENT, ip, undone + 1, j->building->places);
+    seldom(j, jcc(j, NOT_EQUAL), LEFT_THERE, ip, undone + 1, j->building->places);
   }
   if (p->what == P_SPECIAL) {
     store_constant(j, T(ip), ip);
@@ -574,9 +577,12 @@ static bool block(struct jit *j, struct place *at, u32 grfs, bool some, bool hel
     u8 *const none = jcc(j, EQUAL);
     gr(j, OR, ACTIVE, host(RAX));
     store_constant(j, waits, 0);
+    aim(none, j->at);
+  }
+  if (some && at->entered) {
+    // All of them again, or it was entered where there's no way into the code for all.
     gr(j, CMP, ACTIVE, G(full));
     to_code(j, jcc(j, EQUAL), at, ALL_COUNTED);
-    aim(none, j->at);
   }
 
   ip = at->ip;
@@ -628,6 +634,11 @@ static void seldoms(struct jit *j) {
     aim(s.from, j->at);
     switch (s.what) {
     case SPENT:
+      gi(j, I_ADD, host(BUDGET), s.undone);
+      store_constant(j, G(spent), 1);
+      leave_at(j, s.ip);
+      break;
+    case LEFT_THERE:
       gi(j, I_ADD, host(BUDGET), s.undone);
       leave_at(j, s.ip);
       break;
@@ -693,15 +704,16 @@ enum built eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 roo
   memcpy(p->places, b->places, b->places_n * sizeof *p->places);
   for (u32 n = 0; n < p->places_n; n++) {
     const struct place *const at = &p->places[n];
-    if (!at->entered || at->n == 0) continue;
+    if (at->n == 0) continue;
+    // (Where the code for all goes on into a block it has registers in the host's: the other code has none, and does for all lanes, too.)
     struct landing *const l = eu_keep(sizeof *l);
-    *l = (struct landing){.program = p, .ip = at->ip, .n = at->n, .code = {at->code[ALL], at->code[SOME]}};
+    *l = (struct landing){.program = p, .ip = at->ip, .n = at->n, .code = {at->code[at->entered ? ALL : SOME], at->code[SOME]}};
     at->s->landing = l;
   }
-  j->programs++;
-  j->instructions += many;
-  j->bytes += (u64)(j->at - code);
-  j->ns += clock_ns() - began;
+  j->counts.programs++;
+  j->counts.instructions += many;
+  j->counts.bytes += (u64)(j->at - code);
+  j->counts.ns += clock_ns() - began;
   return BUILT;
 }
 
@@ -747,9 +759,12 @@ bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct la
   g->run = w->run;
   g->program = p;
   g->ran = RUNS;
+  g->spent = 0;
   j->enter(t, g, l->code[g->active == g->full ? ALL : SOME]);
   *ran = g->ran;
+  w->spent = g->spent;
   t->ran += (u64)(budget - g->budget);
+  j->counts.done += (u64)(budget - g->budget);
   w->active = g->active;
   w->waiting = total & ~g->active;
   w->left = 0;
@@ -765,8 +780,11 @@ bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct la
   return true;
 }
 
+struct eu_jit_counts eu_jit_counts(const struct jit *j) { return j == NULL ? (struct eu_jit_counts){0} : j->counts; }
+
 #else // Another host: nothing's translated.
 
+struct eu_jit_counts eu_jit_counts(const struct jit *j) { return (struct eu_jit_counts){0}; }
 struct jit *eu_jit_new(void) { return NULL; }
 void eu_jit_forget(struct jit *j) {}
 enum built eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 root, u32 ran, u32 *known) { return NEVER; }

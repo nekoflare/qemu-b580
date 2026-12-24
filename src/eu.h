@@ -335,9 +335,19 @@ struct whose {
   u32 active, waiting, left;
   /** What eu_special() is given. */
   void *run;
+  /** Said by eu_jit_run(): it could go on, but not for so few instructions as are left. */
+  bool spent;
 };
 /** Goes on in translated code, for `most` instructions at most. false: it can't, and nothing's changed. */
 bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct landing *l, struct whose *w, u64 most, enum ran *ran);
+
+/** What the host's thread that asks has translated so far: programs, instructions of theirs, those that are calls of C, bytes and nanoseconds; and
+ * how many instructions were carried out so. */
+struct eu_jit_counts {
+  u64 programs, instructions, calls, bytes, ns, done;
+};
+struct eu_jit_counts eu_jit_counts(const struct jit *j);
+struct jit *eu_jit_mine(void);
 
 // (What that needs of eu.c.)
 struct code_page;
