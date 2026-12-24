@@ -7,13 +7,16 @@
 //   fuzz_draw [MILLISECONDS [SEED]]     FUZZ_MS, FUZZ_SEED do the same
 //
 // The card is in a process of its own; this one says how it ended, in which
-// round. ROUND=N does only that one of the seed's, and says what it changes.
+// round. ROUND=N does only that one of the seed's, and says what it changes (but for
+// what a second thread changes meanwhile, in one of three).
 #define _GNU_SOURCE
 #include "../src/engines.h"
 #include "../src/gt.h"
 #include "client.h"
 #include <glob.h>
+#include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +36,7 @@ static struct state *state;
 /** One turn of the main loop may take that long at most, of a CPU's time. (The sanitizers make it slower.) */
 enum { MOST_US = 300000 };
 
-static u64 seed;
+static _Thread_local u64 seed;
 static u64 any(void) {
   seed ^= seed << 13;
   seed ^= seed >> 7;
@@ -187,11 +190,23 @@ static void set_right(void) {
   gt_first_since_reset(c, RCS0);
 }
 
+/** The guest's CPUs, which write there while the card's threads read: the batch that's drawn, while it's to be so. */
+static _Atomic(const struct batch *) meanwhile;
+static void *others(void *arg) {
+  seed = 12345;
+  for (;;) {
+    const struct batch *b = atomic_load(&meanwhile);
+    if (b != NULL) change(b, false);
+    usleep(20);
+  }
+  return NULL;
+}
+
 static void round_of(const struct batch *b, bool say_it) {
   put_back(b);
   for (u32 n = 1 + below(12); n > 0; n--) change(b, say_it);
   // Now and then somebody writes there while the card does.
-  const bool meanwhile = below(3) == 0;
+  if (below(3) == 0) atomic_store(&meanwhile, b);
   const u32 base = ENGINE[RCS0].base;
   const u64 descriptor = put_context(b);
   mmio_write(c, base + 0x510, (u32)descriptor);
@@ -199,10 +214,9 @@ static void round_of(const struct batch *b, bool say_it) {
   mmio_write(c, base + 0x550, 1);
   // One that hangs has the card do nothing; and nobody waits for a second.
   const u64 end = time_of(CLOCK_MONOTONIC) + 1000000;
-  for (u32 idle = 0; engine_running(c, RCS0) != 0 && idle < 200 && time_of(CLOCK_MONOTONIC) < end;) {
+  for (u32 idle = 0; engine_running(c, RCS0) != 0 && idle < 200 && time_of(CLOCK_MONOTONIC) < end;)
     idle = turn() ? 0 : idle + 1;
-    if (meanwhile) change(b, false);
-  }
+  atomic_store(&meanwhile, NULL);
   if (engine_running(c, RCS0) == 0) state->done++;
   else {
     snprintf(state->doing, sizeof state->doing, "%s, stopped by force", b->name);
@@ -220,6 +234,8 @@ static void run(u64 ms, u64 only) {
   struct batch *b = calloc(files.gl_pathc, sizeof *b);
   for (size_t i = 0; i < files.gl_pathc; i++)
     if (!load(files.gl_pathv[i], &b[i])) _exit(5);
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, others, NULL) != 0) _exit(5);
   const u64 began = seed, end = time_of(CLOCK_MONOTONIC) + ms * 1000;
   for (u64 r = only != 0 ? only : 1; time_of(CLOCK_MONOTONIC) < end; r++) {
     state->round = r;
