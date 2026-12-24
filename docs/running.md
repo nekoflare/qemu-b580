@@ -27,7 +27,9 @@ card is another `b580`, with another socket.
 | `--trace` | every access to a register, the GGTT and configuration space, in words, and the messages to GuC |
 | `--watch-ggtt` | every write of the GGTT's table comes to the card, instead of to memory QEMU maps: only so does it notice an entry that's used before it's sure to be there, or more than 1100 in one go (Wa_22019338487). It takes 80 µs for each, so more than a minute for the whole table |
 | `--guc-log` | the messages to GuC and what it answers, as `--trace` has them, without the rest. With `--ucode` also what it writes to its log: when by its own clock, the event's number and two values, whose meaning is its own (Linux has it write more with `xe.guc_log_level=5`) |
-| `--ucode` | runs GuC's own code, the file the driver loads, translated to x86-64 (`src/xtensa.h`), instead of what's done here in its place. A beginning: it starts, and answers by registers and rings; contexts it's given aren't run yet |
+| `--guc-accesses FILE` | with `--ucode`: every access of its code to a register or, by the GGTT, to memory, into a file. That's how what `src/guc_ucode.c` does was found out |
+| `--ucode` | runs GuC's own code, the file the driver loads, translated to x86-64 (`src/xtensa.h`), instead of what's done here in its place. It runs contexts, a time slice each, and resets engines that hang; page faults get to the host, and its answers back. A refused one isn't told as an error of the context's (6000): it goes when the driver switches it off |
+| `--record FOLDER` | as long as there's such a folder, every batch that draws or computes is written into it, a file each, with the memory it looked at and what came of it: make the folder right before what's to be recorded, and move it away after. See [below](#a-picture-thats-wrong-or-slow) |
 | `--verbose` | notes, too: what's unusual, but not wrong |
 | `--bar2 256M` | a computer without "resizable BAR": the CPU sees only the first 256 MiB of video memory |
 | `--vram 2G` | less memory, for a driver to run out of |
@@ -110,6 +112,21 @@ can see what the firmware left.
 OVMF is in the package `edk2-ovmf` or `ovmf` of most distributions, somewhere in
 `/usr/share`.
 
+**The disk can't be read, now and then** (`BdsDxe: failed to load Boot0002 ... Not
+Found`, or a boot loader that can't open its files): that's not the card, and
+happens without it. QEMU 10.2 to 11.1 at least, where they use io_uring, can sleep
+through the end of a read of the disk after UEFI has written one of its variables.
+Start QEMU without io_uring, then it doesn't:
+
+```sh
+enosys -s io_uring_setup qemu-system-x86_64 ...      # enosys is util-linux's
+```
+
+`tests/uefi.sh` and `tests/live.sh` do that where there's `enosys`. (What's started
+so gets no more rights by set-user-ID programs, as `-nic bridge` needs.)
+[qemu-wakeup.md](qemu-wakeup.md) has what's wrong there, and `PLAIN=1
+tests/stick.sh` tells whether your QEMU still has it.
+
 ### Keyboard and mouse
 
 With `-vga none` QEMU has no window to type in; the card's has to do. Give both the
@@ -170,6 +187,33 @@ new way: two kinds of mistakes are only seen then.
 
 If the driver waits for something and nothing's said, look at the end of
 `--trace`: the last register it reads again and again is what it waits for.
+
+## A picture that's wrong, or slow
+
+Start the card with `--record FOLDER`, and when the machine is about to draw what's
+wrong, `mkdir FOLDER`; `mv` it away when it's drawn. Each file there is one batch of
+the render engine's or a compute engine's: its commands, what the context had been told
+before, every page it came to as it was then, and what it had written in the end. So it
+can be drawn again by itself, on any version of the card, without a machine or a driver:
+
+```sh
+make obj/tests/render_replay
+obj/tests/render_replay FOLDER/00012-rcs0.b580          # whether it comes to the same again
+obj/tests/render_replay FOLDER/00012-rcs0.b580 OUT      # memory it may write, as it is then
+RECORDINGS=FOLDER tests/speed.sh 00012                  # how long it takes
+```
+
+Recording is slow, and files have some 100 KiB to 100 MiB each. **They have what was in the
+memory a program draws with**: its pictures, and so whatever was on the screen. The form
+is described at the beginning of [tests/render_replay.c](../tests/render_replay.c).
+`tests/speed.sh` times all of `tests/render_replay/`, and compares with an earlier run
+(`-c`).
+
+Drawing and computing have three quarters of the computer's threads, while there's
+something to draw; `B580_THREADS=N` in the environment has N of them instead. Pictures
+are the same with any number. If one is wrong, `B580_DRAW=slow` helps to find out why:
+triangles, depth and colors are done the plain way then, a pixel at a time, which has to
+come to the same.
 
 ## IOMMU
 

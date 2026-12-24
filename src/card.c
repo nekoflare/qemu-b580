@@ -22,6 +22,7 @@ void card_new(struct card *c) {
   render_new(c);
   eu_new(c);
   display_new(c);
+  record_new(c);
 }
 i64 card_turn(struct card *c) {
   bool more = false;

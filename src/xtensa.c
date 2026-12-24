@@ -465,7 +465,8 @@ static bool taken(const struct xt *x, const struct xt_insn *i) {
 void xt_step(struct xt *x) {
   struct xt_insn i;
   if (!xt_decode(x, x->pc, &i)) {
-    raises(x, XT_FETCH_ERROR, x->pc);
+    if (x->bus.call != NULL && x->bus.call(x->bus.arg, x->pc)) x->pc = x->a[0];
+    else raises(x, XT_FETCH_ERROR, x->pc);
     return;
   }
   const u32 next = x->pc + i.n;

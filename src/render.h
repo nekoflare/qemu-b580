@@ -84,12 +84,20 @@ struct reach {
 void reach_new(struct reach *r, struct card *c, const struct job *j);
 /** Finds a page that isn't in `seen`. */
 u8 *reach_page(struct reach *r, u64 va, bool write);
+/** The same, but that one that isn't there is no fault yet. */
+u8 *reach_look(struct reach *r, u64 va, bool write);
 /** Where va is; what's asked for doesn't go over the end of its page. NULL: nowhere, which `faulted` says then. */
 static inline u8 *reach_at(struct reach *r, u64 va, bool write) {
   const u64 page = (va & 0xffffffffffffull) / PAGE;
   const u32 i = (u32)(page ^ page >> 8) % REACH;
   if (r->seen[write][i].page == page + 1) return r->seen[write][i].at + va % PAGE;
   return reach_page(r, va, write);
+}
+static inline u8 *reach_look_at(struct reach *r, u64 va, bool write) {
+  const u64 page = (va & 0xffffffffffffull) / PAGE;
+  const u32 i = (u32)(page ^ page >> 8) % REACH;
+  if (r->seen[write][i].page == page + 1) return r->seen[write][i].at + va % PAGE;
+  return reach_look(r, va, write);
 }
 bool reach_read(struct reach *r, u64 va, void *to, u64 n);
 bool reach_write(struct reach *r, u64 va, const void *from, u64 n);
@@ -169,6 +177,10 @@ struct surface {
     u32 x, y, z;
   } at[LEVELS];
   u32 mocs, aux;
+  /** Something was said of its state. */
+  bool odd;
+  /** render_thread.c's: another number for each state that was read; the same one is as it was. 0: it's none of those. */
+  u64 stamp;
 };
 /** The hardware's format of that number; NULL: there's none. */
 const struct format *format_of(u32 number);
@@ -209,6 +221,12 @@ static inline u64 surface_at(const struct surface *s, u32 x, u32 y, u32 z, u32 l
   const u64 tile = (row >> t->v) * ((u64)s->pitch << (bits - t->u)) + ((u64)(at >> t->u) << bits);
   return s->base + tile + (in | t->across[at & ((1u << t->u) - 1)] | t->down[row & ((1u << t->v) - 1)]);
 }
+/** Whether every texel (of a power of two of bytes) is at a multiple of its size: then none is over the end of a page. A driver's mistakes may have it otherwise. */
+static inline bool surface_in_step(const struct surface *s) {
+  const struct tiling *t = s->tiling;
+  const u64 row = t == NULL ? s->pitch : (u64)s->pitch << (t->v + t->r + t->s);
+  return s->base % s->bytes == 0 && ((t == NULL && s->type == TYPE_1D) || row % s->bytes == 0);
+}
 /** The size of a level, in texels. */
 static inline u32 minified(u32 size, u32 level) { return most(1, size >> level); }
 /** The bytes of a texel or block; false: they aren't there. */
@@ -221,6 +239,10 @@ void texel_decode(const struct format *f, const u8 *bytes, union texel *t);
 void texel_encode(const struct format *f, const union texel *t, u8 *bytes, u32 mask);
 /** One texel of a block. */
 void block_decode(const struct format *f, const u8 *block, u32 x, u32 y, union texel *t);
+/** All of them, row by row: the same to the last bit, only sooner. */
+void block_decode_all(const struct format *f, const u8 *block, union texel t[16]);
+/** What a component of eight bits is, and what one of sRGB is. */
+extern float texel_eighth[256], texel_linear[256];
 float half_to_float(u16 h);
 u16 float_to_half(float f);
 float srgb_to_linear(float x);
@@ -288,8 +310,6 @@ void written_to(struct context *x, const struct surface *s, u32 z, u32 level);
 void written_to_once(struct worker *w, const struct surface *s, u32 z, u32 level);
 /** What compression made of a level is undone: whoever reads it afterwards needn't know of that. (Here it's only noted: memory always has the texels themselves.) */
 void surface_resolved(struct worker *w, const struct surface *s, u32 z, u32 level);
-/** Whether it's the first time in a draw that this worker asks for that surface. */
-bool read_once(struct worker *w, const struct surface *s, u32 z, u32 level);
 const char *written_stale(const struct context *x, const struct surface *s, u32 z, u32 level);
 
 // ---------------------------------------------------- work: render_pool.c
@@ -299,19 +319,22 @@ const char *written_stale(const struct context *x, const struct surface *s, u32 
  * still when it isn't: so nobody else changes what they look at. Whoever works comes by pool_goes_on() every now and then, where it's
  * kept waiting, or told to give up.
  */
-enum { WORKERS = 16 };
+enum { WORKERS = 32 };
 struct worker {
   struct context *x;
   struct pool *pool;
   int n;
+  /** How often the main loop had been out when it last looked. */
+  u32 stills;
   /** Memory, by the context's address space. */
   struct reach reach;
   struct thread *thread;
   /** Surfaces it read the states of, for this draw. */
   struct surfaces *surfaces;
-  /** What it counts by itself while it has some work: samples that passed, pixels that were shaded; threads, and their instructions. */
+  /** What it counts by itself while it has some work: samples that passed, pixels that were shaded, primitives before and after they're
+   *  clipped; threads, and their instructions. */
   struct {
-    u64 passed, shaded, threads, instructions;
+    u64 passed, shaded, clipped_in, clipped_out, threads, instructions;
   } count;
   /** For whoever's work it is. */
   void *own;
@@ -324,11 +347,19 @@ enum result pool_more(struct pool *p);
 bool pool_busy(struct pool *p);
 /** What's being worked on is given up. */
 void pool_stop(struct pool *p);
-/** For worker 0: has all of them do f, itself too, and waits for them. */
+/** Where the last one that was FAULTED met its fault. */
+u64 pool_faulted(const struct pool *p);
+/** The same of a card (for tests). */
+u64 render_faulted(const struct card *c);
+/** For worker 0: has all of them do f that come, itself too, and waits until they're through. f shares the work out by itself. */
 void pool_all(struct worker *w, work_fn *f, void *arg);
+/** The same, for so many of them at the most. */
+void pool_some(struct worker *w, work_fn *f, void *arg, u32 most);
 int pool_workers(const struct pool *p);
 /** Everything's drawn the plain way, a pixel at a time (B580_DRAW=slow): what's right is what comes of that. */
 bool pool_slowly(const struct pool *p);
+/** Nanoseconds, by a clock that always goes on. */
+u64 pool_clock(void);
 /** false: give up (a fault, or it's been called off). */
 bool pool_goes_on(struct worker *w);
 /** It can't go on: an address that isn't there, or what was said. */
@@ -371,11 +402,45 @@ struct surfaces {
     bool good;
     /** What of it was noted or asked already: a layer and level + 1. */
     u64 noted;
+    /** The state's words and its address + 1, also once it was forgotten: most often it's still the same one, and `s` needn't be made anew. */
+    u64 last;
+    u32 state[16];
     struct surface s;
   } seen[64];
 };
+/** Of a surface that's among `seen`: what was noted of it; and what's noted once a layer and level of it was asked for. */
+static inline u64 *surface_noted(const struct surface *s) {
+  return (u64 *)(void *)((u8 *)(size_t)s - offsetof(struct surfaces, seen[0].s) + offsetof(struct surfaces, seen[0].noted));
+}
+static inline u64 surface_noting(u32 z, u32 level) { return (u64)z << 8 | (level + 1); }
+/** Whether it's the first time in a draw that this worker asks for that surface. (One that isn't among `seen` is always asked for.) */
+static inline bool read_once(struct worker *w, const struct surface *s, u32 z, u32 level) {
+  if ((const u8 *)s < (const u8 *)w->surfaces || (const u8 *)s >= (const u8 *)(w->surfaces + 1)) return true;
+  if (*surface_noted(s) == surface_noting(z, level)) return false;
+  *surface_noted(s) = surface_noting(z, level);
+  return true;
+}
 void surfaces_forget(struct worker *w);
+/** The slot that says that a surface is bindless; and where in `seen` one is, by its state's address. */
+enum { BINDLESS = 252 };
+#define SURFACE_SEEN(at) ((u32)((at) / 64 ^ (at) / 4096) % 64)
 const struct surface *surface_by(struct worker *w, const struct shader *s, const struct message *m, u32 slot, const char *what);
+/** The same, of one that was found before in this draw, and nothing's to be said of; NULL: ask surface_by(). */
+static inline const struct surface *surface_seen(struct worker *w, const struct shader *s, const struct message *m, u32 slot) {
+  u64 at;
+  if (slot == BINDLESS || m->bindless) at = s->bindless + (m->bindless ? m->extended & ~63u : m->extended >> 12 << 6);
+  else {
+    const u64 table = s->binding_table + slot * 4;
+    const u8 *const p = slot >= 240 || table % 4 != 0 ? NULL : reach_look_at(&w->reach, table, false);
+    if (p == NULL) return NULL;
+    u32 offset;
+    memcpy(&offset, p, 4);
+    if (offset % 64 != 0) return NULL;
+    at = s->surfaces + offset;
+  }
+  const u32 i = SURFACE_SEEN(at);
+  return w->surfaces->seen[i].at == at + 1 && w->surfaces->seen[i].good ? &w->surfaces->seen[i].s : NULL;
+}
 /** The same, by where its state is. */
 const struct surface *surface_in(struct worker *w, const struct shader *s, u64 at, const char *what);
 
@@ -388,6 +453,21 @@ struct user {
 };
 bool sampler_message(struct card *c, struct thread *t, const struct message *m);
 bool typed_message(struct card *c, struct thread *t, const struct message *m);
+/** The same, a lane after the other: this one is right. */
+bool typed_slow(struct card *c, struct thread *t, const struct message *m);
+/** What a typed load or store comes to. */
+struct typed {
+  struct worker *w;
+  const struct surface *s;
+  /** Coordinates, which there are always three of, and what's written of each component that's in `mask`: a word for each lane. */
+  const u8 *at[3], *from[4];
+  /** Where what's read goes: one component after the other, so many bytes apart. */
+  u8 *to;
+  u32 apart, width, lanes, mask;
+  bool store;
+};
+/** Eight lanes at once, for x86-64 CPUs with AVX2, FMA and halves (x86-64-v3). false: that's nothing for it, or a page isn't there; nothing was done. */
+bool typed_lanes(const struct typed *t);
 
 // ------------------------------------------- draws: render_draw.c, render_raster.c, render_pixel.c
 

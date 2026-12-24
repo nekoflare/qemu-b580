@@ -313,6 +313,18 @@ static wide accumulated(const struct thread *t, u32 at, u32 type) {
   return type_signed(type) ? (wide)(i64)all : (wide)all;
 }
 
+/** Of a result that's no number, which one it is: the first of what it's made of that's none, whatever order the compiler has them in. */
+static float none_of(float r, float x, float y, float z) {
+  if (r == r) return r;
+  const float all[3] = {x, y, z};
+  for (int n = 0; n < 3; n++)
+    if (all[n] != all[n]) return from_bits(to_bits(all[n]) | 0x400000);
+  return r;
+}
+static float sum_of(float a, float b) { return none_of(a + b, a, b, 0); }
+static float product_of(float a, float b) { return none_of(a * b, a, b, 0); }
+static float both_of(float b, float c, float a) { return none_of(fmaf(b, c, a), b, c, a); }
+
 static struct number compute(struct thread *t, const struct inst *i, const struct number *x, u32 lane, bool chosen) {
   const struct number *const a = &x[0], *const b = &x[1], *const c = &x[2];
   bool doubles = false, floats = false;
@@ -395,11 +407,11 @@ static struct number compute(struct thread *t, const struct inst *i, const struc
   }
   case OP_ADD:
     if (doubles) return of_double(twice(a) + twice(b));
-    if (floats) return of_single(single(a) + single(b));
+    if (floats) return of_single(sum_of(single(a), single(b)));
     return of_integer(a->i + b->i);
   case OP_MUL:
     if (doubles) return of_double(twice(a) * twice(b));
-    if (floats) return of_single(single(a) * single(b));
+    if (floats) return of_single(product_of(single(a), single(b)));
     // (Of a second factor with 32 bits it takes the lower half: brw_lower_mul_dword_inst()'s comment.)
     if (type_size(i->src[0].type) == 4 && type_size(i->src[1].type) == 4 && i->src[1].file != IMM)
       return of_integer(times(a->i, (u16)b->i));
@@ -407,7 +419,7 @@ static struct number compute(struct thread *t, const struct inst *i, const struc
   case OP_MAD:
   case OP_MADM:
     if (doubles) return of_double(fma(twice(b), twice(c), twice(a)));
-    if (floats) return of_single(fmaf(single(b), single(c), single(a)));
+    if (floats) return of_single(both_of(single(b), single(c), single(a)));
     return of_integer((wide)((unsigned __int128)a->i + (unsigned __int128)times(b->i, c->i)));
   case OP_MAC: {
     if (doubles) {

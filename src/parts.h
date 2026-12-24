@@ -35,6 +35,16 @@ void irq_new(struct card *c);
 void irq_reset(struct card *c);
 /** It has these reasons (GT_RENDER_USER_INTERRUPT...); an MSI comes of it if the enables and masks let it. */
 void irq_raise(struct card *c, enum source from, u32 reasons);
+/** Where a source is among GT_INTR_DW's bits, what its identity says, and which half of which register lets it out. */
+struct irq_place {
+  u8 bank, bit, irq_class, instance;
+  u32 enable;
+  bool upper;
+};
+struct irq_place irq_place(enum source from);
+/** Registers as GuC's own code has them: without what a driver has to see to (forcewake), but they do what they do. */
+u32 reg_of_guc_read(struct card *c, struct reg *r);
+void reg_of_guc_write(struct card *c, struct reg *r, u32 v);
 /** The display's part: whether its interrupt registers have something, asked whenever they change. */
 void irq_display(struct card *c, bool pending);
 
@@ -61,6 +71,17 @@ void guc_reset_media(struct card *c, bool with_gt);
 void guc_idle(struct card *c, enum engine e);
 /** It has let go of its context, saved, as engine_take_off() asked. */
 void guc_off(struct card *c, enum engine e);
+/** An engine whose ports GuC's own code loads has gone from a context to another (descriptors; 0: idle), `fresh` by what they were just
+ *  loaded with; `detail`: why the one that left did. */
+void guc_switched(struct card *c, enum engine e, u64 to, u64 away, bool fresh, u32 detail);
+/** An engine's interrupt: GuC's own code (--ucode) gets it besides the host, if it asked for such. */
+void guc_engine_interrupt(struct card *c, enum engine e, u32 reasons);
+/** What an engine that GuC's own code (--ucode) runs read or wrote isn't mapped: a page fault, for which it waits then. */
+void guc_page_fault(struct card *c, enum engine e, u32 asid, u64 va, bool write);
+/** A TLB's invalidation by PVC_GUC_TLB_INV_DESC0 of that GT is done; whether that was GuC's own code's. */
+bool guc_tlb_done(struct card *c, int gt);
+/** By PVC_GUC_TLB_INV_DESC0 and 1 of that GT, GuC's own code answers one, with the host's words (struct xe_guc_pagefault_reply). */
+void guc_page_fault_answered(struct card *c, int gt, u32 w0, u32 w1);
 /** It met an address that isn't there, or a command it can't carry out: the context is done for. */
 void guc_fault(struct card *c, enum engine e, u64 va, bool write, const char *why);
 
@@ -79,6 +100,10 @@ void engine_look(struct card *c, enum engine e);
 void engine_take_off(struct card *c, enum engine e);
 /** Now, whatever it does (a reset of the engine): nothing is saved, and its registers (RING_...) are as at first: GuC sets those in its list again. */
 void engine_kill(struct card *c, enum engine e);
+/** Whoever carries out a command for an engine met an address that isn't there: GuC hears of it, and the command gives FAULTED then. */
+void engine_fault(struct card *c, enum engine e, u64 va, bool write, const char *why);
+/** Its page fault (guc_page_fault()) was answered: it goes on where it was, or, if there's no such page, doesn't until it's reset. */
+void engine_fault_over(struct card *c, enum engine e, bool failed);
 /** Descriptor of what runs there; 0: nothing. */
 u64 engine_running(struct card *c, enum engine e);
 
@@ -93,6 +118,12 @@ struct job {
 };
 /** DONE; MORE: it isn't finished, and is to be asked again with the same words; or it can't be (guc_fault() has been called). */
 enum result { DONE, MORE, FAULTED };
+
+// ----------------------------------------------------------------- record.c
+
+void record_new(struct card *c);
+/** Somebody comes to the page va is in, which is there now: while c->recording is on. may_write: its entry lets it be written. */
+void record_page(struct card *c, const struct space *s, u64 va, const u8 *at, bool may_write, bool write);
 
 // ------------------------------------------------------------------- copy.c
 
@@ -118,6 +149,10 @@ void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1);
 extern const u32 RENDER_STATE_BYTES;
 void render_save(struct card *c, enum engine e, void *to);
 void render_load(struct card *c, enum engine e, const void *from);
+/** Commands that say all of an engine's state as it is now, for record.c; how many words. */
+u32 render_state_commands(struct card *c, enum engine e, u32 *to, u32 room);
+/** Draws and dispatches so far. */
+u64 render_draws(struct card *c, enum engine e);
 
 // --------------------------------------------------------------------- eu.c
 
@@ -179,7 +214,7 @@ struct thread {
   u64 surfaces, bindless, binding_table;
   /** General State Base Address: surface 255 is all of memory from there on ("stateless"). */
   u64 general;
-  /** Shared local memory of its group. */
+  /** Shared local memory of its group, all threads of which are run by the same one of the host's. */
   u8 *slm;
   u32 slm_bytes;
   /** The URB, if its messages are to be carried out here: handles are places in it, in bytes. NULL: urb is asked. */
@@ -212,6 +247,8 @@ struct thread {
   bool close;
   /** It's to be looked at closely (--shaders some), whichever of its shader's it is: whoever runs others elsewhere says that of one in so many. */
   bool watched;
+  /** Where it began, or its cr0 changed last. */
+  u32 root;
 };
 enum ran {
   /** Its last message was sent. */
@@ -240,6 +277,8 @@ void eu_give(struct thread *t, u32 grf, u32 at, const void *from, u32 n);
 enum ran eu_run(struct card *c, struct thread *t, u64 most);
 /** To be called before each draw and each dispatch: instructions in memory may be others than the last time. */
 void eu_look(struct card *c);
+/** For the thread of the host's that calls it: the card did something else since its last eu_run(), so that memory may be elsewhere. */
+void eu_memory_forget(void);
 /** A command invalidated the instruction cache. What was changed without that is said. */
 void eu_invalidate(struct card *c);
 
@@ -256,6 +295,10 @@ void display_new(struct card *c);
 void display_reset(struct card *c);
 /** The picture a monitor shows now: XRGB, width by height, good until the next call. NULL: it's dark. */
 const u32 *display_picture(struct card *c, u32 *width, u32 *height);
+/** The same for who shows it all the time: changed: a byte for each row, 1 if it isn't as it was at the last call; NULL: nothing has changed. */
+const u32 *display_look(struct card *c, u32 *width, u32 *height, const u8 **changed);
+/** When the first picture after `from` begins, both by now_ns(): planes have changed by then. `from` itself, if it's dark. */
+u64 display_next(struct card *c, u64 from);
 /** Why the picture is what it is, in a line: "1920x1080 at 100 Hz on HDMI", "dark: the port's PLL isn't locked". */
 const char *display_status(struct card *c);
 /** The monitor's cable is put in, or pulled; whether it's in. */
@@ -268,6 +311,8 @@ const char *display_uses(struct card *c, u32 page);
 bool window_open(struct card *c);
 /** Shows what's new, and takes the window's events: false once it was closed. */
 bool window_turn(struct card *c);
+/** Nothing is new, and it was asked for events just now: that takes longer than an access of the guest's, at each of which the main loop comes round. */
+bool window_waits(struct card *c);
 bool picture_write(struct card *c, const char *path);
 
 // ----------------------------------------------------------------- input.c

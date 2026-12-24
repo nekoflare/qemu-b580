@@ -52,12 +52,14 @@ static struct gpu_pipeline *module_of(struct gpu *g, struct gpu_program *p, u32 
   return made;
 }
 /** Where it's likely that threads come back, and what's wanted of them there. */
-static void find_finals(struct gpu_program *p, const u32 targets[2]) {
+static void find_finals(struct gpu_program *p) {
   for (int n = 0; n < 2; n++) {
     struct gpu_final *const f = &p->finals[n];
     f->ip = ONES;
+    const struct gpu_target *const t = &p->targets[n];
     u64 regs[4];
-    if (targets[n] == ONES || !gpu_code_wants(&p->ask, targets[n], regs)) continue;
+    memcpy(regs, t->reads, sizeof regs);
+    if (t->ip == ONES || (!t->ends && !gpu_code_wants(&p->ask, t->ip, regs))) continue;
     u32 many = 0, place = 0;
     bool there = true;
     for (u32 r = 0; r < GRFS; r++) {
@@ -69,7 +71,7 @@ static void find_finals(struct gpu_program *p, const u32 targets[2]) {
       place += kept;
     }
     if (!there) continue;
-    f->ip = targets[n];
+    f->ip = t->ip;
     f->many = many;
     if (many > p->packed) p->packed = many;
   }
@@ -79,7 +81,7 @@ static void make(struct gpu *g, struct gpu_program *p) {
   p->pipeline = module_of(g, p, 0, &p->made);
   p->kept = 0;
   for (int i = 0; i < 4; i++) p->kept += (u32)__builtin_popcountll(p->made.kept[i]);
-  if (p->pipeline != NULL) find_finals(p, p->targets);
+  if (p->pipeline != NULL) find_finals(p);
   // What it asks the sampler is done for all threads at once, by a pipeline that isn't the program's; and then they go on.
   if (p->pipeline != NULL && p->messages_n != 0) p->links = calloc(p->messages_n, sizeof *p->links);
   for (u32 i = 0; p->links != NULL && i < p->messages_n; i++) {
@@ -175,8 +177,8 @@ struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct
 
 // -------------------------------------------------------- is it worth it?
 
-/** What a batch costs whatever's in it, in ns: a round trip, and filling in. And batches whose times say nothing yet, as pages come one by one. */
-enum { TRIP = 150000, WARMING = 4, REST_LEAST = 16, REST_MOST = 4096 };
+/** Batches whose times say nothing yet, as pages come one by one; and how long it's left alone if the CPU was faster. */
+enum { WARMING = 4, REST_LEAST = 16, REST_MOST = 4096 };
 bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 workers) {
   if (g->always) return true;
   if (p->rests > 0) {
@@ -184,9 +186,9 @@ bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 wo
     return false;
   }
   const float cpu = atomic_load(&p->cpu);
-  return cpu == 0 || (double)threads * (double)cpu / workers > TRIP;
+  return cpu == 0 || (double)threads * (double)cpu / workers > GPU_TRIP;
 }
-bool gpu_program_was(struct gpu *g, struct gpu_program *p, u32 threads, u64 ns) {
+bool gpu_program_was(struct gpu *g, struct gpu_program *p, u64 threads, u64 ns) {
   const float now = (float)ns / (float)threads, cpu = atomic_load(&p->cpu);
   if (++p->batches <= WARMING) return true;
   p->whole = p->whole == 0 ? now : p->whole + (now - p->whole) / 4;
@@ -274,9 +276,11 @@ void gpu_free(struct gpu *g) {
   gpu_surfaces_free(g->surfaces);
   gpu_samplers_free(g->samplers);
   gpu_pipeline_free(g->d, g->pack);
-  gpu_buffer_free(g->d, &g->near);
-  gpu_buffer_free(g->d, &g->far);
-  gpu_buffer_free(g->d, &g->middle);
+  for (int n = 0; n < 2; n++) {
+    gpu_buffer_free(g->d, &g->rooms[n].near);
+    gpu_buffer_free(g->d, &g->rooms[n].middle);
+    gpu_buffer_free(g->d, &g->rooms[n].far);
+  }
   gpu_device_close(g->d);
   g->c->gpu = NULL;
   free(g);

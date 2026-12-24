@@ -291,7 +291,8 @@ void guc_fault(struct card *c, enum engine e, u64 va, bool write, const char *wh
 
 void run_fault_answer(const struct asked *a) {
   struct uc *u = a->u;
-  if (!asked_words(a, 4, 4)) return;
+  // (Linux sends three words, and GuC takes four as well.)
+  if (!asked_words(a, 3, 4)) return;
   const u32 w0 = a->w[1], w1 = a->w[2];
   // struct xe_guc_pagefault_reply: valid 0, "success" 1 (set when it failed: xe_guc_pagefault.c guc_ack_fault), reply
   // 4:2 (1: access), its type 11:10 (1: a fault's), ASID 31:12; then the engine's instance 12:7 and class 15:13.

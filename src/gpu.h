@@ -168,7 +168,10 @@ struct gpu_left {
   u32 at[32];
   /** f0 to f3, and a0. */
   u32 flags[4], address_register[8];
-  u32 unused[8];
+  /** cr0, if the program has changed it, or 0. */
+  union {
+    u32 cr0, unused[8];
+  };
 };
 _Static_assert(sizeof(struct gpu_left) == 240, "SPIR-V counts on it");
 /**
@@ -253,7 +256,7 @@ struct gpu_made {
 bool gpu_code(const struct gpu_ask *a, struct gpu_made *m);
 /**
  * Which registers are still wanted of a thread that's at `ip`, where it stopped: a bit each, all of them among `kept`. false: that's no such
- * place. Of threads there no more than these come back.
+ * place, or something else is wanted there but flags. Of threads there no more than these come back.
  */
 bool gpu_code_wants(const struct gpu_ask *a, u32 ip, u64 regs[4]);
 /** What the runtime calls: gpu_code(), or what a test has instead. */

@@ -133,6 +133,7 @@ bool thread_run(struct worker *w, struct thread *t, bool *waits) {
     default:
       // (Why was said, with the instruction.)
       if (t->faulted) pool_fault(w, t->fault, t->writing, "a shader's message met an address that isn't there");
+      else if (w->reach.faulted) pool_goes_on(w);
       else pool_fault(w, 0, false, "a shader's thread is stuck");
       return false;
     }
@@ -144,18 +145,9 @@ bool thread_run(struct worker *w, struct thread *t, bool *waits) {
 void surfaces_forget(struct worker *w) {
   for (u32 i = 0; i < COUNT(w->surfaces->seen); i++) w->surfaces->seen[i].at = 0;
 }
-bool read_once(struct worker *w, const struct surface *s, u32 z, u32 level) {
-  // (Which of `seen` it's in.)
-  const u32 i = (u32)(((const u8 *)s - (const u8 *)&w->surfaces->seen[0].s) / (ptrdiff_t)sizeof w->surfaces->seen[0]);
-  const u64 now = (u64)z << 8 | (level + 1);
-  if (i < COUNT(w->surfaces->seen) && w->surfaces->seen[i].noted == now) return false;
-  if (i < COUNT(w->surfaces->seen)) w->surfaces->seen[i].noted = now;
-  return true;
-}
 void written_to_once(struct worker *w, const struct surface *s, u32 z, u32 level) {
   if (read_once(w, s, z, level)) written_to(w->x, s, z, level);
 }
-enum { BINDLESS = 252 };
 const struct surface *surface_by(struct worker *w, const struct shader *s, const struct message *m, u32 slot, const char *what) {
   struct card *c = w->x->c;
   u64 at;
@@ -181,21 +173,31 @@ const struct surface *surface_by(struct worker *w, const struct shader *s, const
 }
 const struct surface *surface_in(struct worker *w, const struct shader *s, u64 at, const char *what) {
   struct card *c = w->x->c;
-  const u32 i = (u32)(at / 64 ^ at / 4096) % COUNT(w->surfaces->seen);
+  const u32 i = SURFACE_SEEN(at);
   if (w->surfaces->seen[i].at == at + 1) return w->surfaces->seen[i].good ? &w->surfaces->seen[i].s : NULL;
   u32 state[16];
   if (!reach_read(&w->reach, at, state, sizeof state)) return NULL;
+  if (w->surfaces->seen[i].last == at + 1 && w->surfaces->seen[i].good && !w->surfaces->seen[i].s.odd &&
+      memcmp(w->surfaces->seen[i].state, state, sizeof state) == 0) {
+    // (As an earlier draw had it.)
+    w->surfaces->seen[i].at = at + 1;
+    w->surfaces->seen[i].noted = 0;
+    return &w->surfaces->seen[i].s;
+  }
   char who[96];
   snprintf(who, sizeof who, "%s: a %s's %s", w->x->job.who, s->kind, what);
   bool nothing = true;
   for (int k = 0; k < 16; k++) nothing &= state[k] == 0;
-  w->surfaces->seen[i].at = at + 1;
+  w->surfaces->seen[i].at = w->surfaces->seen[i].last = at + 1;
   w->surfaces->seen[i].noted = 0;
   w->surfaces->seen[i].good = false;
+  memcpy(w->surfaces->seen[i].state, state, sizeof state);
   if (nothing) {
     say(c, WRONG, "%s: its surface's state (at %llx) is all 0: nothing's bound there", who, (unsigned long long)at);
     return NULL;
   }
+  static _Thread_local u64 stamps;
   w->surfaces->seen[i].good = surface_of(c, &w->surfaces->seen[i].s, state, who);
+  w->surfaces->seen[i].s.stamp = ++stamps;
   return w->surfaces->seen[i].good ? &w->surfaces->seen[i].s : NULL;
 }

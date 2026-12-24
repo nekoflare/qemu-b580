@@ -24,7 +24,10 @@ bool gpu_code_wants(const struct gpu_ask *a, u32 ip, u64 regs[4]) {
         gc_wanted(g, b, k, live);
         for (u32 i = 0; i < GRFS * GRF_BYTES; i++)
           if (live[i] != 0) regs[i / GRF_BYTES / 64] |= BIT64(i / GRF_BYTES % 64);
+        // (Of what isn't a register only flags come back.)
         found = true;
+        for (u32 i = ARF0; i < GC_BYTES; i++) found &= live[i] == 0 || (i >= ARF0 + FLAGS && i < ARF0 + FLAGS + 16);
+        if (!found) n = g->blocks_n - 1;
       }
     }
   gc_forget(g);

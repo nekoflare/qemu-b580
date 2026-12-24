@@ -76,7 +76,7 @@ struct gc_home {
   u8 kind, stride;
   int16_t base;
 };
-enum { NOWHERE, FIRST_, SHARED, PARTED };
+enum { GC_NOWHERE, FIRST_, SHARED, PARTED };
 enum { GC_HOMES = GC_WORDS + 8 };
 
 struct gc {

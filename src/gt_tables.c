@@ -90,11 +90,12 @@ void vram_compressed(struct card *c, u64 at, u64 n, bool is) {
   }
   for (u64 p = at / PAGE; p <= (at + n - 1) / PAGE; p++) {
     const u16 old = __atomic_load_n(&all[p], __ATOMIC_RELAXED), those = blocks(p, at, n);
-    const u16 now = is ? old | those : old & (u16)~those;
-    if (now != old) __atomic_store_n(&all[p], now, __ATOMIC_RELAXED);
+    // (Whoever draws may be several, each at blocks of its own of the same page.)
+    if (is && (old & those) != those) __atomic_fetch_or(&all[p], those, __ATOMIC_RELAXED);
+    if (!is && (old & those) != 0) __atomic_fetch_and(&all[p], (u16)~those, __ATOMIC_RELAXED);
   }
 }
-bool vram_is_compressed(struct card *c, u64 at) { return at < VRAM && (c->tables->compressed[at / PAGE] >> at % PAGE / 256 & 1) != 0; }
+bool vram_is_compressed(struct card *c, u64 at) { return at < VRAM && (__atomic_load_n(&c->tables->compressed[at / PAGE], __ATOMIC_RELAXED) >> at % PAGE / 256 & 1) != 0; }
 bool vram_any_compressed(struct card *c, u64 at, u64 n) {
   const u16 *all = c->tables->compressed;
   if (at >= VRAM || n > VRAM - at) return true;
@@ -421,26 +422,27 @@ static struct way *way(struct card *c, const struct space *s, u64 va, who_t who)
 
 /** n: how much there is to do; 0: not known. */
 static u8 *lead(struct card *c, const struct space *s, u64 va, u64 n, u64 *left, u32 *pat, bool write, who_t who) {
-  // (A null page's: what's read there is 0, and what's written is lost.)
-  static _Thread_local u8 nothing[PAGE];
+  // (A null page's: what's read there is 0, whatever somebody wrote, which is lost.)
+  static _Thread_local u8 nothing[2][PAGE];
   va = plain(va);
   struct way *w = way(c, s, va, who);
   if (w == NULL) return NULL;
-  if (pat != NULL) *pat = w->pat;
+  if (pat != NULL) *pat = w->pat | (w->entry & 0x200 ? NULL_PAGE : 0);
   const u64 e = w->entry;
   if (e & 0x200) {
-    memset(nothing, 0, sizeof nothing);
     *left = PAGE - va % PAGE;
-    return nothing + va % PAGE;
+    if (c->recording) record_page(c, s, va, nothing[write], true, false);
+    return nothing[write] + va % PAGE;
   }
   if (write && !(e & 2)) return NULL;
   const u64 size = (u64)PAGE << (9 * w->level);
   const u64 to = (e & (w->level == 0 ? 0xffffffffff000ull : 0xfffffffffe000ull) & ~(size - 1)) + va % size;
   // What's written is noted a page at a time; the guest's memory may be in several pieces.
-  *left = write || !(e & 0x800) ? PAGE - va % PAGE : size - va % size;
-  if (!(e & 0x800)) return guest(c, to, *left, write, who);
-  u8 *p = vram(c, to, *left, who);
+  *left = write || !(e & 0x800) || c->recording ? PAGE - va % PAGE : size - va % size;
+  u8 *p = e & 0x800 ? vram(c, to, *left, who) : guest(c, to, *left, write, who);
   if (p == NULL) return NULL;
+  if (c->recording) record_page(c, s, va, p, e & 2, write);
+  if (!(e & 0x800)) return p;
   if (write)
     wrote(c, to, n < *left ? n : *left, w->pat_value);
   else if (!(w->pat_value & BIT(9)) && vram_is_compressed(c, to) && !w->told) {

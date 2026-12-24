@@ -9,15 +9,20 @@
 //              that's written to targets.
 //
 // So what's written is as if they had been run one by one. A thread that comes
-// back before its message (as it samples a texture) runs on here from there.
+// back before its message runs on here from there.
+//
+// While the GPU works on one batch the next is gathered and the last one
+// finished. Tests before the shader, if it has a say in them, see a depth
+// buffer then that others are yet to write to: that lets too many pass (they're
+// tested again when they're finished), but with some functions it would be too
+// few, and then it's not done here.
 #include "gpu_run.h"
 #include "render_draw.h"
 #include <stdlib.h>
-#include <time.h>
 
 enum {
-  /** Threads that a worker takes for itself at a time. */
-  SOME = 256,
+  /** Threads that a worker takes for itself at a time, at most: so many times what one primitive may have in a tile. */
+  TIMES = 5,
   NONE = ONES,
 };
 /** One that was gathered. */
@@ -32,67 +37,72 @@ struct pixels {
   struct gpu *gpu;
   /** The kernel the GPU has, and its program. The other one's threads, if there's another, are run here in their turn. */
   u32 kernel;
-  struct gpu_batch batch;
-  _Atomic u32 taken;
-  u32 room;
-  /** For each thread of the batch; those that aren't for the GPU, too, whose lanes are 0 there. */
-  struct pixel_thread *threads;
-  u32 threads_room;
-  struct tile {
-    /** Its first and last thread, and with which primitive it goes on. */
-    u32 first, last, from;
-  } *tiles;
-  u32 tiles_n, tiles_room;
-  /** Threads at most that a primitive has in a tile. */
-  u32 most;
+  struct gpu_program *program;
+  /** Batches, two in turn; which of them is gathered, or finished. */
+  struct half {
+    struct gpu_batch batch;
+    _Atomic u32 taken;
+    u32 room;
+    /** For each thread of the batch; those that aren't for the GPU, too, whose lanes are 0 there. */
+    struct pixel_thread *threads;
+    u32 threads_room;
+    /** Each tile's first and last thread. */
+    struct {
+      u32 first, last;
+    } *tiles;
+    u32 tiles_room;
+    u64 begins;
+  } halves[2], *half;
+  /** With which primitive each tile goes on. */
+  u32 *from, tiles_n, from_room;
+  /** Threads at most that a primitive has in a tile. Workers take TIMES as many at once for themselves, and what's left over has to be copied, too:
+   *  so there are only as many of them as are worth it. */
+  u32 most, workers;
   struct {
     /** Threads it has taken and not used, from here to there; and the tile it's at. */
     u32 at, end, tile;
   } worker[WORKERS];
-  /** The CPU does a draw of this program's, and it's to be seen how long that takes. */
-  struct gpu_program *measured;
 };
 /** (There's one draw at a time.) */
 static struct pixels all;
-
-static u64 clock_ns(void) {
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (u64)t.tv_sec * 1000000000 + (u64)t.tv_nsec;
-}
 
 // --------------------------------------------------------------- gathering
 
 bool pixels_room(struct worker *w, struct draw *d) {
   struct pixels *const a = d->gathers;
+  struct half *const h = a->half;
   u32 *const at = &a->worker[w->n].at, *const end = &a->worker[w->n].end;
   if (*end - *at >= a->most) return true;
   // (What's left over is for nobody.)
-  for (u32 i = *at; i < *end; i++) a->batch.starts[i].lanes = 0;
-  const u32 want = most(a->most, SOME);
+  for (u32 i = *at; i < *end; i++) h->batch.starts[i].lanes = 0;
+  const u32 want = a->most * TIMES;
   *at = *end = 0;
-  const u32 from = atomic_fetch_add(&a->taken, want);
-  if (from > a->room || want > a->room - from) return false;
+  const u32 from = atomic_fetch_add(&h->taken, want);
+  if (from > h->room || want > h->room - from) {
+    for (u32 i = from; i < h->room; i++) h->batch.starts[i].lanes = 0;
+    return false;
+  }
   *at = from;
   *end = from + want;
   return true;
 }
 void pixels_add(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel) {
   struct pixels *const a = d->gathers;
-  struct tile *const tile = &a->tiles[a->worker[w->n].tile];
+  struct half *const h = a->half;
+  u32 *const first = &h->tiles[a->worker[w->n].tile].first, *const last = &h->tiles[a->worker[w->n].tile].last;
   if (a->worker[w->n].at == a->worker[w->n].end) bug("a tile has more threads than there may be");
   const u32 i = a->worker[w->n].at++;
-  struct pixel_thread *const one = &a->threads[i];
+  struct pixel_thread *const one = &h->threads[i];
   one->p = p;
   memcpy(one->q, q, n * sizeof *q);
   one->n = (u8)n;
   one->kernel = (u8)kernel;
   one->next = NONE;
-  if (tile->last == NONE) tile->first = i;
-  else a->threads[tile->last].next = i;
-  tile->last = i;
+  if (*last == NONE) *first = i;
+  else h->threads[*last].next = i;
+  *last = i;
 
-  struct gpu_batch *const b = &a->batch;
+  struct gpu_batch *const b = &h->batch;
   // (Some are looked at closely, which is done here.)
   if (kernel != a->kernel || (b->program->watches && (i % EU_WATCHED_EACH == 0 || b->program->begun + i < EU_WATCHED_FIRST))) {
     b->starts[i].lanes = 0;
@@ -113,15 +123,14 @@ void pixels_add(struct worker *w, struct draw *d, const struct prim *p, const st
 static void gather(struct worker *w, void *arg) {
   struct draw *const d = arg;
   struct pixels *const a = d->gathers;
+  struct half *const h = a->half;
   a->worker[w->n].at = a->worker[w->n].end = 0;
   for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < a->tiles_n;) {
     if (!pool_goes_on(w)) break;
-    struct tile *const tile = &a->tiles[n];
-    tile->first = tile->last = NONE;
     a->worker[w->n].tile = n;
-    if (tile->from < d->batch.ready) tile->from = raster_tile(w, d, n, tile->from);
+    if (a->from[n] < d->batch.ready) a->from[n] = raster_tile(w, d, n, a->from[n]);
   }
-  for (u32 i = a->worker[w->n].at; i < a->worker[w->n].end; i++) a->batch.starts[i].lanes = 0;
+  for (u32 i = a->worker[w->n].at; i < a->worker[w->n].end; i++) h->batch.starts[i].lanes = 0;
   raster_count(w, d);
   pool_goes_on(w);
 }
@@ -129,8 +138,9 @@ static void gather(struct worker *w, void *arg) {
 // --------------------------------------------------------------- finishing
 
 static void finish_thread(struct worker *w, struct draw *d, struct pixels *a, u32 i) {
-  struct pixel_thread *const one = &a->threads[i];
-  const u32 how = one->kernel != a->kernel || a->batch.hows == NULL ? GPU_LOST : a->batch.hows[i];
+  struct half *const h = a->half;
+  struct pixel_thread *const one = &h->threads[i];
+  const u32 how = one->kernel != a->kernel || h->batch.hows == NULL ? GPU_LOST : h->batch.hows[i];
   // What was drawn before it is in the depth buffer by now: some pixels wouldn't have been shaded.
   if (pixels_looks(d)) {
     u32 any = 0;
@@ -142,11 +152,11 @@ static void finish_thread(struct worker *w, struct draw *d, struct pixels *a, u3
   }
   struct shading s;
   struct thread *const t = shade_new(w, d, one->p, one->q, one->n, one->kernel, &s);
-  if (how == GPU_STOPPED) gpu_batch_thread(&a->batch, i, t);
+  if (how == GPU_STOPPED) gpu_batch_thread(&h->batch, i, t);
   else if (how == GPU_ENDED) t->ended = true;
   else {
     shade_given(w, t, &s);
-    const struct gpu_program *const p = a->batch.program;
+    const struct gpu_program *const p = h->batch.program;
     t->watched = p->watches && one->kernel == a->kernel && i % EU_WATCHED_EACH == 0;
   }
   shade_run(w, t, &s);
@@ -154,8 +164,9 @@ static void finish_thread(struct worker *w, struct draw *d, struct pixels *a, u3
 static void finish(struct worker *w, void *arg) {
   struct draw *const d = arg;
   struct pixels *const a = &all;
+  const struct half *const h = a->half;
   for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < a->tiles_n;)
-    for (u32 i = a->tiles[n].first; i != NONE; i = a->threads[i].next) {
+    for (u32 i = h->tiles[n].first; i != NONE; i = h->threads[i].next) {
       if (!pool_goes_on(w)) break;
       finish_thread(w, d, a, i);
     }
@@ -167,7 +178,7 @@ static void go_without(struct worker *w, void *arg) {
   struct draw *const d = arg;
   for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < all.tiles_n;) {
     if (!pool_goes_on(w)) break;
-    if (all.tiles[n].from < d->batch.ready) raster_tile(w, d, n, all.tiles[n].from);
+    if (all.from[n] < d->batch.ready) all.from[n] = raster_tile(w, d, n, all.from[n]);
   }
   raster_count(w, d);
   pool_goes_on(w);
@@ -193,68 +204,87 @@ static bool larger(void **at, u32 *room, u32 n, size_t each) {
   *room = n;
   return true;
 }
-bool pixels_draw(struct worker *w, struct draw *d, i64 area) {
+/** The next batch: as many of the tiles' threads as there's room for. false: there can't be one. */
+static bool next_batch(struct worker *w, struct draw *d, struct half *h) {
   struct pixels *const a = &all;
-  a->measured = NULL;
-  struct gpu *const g = gpu_of(w->x->c);
-  if (g == NULL || w->x->c->o.shaders == SHADERS_ALL || !d->shades || d->fast_clear || d->resolves) return false;
-  a->gpu = g;
-  a->kernel = d->ps_there[0] && d->ps_there[1] ? d->ps_wide[1] : d->ps_there[1];
-  struct gpu_program *const p = program_of(g, w, d, a->kernel);
-  if (p == NULL) return false;
-  p->watches = w->x->c->o.shaders == SHADERS_SOME;
-  const u32 workers = (u32)pool_workers(w->pool), lanes = d->ps_wide[a->kernel] ? 32 : 16;
-  if ((!g->always && atomic_load(&p->cpu) == 0) || !gpu_program_worth(g, p, (u64)area / lanes, workers)) {
-    a->measured = p;
+  h->begins = pool_clock();
+  h->room = most(gpu_batch_most(a->gpu, a->program), a->workers * a->most * TIMES);
+  h->batch = (struct gpu_batch){.program = a->program, .shader = &d->ps[a->kernel], .threads = h->room, .which = (u32)(h - a->halves)};
+  if (!larger((void **)&h->threads, &h->threads_room, h->room, sizeof *h->threads) || !larger((void **)&h->tiles, &h->tiles_room, a->tiles_n, sizeof *h->tiles) ||
+      !gpu_batch_new(a->gpu, &h->batch))
     return false;
-  }
-  a->tiles_n = (u32)(d->tiles[2] - d->tiles[0]) * (u32)(d->tiles[3] - d->tiles[1]);
-  // (Of 32 squares together none may be left but some of the last thread's.)
-  a->most = (TILE / 2 * TILE / 2 / 4 + 8) * (d->per_sample ? d->samples : 1);
-  if (!larger((void **)&a->tiles, &a->tiles_room, a->tiles_n, sizeof *a->tiles)) return false;
-  for (u32 n = 0; n < a->tiles_n; n++) a->tiles[n].from = 0;
-  bool good = true, more = true;
-  while (more) {
-    const u64 began = clock_ns(), shaded = atomic_load(&d->shaded);
-    if (good) {
-      a->room = most(gpu_batch_most(g, p), workers * most(a->most, SOME));
-      a->batch = (struct gpu_batch){.program = p, .shader = &d->ps[a->kernel], .threads = a->room};
-      good = larger((void **)&a->threads, &a->threads_room, a->room, sizeof *a->threads) && gpu_batch_new(g, &a->batch);
-    }
-    atomic_store(&d->next, 0);
-    if (!good) {
-      pool_all(w, go_without, d);
-      break;
-    }
-    if (p->ask.given[1].count != 0) memcpy(a->batch.given[1], d->ps[a->kernel].push, p->ask.given[1].count * GRF_BYTES);
-    atomic_store(&a->taken, 0);
-    d->gathers = a;
-    pool_all(w, gather, d);
-    d->gathers = NULL;
-    if (!pool_goes_on(w)) break;
-    const u64 gathered = clock_ns();
-    a->batch.threads = least(atomic_load(&a->taken), a->room);
-    if (a->batch.threads > 0) good = gpu_batch_run(g, &a->batch, w);
-    if (!pool_goes_on(w)) break;
-    const u64 ran = clock_ns();
-    atomic_store(&d->next, 0);
-    pool_all(w, finish, d);
-    if (!pool_goes_on(w)) break;
-    g->gathering += gathered - began;
-    g->shading += ran - gathered;
-    g->finishing += clock_ns() - ran;
-    p->begun += a->batch.threads;
-    const u64 pixels = atomic_load(&d->shaded) - shaded;
-    if (pixels >= lanes) gpu_program_was(g, p, (u32)(pixels / lanes), (clock_ns() - began) * workers);
-    more = false;
-    for (u32 n = 0; n < a->tiles_n && !more; n++) more = a->tiles[n].from < d->batch.ready;
-  }
+  if (h->batch.given[1] != NULL) memcpy(h->batch.given[1], d->ps[a->kernel].push, a->program->ask.given[1].count * GRF_BYTES);
+  for (u32 n = 0; n < a->tiles_n; n++) h->tiles[n].first = h->tiles[n].last = NONE;
+  atomic_store(&h->taken, 0);
+  atomic_store(&d->next, 0);
+  a->half = h;
+  d->gathers = a;
+  pool_some(w, gather, d, a->workers);
+  d->gathers = NULL;
+  h->batch.threads = least(atomic_load(&h->taken), h->room);
+  a->gpu->gathering += pool_clock() - h->begins;
   return true;
 }
-void pixels_was(struct worker *w, u64 pixels, u64 ns) {
-  struct gpu_program *const p = all.measured;
-  all.measured = NULL;
-  if (p == NULL || pixels < 1024) return;
-  const float now = (float)ns * (float)pool_workers(w->pool) * (float)p->ask.lanes / (float)pixels, was = atomic_load(&p->cpu);
-  atomic_store(&p->cpu, was == 0 ? now : was + (now - was) / 4);
+static bool is_through(const struct draw *d) {
+  for (u32 n = 0; n < all.tiles_n; n++)
+    if (all.from[n] < d->batch.ready) return false;
+  return true;
+}
+bool pixels_draw(struct worker *w, struct draw *d, i64 area, u32 tiles, float cost) {
+  struct pixels *const a = &all;
+  struct gpu *const g = gpu_of(w->x->c);
+  if (g == NULL || w->x->c->o.shaders == SHADERS_ALL || !d->shades || d->fast_clear || d->resolves) return false;
+  const u32 workers = (u32)pool_workers(w->pool);
+  // (What the CPU does in no time isn't even looked up.)
+  if (!g->always && (double)area * (double)cost / workers < GPU_TRIP) return false;
+  if (pixels_looks(d) && d->depth.write && (d->bounds || (d->depth.test && d->depth.function == 6 /* not equal */))) return false;
+  a->gpu = g;
+  a->kernel = d->ps_there[0] && d->ps_there[1] ? d->ps_wide[1] : d->ps_there[1];
+  struct gpu_program *const p = a->program = program_of(g, w, d, a->kernel);
+  if (p == NULL) return false;
+  atomic_store(&p->cpu, cost);
+  if (!gpu_program_worth(g, p, (u64)area, workers)) return false;
+  p->watches = w->x->c->o.shaders == SHADERS_SOME;
+  const u32 lanes = d->ps_wide[a->kernel] ? 32 : 16;
+  a->tiles_n = tiles;
+  // (Of 32 squares together none may be left but some of the last thread's.)
+  a->most = (TILE / 2 * TILE / 2 / 4 + 8) * (d->per_sample ? d->samples : 1);
+  const i64 shares = 1 + area * (d->per_sample ? d->samples : 1) / lanes / (3 * a->most);
+  a->workers = shares < workers ? (u32)shares : workers;
+  if (!larger((void **)&a->from, &a->from_room, tiles, sizeof *a->from)) return false;
+  memset(a->from, 0, tiles * sizeof *a->from);
+  const u64 began = pool_clock();
+  struct half *h = &a->halves[0];
+  bool there = next_batch(w, d, h);
+  if (there) gpu_batch_begin(g, &h->batch, w);
+  while (there && pool_goes_on(w)) {
+    // Another one is gathered as long as that one takes. (Not if shaders write: the guest may be told that nobody does any more, when this stands still.)
+    struct half *const other = &a->halves[h == a->halves];
+    there = !d->side_effects && !is_through(d) && next_batch(w, d, other);
+    const u64 waits = pool_clock();
+    gpu_batch_end(g, &h->batch, w);
+    g->shading += pool_clock() - waits;
+    if (there) gpu_batch_begin(g, &other->batch, w);
+    if (!pool_goes_on(w)) break;
+    const u64 finishes = pool_clock();
+    a->half = h;
+    atomic_store(&d->next, 0);
+    pool_all(w, finish, d);
+    g->finishing += pool_clock() - finishes;
+    p->begun += h->batch.threads;
+    if (!there && !is_through(d) && pool_goes_on(w)) {
+      there = next_batch(w, d, other);
+      if (there) gpu_batch_begin(g, &other->batch, w);
+    }
+    h = other;
+  }
+  // (Whatever it's given up for, the GPU has to be through with it.)
+  for (int n = 0; n < 2; n++)
+    if (a->halves[n].batch.number != 0) gpu_batch_end(g, &a->halves[n].batch, w);
+  if (!pool_goes_on(w)) return true;
+  if (!is_through(d)) {
+    atomic_store(&d->next, 0);
+    pool_all(w, go_without, d);
+  } else gpu_program_was(g, p, (u64)area, (pool_clock() - began) * workers);
+  return true;
 }

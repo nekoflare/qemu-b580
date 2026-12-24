@@ -130,7 +130,7 @@ enum { CODE = 0x100000, THREADS = 64 };
 static struct gpu_device *device;
 static struct gpu_buffer near, back;
 /** Where things are in the two buffers. */
-enum { STARTS = 0, TABLE = 0x4000, PAGES = 0x8000, MARKED = 0xc000, GIVEN = 0x10000, HOWS = 0, LEFTS = 0x1000, REGISTERS = 0x10000, SLM = 0x300000 };
+enum { STARTS = 0, TABLE = 0x4000, PAGES = 0x8000, MARKED = 0xc000, GIVEN = 0x10000, HOWS = 0, LEFTS = 0x1000, REGISTERS_AT = 0x10000, SLM = 0x300000 };
 static const char *write_to;
 static bool validate;
 /** GC_LANES or GC_THREADS: only that form of it. */
@@ -162,7 +162,7 @@ static u8 *came_back(u32 thread, u32 grf) {
     each += kept;
   }
   if (!(made.kept[grf / 64] >> (grf % 64) & 1)) return NULL;
-  return (u8 *)back.map + REGISTERS + (thread * each + at) * 64;
+  return (u8 *)back.map + REGISTERS_AT + (thread * each + at) * 64;
 }
 
 /** Memory as gpu.h has the device find it. */
@@ -220,11 +220,11 @@ static bool run_there(const struct shader *x, const char *name, bool all, u32 be
     starts[t] = (struct gpu_start){.lanes = before[t].lanes, .number = t};
     memcpy((u8 *)near.map + GIVEN + t * 128 * 64, before[t].grf, 128 * 64);
   }
-  if (begin_at == 0) memset(back.map, 0, REGISTERS);
+  if (begin_at == 0) memset(back.map, 0, REGISTERS_AT);
   if (x->memory && begin_at == 0) make_table();
   const struct gpu_push push = {.table = near.at + TABLE, .regions = 7, .surfaces = GUEST + STATES, .bindless = GUEST + STATES + 0x400,
                                 .binding_table = GUEST + STATES + 0x800, .general = GUEST, .instructions = CODE, .threads = THREADS, .budget = 1000, .starts = near.at + STARTS, .given = {near.at + GIVEN}, .hows = back.at + HOWS,
-                                .lefts = back.at + LEFTS, .registers = back.at + REGISTERS, .slm = back.at + SLM};
+                                .lefts = back.at + LEFTS, .registers = back.at + REGISTERS_AT, .slm = back.at + SLM};
   u64 ns = 0;
   bool good = gpu_begin(device);
   if (good) gpu_dispatch(device, p, &push, sizeof push, (THREADS * made.of_thread + made.invocations - 1) / made.invocations);
@@ -789,6 +789,11 @@ static void same_memory(const char *name) {
 }
 /** The threads of a program: on the device, whose rest the CPU does; and all on the CPU. What they send has to be the same. */
 static void fill_memory(void);
+/** Which of the two memories it is from now on: the CPU keeps in mind where pages are. */
+static void on_side(u32 which) {
+  side = which;
+  eu_memory_forget();
+}
 /** Has the CPU go on with a thread from where it stopped there. */
 static void take_over(struct card *c, const struct shader *x, struct thread *p, u32 t) {
   const struct gpu_left *const left = &((struct gpu_left *)(void *)((u8 *)back.map + LEFTS))[t];
@@ -832,7 +837,7 @@ static void links(struct card *c, const struct shader *x, const char *name) {
       if (hows[t] != GPU_STOPPED || lefts[t].ip != best * 16) continue;
       struct thread *const p = &cpu[t];
       take_over(c, x, p, t);
-      side = 1;
+      on_side(1);
       p->sampler = gets;
       eu_run(c, p, 1);
       for (u32 r = 0; r < GRFS; r++)
@@ -864,7 +869,7 @@ static void whole(struct card *c, const struct shader *x, const char *name) {
     eu_begin(p);
     p->grfs = x->grfs;
     p->cr0 = x->cr0;
-    side = 0;
+    on_side(0);
     if (!goes_on(c, p, t)) continue;
     // And what's left of it by the device.
     const u32 how = ((u32 *)((u8 *)back.map + HOWS))[t];
@@ -887,7 +892,7 @@ static void whole(struct card *c, const struct shader *x, const char *name) {
       p->grfs = x->grfs;
       p->cr0 = x->cr0;
     } else take_over(c, x, p, t);
-    side = 1;
+    on_side(1);
     memcpy(slm[1][t], (u8 *)back.map + SLM + t * x->slm, x->slm);
     const u32 ip = begins ? 0 : left->ip;
     check(goes_on(c, p, t), "%s: thread %u, which stopped at byte %x (%u), doesn't end on the CPU", name, t, ip, left->why);

@@ -4,15 +4,18 @@
 // what was said has to be the same: of one that does everything a pixel at a
 // time by one of the host's threads (B580_DRAW=slow), and others.
 //
-//   raster [MILLISECONDS [SEED]]   RASTER_MS, RASTER_SEED do the same; ROUND=N does only that round
+//   raster [MILLISECONDS [SEED]]   RASTER_MS, RASTER_SEED do the same; ROUND=N does only that round,
+//                                  and with HOLES every one has pages that aren't there
 //   raster speed [NAME]            how long some usual things take: B580_THREADS, B580_DRAW, --shaders none
 //
 // The shaders are in tests/raster_code.txt.
 #include "../src/render.h"
+#include <linux/perf_event.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -39,14 +42,18 @@ static double seconds(void) {
 /** Where things are in the address space, which is one piece of video memory. */
 enum { CODE = 0, DYNAMIC = 0x10000, STATES = 0x20000, VERTICES_AT = 0x100000, INDICES_AT = 0x700000, BUFFERS = 0x800000, BUFFER = 0x1000000, BUFFERS_N = 4 };
 enum { SPACE_BYTES = BUFFERS + BUFFERS_N * BUFFER };
-static const u64 FROM = 0x100000000, IN_VRAM = 64 * MIB;
+/** (The same memory is there twice: by a PAT entry that says it may be compressed, too.) */
+static const u64 FROM = 0x100000000, FROM_PACKED = 0x200000000, IN_VRAM = 64 * MIB;
 struct one_card {
   struct card c;
   struct job job;
   u8 *memory;
   const char *name;
-  /** Where in video memory the next table goes. */
-  u32 taken;
+  /** Where in video memory the next table goes, and the first is. */
+  u32 taken, top;
+  /** What it's drawing met a page that isn't there. */
+  bool faulted;
+  u64 fault;
 };
 static struct one_card *cards[8];
 static u32 cards_n;
@@ -64,7 +71,7 @@ static void map(struct one_card *o, u32 top, u64 va, u64 to) {
     if (*e == 0) *e = take(o) | 3;
     table = (u32)*e & ~(PAGE - 1);
   }
-  *(u64 *)(void *)vram(&o->c, table + (u32)(va >> 12) % 512 * 8, 8, "the test") = to | 0x801 | 2;
+  *(u64 *)(void *)vram(&o->c, table + (u32)(va >> 12) % 512 * 8, 8, "the test") = to == 0 ? 0 : to | 0x801 | 2 | (va >= FROM_PACKED ? 1 << 3 : 0);
 }
 static struct one_card *card_with(const char *name, const char *threads, const char *how, int shaders) {
   struct one_card *o = calloc(1, sizeof *o);
@@ -75,16 +82,22 @@ static struct one_card *card_with(const char *name, const char *threads, const c
   card_new(&o->c);
   o->taken = 0x100000;
   const u32 top = take(o);
-  for (u64 p = 0; p < SPACE_BYTES; p += PAGE) map(o, top, FROM + p, IN_VRAM + p);
+  o->top = top;
+  for (u64 p = 0; p < SPACE_BYTES; p += PAGE) map(o, top, FROM + p, IN_VRAM + p), map(o, top, FROM_PACKED + p, IN_VRAM + p);
+  poke(&o->c, 0x4800 + 4, BIT(9));
   o->job = (struct job){.engine = RCS0, .who = "rcs0", .space = {top | 0x1b, 1}};
   o->memory = vram(&o->c, IN_VRAM, SPACE_BYTES, "the test");
   return cards[cards_n++] = o;
 }
 static void command(struct one_card *o, const u32 *w, u32 n) {
-  for (;;) {
+  while (!o->faulted) {
     const enum result r = render_command(&o->c, &o->job, w, n);
     if (r == MORE) continue;
-    if (r == FAULTED) printf("%s: a fault\n", o->name), exit(1);
+    if (r == FAULTED) {
+      o->faulted = true;
+      o->fault = render_faulted(&o->c);
+      render_fresh(&o->c, RCS0);
+    }
     return;
   }
 }
@@ -161,7 +174,18 @@ struct scene {
   /** To depth, before: by a command of its own. */
   bool clears;
   float clear_to;
-  bool samples_apart;
+  /** Of the attributes in memory: 0, or others. */
+  u32 attribute[2];
+  /** What's more in 3DSTATE_SBE and _SWIZ: attributes that come from elsewhere, points' own, the primitive's number. */
+  u32 more1, sprites, swizzle[9];
+  /** Pixels are blocks of a target that's cleared. */
+  bool fast_clear;
+  /** Pages of the buffers that aren't there. */
+  u32 holes, hole[4];
+  /** A mistake of a driver's; 0: none. */
+  u32 mistake;
+  /** Everything that's touched is changed, and memory may be compressed. */
+  bool exact, packed;
   /** Bytes of each buffer that are looked at. */
   u32 used[BUFFERS_N];
 };
@@ -225,14 +249,20 @@ static void surface_put(u32 *w, const struct scene *s, const struct target *t, u
   put(w, SS_SurfaceBaseAddress, at);
 }
 
+#define BUFFERS_FROM ((s->packed ? FROM_PACKED : FROM) + BUFFERS)
+enum { SAMPLES_DIFFER = 1, NO_SURFACE, ODD_PITCH, BLENDING_DIFFERS, NO_VERTICES, ODD_DEPTH, ODD_TABLE, LINEAR_DEPTH, ODD_REGISTER, NOT_DRAWN_TO, MISTAKES };
 static void draw_scene(struct one_card *o, const struct scene *s) {
   u8 *const m = o->memory;
   // States in memory: the binding table, surfaces; blending, viewports.
   u32 *const table = (u32 *)(void *)(m + STATES), *const dynamic = (u32 *)(void *)(m + DYNAMIC);
   for (u32 i = 0; i < 2; i++) {
     table[i] = 0x1000 + i * 64;
-    surface_put(&table[0x400 + i * 16], s, &s->target[i], FROM + BUFFERS + i * BUFFER);
+    surface_put(&table[0x400 + i * 16], s, &s->target[i], BUFFERS_FROM + i * BUFFER);
   }
+  if (s->mistake == NO_SURFACE) memset(&table[0x400], 0, 64);
+  if (s->mistake == ODD_PITCH) put(&table[0x400], SS_SurfacePitch, s->target[0].pitch + 64 - 1);
+  if (s->mistake == ODD_TABLE) table[0] += 4;
+  if (s->mistake == NOT_DRAWN_TO) put(&table[0x400], SS_SurfaceFormat, 0x186);
   memcpy(&dynamic[0], s->blend, sizeof s->blend);
   memcpy(&dynamic[0x40], s->cc, sizeof s->cc);
   memcpy(&dynamic[0x80], s->viewport, sizeof s->viewport);
@@ -248,7 +278,7 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
        put(w, SBA_DynamicStateBufferSizeModifyEnable, 1), put(w, SBA_DynamicStateBufferSize, 16));
   SEND(OP_POOL, put(w, POOL_BindingTablePoolBaseAddress, FROM + STATES));
   for (u32 i = 0; i < 4; i++) SEND(OP_URB + i, if (i == 0) put(w, URB_VSURBStartingAddressSlice0, 4), put(w, URB_VSNumberOfURBEntriesSlice0, 2000));
-  static const u16 nothing[] = {OP_VS, OP_HS, OP_TE, OP_DS, OP_GS, OP_SO, OP_SGVS, OP_SGVS2, OP_HZ, OP_WMHZ, OP_AAL, OP_WMC, OP_PSO, OP_MESH, OP_TASK, OP_SWIZ, OP_VF, OP_VFC, OP_REP};
+  static const u16 nothing[] = {OP_VS, OP_HS, OP_TE, OP_DS, OP_GS, OP_SO, OP_SGVS, OP_SGVS2, OP_HZ, OP_WMHZ, OP_AAL, OP_WMC, OP_PSO, OP_MESH, OP_TASK, OP_VF, OP_VFC, OP_REP};
   for (u32 i = 0; i < COUNT(nothing); i++) SEND(nothing[i], );
   SEND(OP_MODE, put(w, MODE_EnableOOOReadsInRCPB, 1), put(w, MODE_EnableOOOReadsInRCPBMask, 1));
   SEND(OP_VFS, put(w, VFS_StatisticsEnable, 1));
@@ -266,31 +296,32 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
   SEND(OP_WM, w[1] = s->wm1);
   SEND(OP_SBE, put(w, SBE_NumberOfSFOutputAttributes, 2), put(w, SBE_VertexURBEntryReadOffset, 1), put(w, SBE_VertexURBEntryReadLength, 1),
        put(w, SBE_ForceVertexURBEntryReadOffset, 1), put(w, SBE_ForceVertexURBEntryReadLength, 1),
-       put(w, SBE_ConstantInterpolationEnable, s->shader == WHOLE16 ? 3 : 0));
-  SEND(OP_MS, put(w, MS_NumberOfMultisamples, s->samples_log2));
+       put(w, SBE_ConstantInterpolationEnable, s->shader == WHOLE16 ? 3 : 0), put(w, SBE_PointSpriteTextureCoordinateEnable, s->sprites), w[1] |= s->more1);
+  SEND(OP_SWIZ, for (u32 i = 1; i < COUNT(s->swizzle); i++) w[i] = s->swizzle[i]);
+  SEND(OP_MS, put(w, MS_NumberOfMultisamples, s->samples_log2 ^ (s->mistake == SAMPLES_DIFFER)));
   SEND(OP_SM, put(w, SM_SampleMask, s->sample_mask));
   // (Any places do, so long as each is another: a sample's bits, mixed.)
   SEND(OP_PAT, for (u32 i = 1; i < p_.n; i++) w[i] = 0x9b2e67d1u * i ^ 0x35ac0f48u);
   SEND(OP_DR, put(w, DR_ClippedDrawingRectangleXMin, s->rectangle[0]), put(w, DR_ClippedDrawingRectangleYMin, s->rectangle[1]),
        put(w, DR_ClippedDrawingRectangleXMax, s->rectangle[2]), put(w, DR_ClippedDrawingRectangleYMax, s->rectangle[3]));
   SEND(OP_DB, put(w, DB_SurfaceType, s->depth_format != 0 ? TYPE_2D : TYPE_NULL); put(w, DB_SurfaceFormat, s->depth_format != 0 ? s->depth_format : 1);
-       put(w, DB_TiledMode, s->depth.tile); put(w, DB_Width, s->width - 1); put(w, DB_Height, s->height - 1); put(w, DB_SurfacePitch, s->depth.pitch - 1);
+       put(w, DB_TiledMode, s->mistake == LINEAR_DEPTH ? 0 : s->depth.tile); put(w, DB_Width, s->width - 1); put(w, DB_Height, s->height - 1); put(w, DB_SurfacePitch, s->depth.pitch - 1);
        put(w, DB_SurfaceQPitch, s->deep_layer / 4); put(w, DB_MipTailStartLOD, 14); put(w, DB_LOD, s->level); put(w, DB_Depth, s->layers - 1);
-       put(w, DB_RenderTargetViewExtent, s->layers - 1); put(w, DB_SurfaceBaseAddress, FROM + BUFFERS + 2 * BUFFER); put(w, DB_DepthWriteEnable, 1));
+       put(w, DB_RenderTargetViewExtent, s->layers - 1); put(w, DB_SurfaceBaseAddress, BUFFERS_FROM + 2 * BUFFER + (s->mistake == ODD_DEPTH ? 256 : 0)); put(w, DB_DepthWriteEnable, 1));
   SEND(OP_SB, put(w, SB_SurfaceType, s->has_stencil ? TYPE_2D : TYPE_NULL); put(w, SB_TiledMode, s->stencil.tile); put(w, SB_Width, s->width - 1);
        put(w, SB_Height, s->height - 1); put(w, SB_SurfacePitch, s->stencil.pitch - 1); put(w, SB_SurfaceQPitch, s->deep_layer / 4); put(w, SB_MipTailStartLOD, 14);
        put(w, SB_SurfLOD, s->level); put(w, SB_Depth, s->layers - 1); put(w, SB_RenderTargetViewExtent, s->layers - 1);
-       put(w, SB_SurfaceBaseAddress, FROM + BUFFERS + 3 * BUFFER); put(w, SB_StencilWriteEnable, 1));
+       put(w, SB_SurfaceBaseAddress, BUFFERS_FROM + 3 * BUFFER); put(w, SB_StencilWriteEnable, 1));
   SEND(OP_DST, w[1] = s->dst[1]; w[2] = s->dst[2]; w[3] = s->dst[3]);
   SEND(OP_DBT, put(w, DBT_DepthBoundsTestEnable, s->bounds), w[2] = as_bits(s->bounds_low), w[3] = as_bits(s->bounds_high));
-  SEND(OP_PSB, put(w, PSB_HasWriteableRT, 1), put(w, PSB_ColorBufferBlendEnable, on(&s->blend[1], BE_ColorBufferBlendEnable)));
+  SEND(OP_PSB, put(w, PSB_HasWriteableRT, 1), put(w, PSB_ColorBufferBlendEnable, on(&s->blend[1], BE_ColorBufferBlendEnable) != (s->mistake == BLENDING_DIFFERS)));
   SEND(OP_VFT, put(w, VFT_PrimitiveTopologyType, s->topology));
   // Four elements of four words each; one buffer.
   u32 ve[9] = {OP_VES << 16 | 7}, vb[5] = {OP_VBS << 16 | 3}, ib[5] = {OP_IB << 16 | 3};
   for (u32 i = 0; i < 4; i++) {
     u32 *const e = &ve[1 + i * 2];
     put(e, VE_Valid, 1);
-    put(e, VE_SourceElementFormat, i == 0 ? 2 : 0);
+    put(e, VE_SourceElementFormat, i == 0 ? 2 : i == 1 ? 0 : s->attribute[i - 2]);
     put(e, VE_SourceElementOffset, i * 16);
     put(e, VE_Component0Control, 1), put(e, VE_Component1Control, 1), put(e, VE_Component2Control, 1), put(e, VE_Component3Control, 1);
   }
@@ -298,7 +329,7 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
   put(&vb[1], VB_AddressModifyEnable, 1);
   put(&vb[1], VB_BufferPitch, sizeof corners[0]);
   put(&vb[1], VB_BufferStartingAddress, FROM + VERTICES_AT);
-  put(&vb[1], VB_BufferSize, INDICES_AT - VERTICES_AT);
+  put(&vb[1], VB_BufferSize, s->mistake == NO_VERTICES ? 0 : INDICES_AT - VERTICES_AT);
   command(o, vb, 5);
   put(ib, IB_IndexFormat, 2);
   put(ib, IB_BufferStartingAddress, FROM + INDICES_AT);
@@ -317,8 +348,8 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
     const u32 one = s->draw[i].shader, two = s->draw[i].other;
     if (i == 0 || one != s->draw[i - 1].shader || two != s->draw[i - 1].other || s->draw[i].both != s->draw[i - 1].both) {
       SEND(OP_PS, put(w, PS_Kernel0Enable, 1), put(w, PS_Kernel0SIMDWidth, wide(one)), put(w, PS_KernelStartPointer0, one * 1024),
-           put(w, PS_DispatchGRFStartRegisterForConstantSetupData0, wide(one) ? 6 : 3), put(w, PS_BindingTableEntryCount, 2),
-           put(w, PS_SinglePrecisionDenormalMode, 1), put(w, PS_MaximumNumberOfThreadsPerPSD, 63);
+           put(w, PS_DispatchGRFStartRegisterForConstantSetupData0, (wide(one) ? 6 : 3) + (s->mistake == ODD_REGISTER)), put(w, PS_BindingTableEntryCount, 2),
+           put(w, PS_SinglePrecisionDenormalMode, 1), put(w, PS_MaximumNumberOfThreadsPerPSD, 63), put(w, PS_RenderTargetFastClearEnable, s->fast_clear);
            if (s->draw[i].both) put(w, PS_Kernel1Enable, 1), put(w, PS_Kernel1SIMDWidth, wide(two)), put(w, PS_KernelStartPointer1, two * 1024),
            put(w, PS_DispatchGRFStartRegisterForConstantSetupData1, wide(two) ? 6 : 3));
       const u32 kills = one == KILL16 || one == KILL32, z = one == DEPTH16 || one == DEPTH32;
@@ -339,7 +370,7 @@ static u32 bytes_of(u32 format) { return format_of(format)->bits / 8; }
 static u32 some_format(bool whole) {
   if (whole) return ONE_OF(2, 131, 135, 196, 203, 215, 1, 202, 209);
   if (one_in(3)) return ONE_OF(192, 199);
-  if (one_in(3)) return ONE_OF(193, 200, 132, 0, 194, 211, 216, 320, 133);
+  if (one_in(3)) return ONE_OF(193, 200, 132, 0, 194, 211, 216, 320, 133, 209, 233, 234, 238);
   for (;;) {
     const u32 n = below(FORMATS_COUNT);
     const struct format *f = &FORMATS[n];
@@ -494,6 +525,8 @@ static bool random_scene(struct scene *s) {
   s->rectangle[3] = one_in(4) ? below(h) : h - 1 + 4 * below(2);
   if (one_in(4)) s->rectangle[0] = below(s->rectangle[2] + 1), s->rectangle[1] = below(s->rectangle[3] + 1);
 
+  if (one_in(5))
+    for (u32 i = 0; i < 2; i++) s->attribute[i] = whole ? ONE_OF(2, 1, 66, 134, 135, 215) : ONE_OF(64, 133, 216, 132, 199, 128);
   // Vertices: large ones, small ones, thin ones, on whole pixels or halves, behind the eye.
   const u32 all = 3 + below(one_in(3) ? 900 : 120);
   s->vertices = all;
@@ -532,6 +565,39 @@ static bool random_scene(struct scene *s) {
     s->draws++;
     at += n;
   }
+  // (Sources are the header, too, the position, and what's past the vertex's end.)
+  if (one_in(5)) {
+    u32 more[2] = {0};
+    put(more, SBE_AttributeSwizzleEnable, !one_in(4));
+    put(more, SBE_PointSpriteTextureCoordinateOrigin, below(2));
+    if (one_in(3)) put(more, SBE_PrimitiveIDOverrideAttributeSelect, below(3)), more[1] |= below(16) << 16;
+    s->more1 = more[1];
+    s->sprites = below(4);
+    for (u32 i = 0; i < 2; i++) {
+      u32 a = 0;
+      put(&a, ATT_SourceAttribute, one_in(10) ? below(32) : below(3));
+      put(&a, ATT_SwizzleSelect, below(4));
+      put(&a, ATT_ConstantSource, below(4));
+      if (one_in(3)) a |= below(16) << 12;
+      s->swizzle[1] |= a << i * 16;
+    }
+  }
+  s->fast_clear = one_in(20);
+  s->packed = one_in(3);
+  const bool holes = getenv("HOLES") != NULL;
+  if (!holes && one_in(8)) s->mistake = 1 + below(MISTAKES - 1);
+  else if (holes || one_in(8)) s->holes = 1 + below(4);
+  else if (one_in(2) && s->target[0].bytes >= 4 && s->target[1].bytes >= 4 && s->depth.bytes == 4) {
+    // Nothing of what was there is left where something is drawn, though it's looked at. (One in 256 bytes would be the same by chance.)
+    s->exact = true;
+    for (u32 i = 0; i < 8; i++) {
+      u32 *const e = &s->blend[1 + 2 * i];
+      e[0] = e[1] = 0;
+      put(e, BE_ColorBufferBlendEnable, !whole);
+      put(e, BE_SourceBlendFactor, 1), put(e, BE_SourceAlphaBlendFactor, 1);
+      put(e, BE_DestinationBlendFactor, 17), put(e, BE_DestinationAlphaBlendFactor, 17);
+    }
+  }
   // (Levels are below each other; tiles of 64 KiB have 256 rows at the most.)
   s->layer = round_up(s->height * 2, 256);
   s->deep_layer = round_up(s->height * 2 * (samples == 16 ? 4 : samples >= 4 ? 2 : 1), 256);
@@ -541,6 +607,11 @@ static bool random_scene(struct scene *s) {
     const u64 bytes = (u64)(i < 2 ? s->layer : s->deep_layer) * (s->layers + 1) * t->pitch * (i < 2 ? samples : 1);
     if (bytes > BUFFER) return false;
     s->used[i] = (u32)bytes;
+  }
+  for (u32 i = 0; i < s->holes; i++) {
+    const u32 b = below(BUFFERS_N);
+    // (Near the beginning, where most of what's drawn is.)
+    s->hole[i] = b * BUFFER + (s->used[b] == 0 ? 0 : below(1 + (s->used[b] - 1) / (one_in(2) ? 8 : 1) / PAGE) * PAGE);
   }
   return true;
 }
@@ -562,13 +633,14 @@ static void fill(struct scene *s) {
 
 static const u32 COUNTS[] = {0x2310, 0x2318, 0x2338, 0x2340, 0x2348, 0x2350};
 static char told[2][1 << 16];
-/** Lines of what was said, without when, in an order of their own. */
+/** Lines of what was said, without when, in an order of their own; but what's told of shaders' instructions, which only one of the cards looks at closely. */
 static int by_words(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
 static void sort_lines(char *text) {
   static char out[1 << 16];
   char *line[400];
   u32 n = 0;
-  for (char *p = strtok(text, "\n"); p != NULL && n < COUNT(line); p = strtok(NULL, "\n")) line[n++] = strlen(p) > 13 ? p + 13 : p;
+  for (char *p = strtok(text, "\n"); p != NULL && n < COUNT(line); p = strtok(NULL, "\n"))
+    if (strstr(p, "WRONG pixel shader 0x") == NULL) line[n++] = strlen(p) > 13 ? p + 13 : p;
   qsort(line, n, sizeof line[0], by_words);
   u32 at = 0;
   for (u32 i = 0; i < n; i++) at += (u32)snprintf(out + at, sizeof out - at, "%s\n", line[i]);
@@ -589,17 +661,23 @@ static bool same(const struct scene *s, u32 b, const u8 *x, const u8 *y) {
   return true;
 }
 static void describe(const struct scene *s) {
+  printf("  mistake %u, %u holes, exact %d, packed %d, fast clear %d\n", s->mistake, s->holes, s->exact, s->packed, s->fast_clear);
   printf("  %ux%u level %u, %u layers, %u samples; target %s tile %u pitch %u, depth %u tile %u, stencil %d; %s, topology %u, %u draws, %u vertices, blend %08x %08x, "
          "dst %08x, raster %08x, clip %08x, wm %08x\n",
          s->width, s->height, s->level, s->layers, 1u << s->samples_log2, format_of(s->target[0].format)->name, s->target[0].tile, s->target[0].pitch,
          s->depth_format, s->depth.tile, s->has_stencil, SHADERS[s->shader], s->topology, s->draws, s->vertices, s->blend[1], s->blend[2], s->dst[1], s->raster1,
          s->clip2, s->wm1);
 }
+/** Faults that were met, and those elsewhere than the plain way's: which page is the first is as the work is shared out. */
+static u64 faults, other_faults, sayings;
 /** Draws it by all cards. Whether they agree. */
 static bool round_of(struct scene *s, u64 round, u64 *pixels, FILE *said) {
   fill(s);
   u64 count[COUNT(COUNTS)] = {0};
   bool good = true;
+  static u8 *before;
+  if (before == NULL) before = malloc(BUFFERS_N * BUFFER);
+  for (u32 b = 0; b < BUFFERS_N; b++) memcpy(before + b * BUFFER, cards[0]->memory + BUFFERS + b * BUFFER, s->used[b]);
   for (u32 i = 0; i < cards_n; i++) {
     struct one_card *const o = cards[i];
     for (u32 k = 0; k < COUNT(COUNTS); k++) poke(&o->c, COUNTS[k], 0), poke(&o->c, COUNTS[k] + 4, 0);
@@ -608,16 +686,51 @@ static bool round_of(struct scene *s, u64 round, u64 *pixels, FILE *said) {
     if (ftruncate(fileno(said), 0) != 0) return false;
     rewind(said);
     lseek(2, 0, SEEK_SET);
+    o->faulted = false;
+    vram_compressed(&o->c, IN_VRAM, SPACE_BYTES, false);
+    // (Blocks that the plain way left alone are none of a reader's: it says so if one looks there first.)
+    for (u32 b = 0; b < 2 && i > 0 && s->exact && !s->packed; b++)
+      for (u32 at = 0; at < s->used[b]; at += 256)
+        if (memcmp(before + b * BUFFER + at, cards[0]->memory + BUFFERS + b * BUFFER + at, 256) == 0) vram_compressed(&o->c, IN_VRAM + BUFFERS + b * BUFFER + at, 256, true);
+    const u64 from = s->packed ? FROM_PACKED : FROM;
+    for (u32 k = 0; k < s->holes; k++) map(o, o->top, from + BUFFERS + s->hole[k], 0), tlb_forget(&o->c, 1, from + BUFFERS + s->hole[k], PAGE);
     draw_scene(o, s);
+    for (u32 k = 0; k < s->holes; k++) map(o, o->top, from + BUFFERS + s->hole[k], IN_VRAM + BUFFERS + s->hole[k]);
+    if (o->faulted != cards[0]->faulted) {
+      printf("round %llu, %s: %s fault\n", (unsigned long long)round, o->name, o->faulted ? "a" : "no");
+      good = false;
+    }
+    if (o->faulted) {
+      faults++;
+      bool there = false;
+      for (u32 k = 0; k < s->holes; k++) there |= (o->fault & ~(u64)(PAGE - 1)) == from + BUFFERS + s->hole[k];
+      if (!there && s->mistake == 0) printf("round %llu, %s: a fault at %llx, where there's a page\n", (unsigned long long)round, o->name, (unsigned long long)o->fault), good = false;
+      other_faults += o->fault != cards[0]->fault;
+      if (getenv("VERBOSE") != NULL) printf("round %llu, %s: a fault at %llx\n", (unsigned long long)round, o->name, (unsigned long long)o->fault);
+      continue;
+    }
+    // What's marked as compressed was written: a mark that's wrong is a mistake told later of somebody who made none. (But not of the stencil:
+    // what's inverted twice is as it was, and was written.)
+    for (u32 b = 0; b < 3 && s->packed && s->exact; b++) {
+      u32 wrong = 0;
+      for (u32 at = 0; at < s->used[b]; at += 256)
+        if (vram_is_compressed(&o->c, IN_VRAM + BUFFERS + b * BUFFER + at) && memcmp(before + b * BUFFER + at, o->memory + BUFFERS + b * BUFFER + at, 256) == 0 &&
+            (i == 0 || !vram_is_compressed(&cards[0]->c, IN_VRAM + BUFFERS + b * BUFFER + at)) && wrong++ == 0 && i > 0)
+          printf("round %llu, %s: buffer %u is marked as compressed at %x, and nothing was written there\n", (unsigned long long)round, o->name, b, at), good = false;
+    }
     fflush(stderr);
+    // (It has one place for who writes and who reads.)
+    rewind(said);
     const size_t n = fread(told[i > 0], 1, sizeof told[0] - 1, said);
     told[i > 0][n] = 0;
+    // (What's in a register that nobody wrote is what the thread before left there: so are the pictures.)
+    const bool chance = s->mistake == ODD_REGISTER;
     sort_lines(told[i > 0]);
     if (i > 0 && strcmp(told[0], told[1]) != 0) {
       printf("round %llu, %s: something else is said:\n%s\nand not\n%s\n", (unsigned long long)round, o->name, told[1], told[0]);
       good = false;
     }
-    for (u32 k = 0; k < COUNT(COUNTS); k++) {
+    for (u32 k = 0; k < COUNT(COUNTS) && !chance; k++) {
       const u64 now = peek(&o->c, COUNTS[k]) | (u64)peek(&o->c, COUNTS[k] + 4) << 32;
       if (i == 0) count[k] = now;
       else if (count[k] != now) {
@@ -626,7 +739,7 @@ static bool round_of(struct scene *s, u64 round, u64 *pixels, FILE *said) {
         good = false;
       }
     }
-    for (u32 b = 0; b < BUFFERS_N && i > 0; b++) {
+    for (u32 b = 0; b < BUFFERS_N && i > 0 && !chance; b++) {
       const u8 *const x = cards[0]->memory + BUFFERS + b * BUFFER, *const y = o->memory + BUFFERS + b * BUFFER;
       if (memcmp(x, y, s->used[b]) == 0) continue;
       const u32 size = b < 2 ? s->target[b].bytes : b == 2 ? s->depth.bytes : 1;
@@ -643,8 +756,17 @@ static bool round_of(struct scene *s, u64 round, u64 *pixels, FILE *said) {
     }
   }
   *pixels += count[5];
+  sayings += told[0][0] != 0;
+  // To compare with another version of the card, which this is built with as well.
+  if (getenv("SUMS") != NULL) {
+    u64 sum = 0xcbf29ce484222325ull;
+    for (u32 b = 0; b < BUFFERS_N; b++)
+      for (u32 i = 0; i < s->used[b]; i++) sum = (sum ^ cards[0]->memory[BUFFERS + b * BUFFER + i]) * 0x100000001b3ull;
+    for (u32 k = 0; k < COUNT(COUNTS); k++) sum = (sum ^ count[k]) * 0x100000001b3ull;
+    printf("round %llu comes to %016llx\n", (unsigned long long)round, (unsigned long long)sum);
+  }
   if (told[0][0] != 0 && getenv("VERBOSE") != NULL) printf("round %llu says:\n%s\n", (unsigned long long)round, told[0]);
-  if (!good) describe(s);
+  if (!good || getenv("VERBOSE") != NULL) describe(s);
   return good;
 }
 
@@ -716,7 +838,7 @@ static void blending(struct scene *s) {
   put(e, BE_PreBlendColorClampEnable, 1), put(e, BE_PostBlendColorClampEnable, 1), put(e, BE_ColorClampRange, 2);
 }
 static const char *const SPEED[] = {"whole", "blended", "deep", "hidden", "msaa4", "half floats", "small triangles", "tiny triangles", "many small draws", "many tiny draws",
-                                    "clears", "states"};
+                                    "clears", "states", "srgb blended", "stencil", "small floats"};
 static bool speed_scene(struct scene *s, u32 which) {
   seed = 99;
   plain_scene(s, 1280, 720);
@@ -778,29 +900,63 @@ static bool speed_scene(struct scene *s, u32 which) {
   case 11:
     for (int i = 0; i < 600; i++) add_box(s, 2000, 0, 8, 8, 0.5f), add_draw(s);
     break;
+  case 12:
+    s->target[0].format = 193;
+    blending(s);
+    for (int i = 0; i < 4; i++) add_box(s, 0, 0, 1280, 720, 0.5f), add_draw(s);
+    s->depth_format = 0;
+    break;
+  case 13:
+    // Half of it is taken out by a triangle, whose stencils others ask for.
+    depth_less(s);
+    s->has_stencil = true;
+    put(s->dst, DST_StencilTestEnable, 1), put(s->dst, DST_StencilBufferWriteEnable, 1);
+    put(s->dst, DST_StencilTestFunction, 4), put(s->dst, DST_StencilPassDepthPassOp, 3);
+    s->dst[2] = 0xffffffff, s->dst[3] = 0x30000000;
+    for (int i = 0; i < 4; i++) add_box(s, 0, 0, 1280, 720, 0.8f - 0.1f * (float)i), add_draw(s);
+    break;
+  case 14:
+    s->target[0].format = 211;
+    blending(s);
+    for (int i = 0; i < 4; i++) add_box(s, 0, 0, 1280, 720, 0.5f), add_draw(s);
+    s->depth_format = 0;
+    break;
   default: return false;
   }
   return true;
 }
+/** Counts what this process, and threads it has from now on, need of the CPU: what clocks say depends on who else is at work. */
+static int counter_of(u32 what) {
+  struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE, .size = sizeof a, .config = what};
+  a.inherit = a.exclude_kernel = a.exclude_hv = 1;
+  return (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+}
+static double counted(int counter) {
+  u64 n = 0;
+  return counter >= 0 && read(counter, &n, 8) == 8 ? (double)n : 0;
+}
 static int speed(const char *name) {
+  const int instructions = counter_of(PERF_COUNT_HW_INSTRUCTIONS), cycles = counter_of(PERF_COUNT_HW_CPU_CYCLES);
   struct one_card *const o = card_with("the card", NULL, NULL, SHADERS_NONE);
   load_shaders();
   static struct scene s;
   for (u32 i = 0; i < COUNT(SPEED); i++) {
     if (name != NULL && strcmp(name, SPEED[i]) != 0) continue;
     if (!speed_scene(&s, i)) return 1;
-    double best = 1e9;
+    double best = 1e9, best_i = 1e18, best_c = 1e18;
     const double until = seconds() + 0.7;
     u32 n = 0;
     for (; n < 5 || (seconds() < until && n < 1000); n++) {
       poke(&o->c, 0x2350, 0);
-      const double from = seconds();
+      const double from = seconds(), i0 = counted(instructions), c0 = counted(cycles);
       draw_scene(o, &s);
       best = fmin(best, seconds() - from);
+      best_i = fmin(best_i, counted(instructions) - i0);
+      best_c = fmin(best_c, counted(cycles) - c0);
     }
     const u32 passed = peek(&o->c, 0x2350);
-    printf("%-18s %8.3f ms  %4u draws, %8.2f us each  %8u samples, %6.2f ns each\n", SPEED[i], best * 1e3, s.draws, best * 1e6 / s.draws, passed,
-           passed == 0 ? 0 : best * 1e9 / passed);
+    printf("%-18s %8.3f ms, %8.2f Mcycles, %8.2f Minstr; %4u draws, %8.2f us each; %8u samples, %6.2f ns, %6.1f cycles each\n", SPEED[i], best * 1e3,
+           best_c / 1e6, best_i / 1e6, s.draws, best * 1e6 / s.draws, passed, passed == 0 ? 0 : best * 1e9 / passed, passed == 0 ? 0 : best_c / passed);
   }
   return 0;
 }
@@ -816,6 +972,7 @@ int main(int n, char **args) {
   card_with("one thread", "1", "", SHADERS_NONE);
   card_with("three threads", "3", "", SHADERS_NONE);
   card_with("eight threads", "8", "", SHADERS_SOME);
+  for (u32 i = 0; i < cards_n; i++) cards[i]->c.o.verbose = true;
   load_shaders();
   mkdir("tmp", 0777);
   FILE *said = fopen("tmp/raster-said.txt", "w+");
@@ -833,7 +990,9 @@ int main(int n, char **args) {
     bad += !round_of(&s, round, &pixels, said);
     if (only != NULL) break;
   }
-  printf("%llu rounds of seed %llu, %llu samples drawn by each of %u cards: %s\n", (unsigned long long)(round - from), (unsigned long long)began,
-         (unsigned long long)pixels, cards_n, bad == 0 ? "they agree" : "they don't agree");
+  printf("%llu rounds of seed %llu, %llu samples drawn by each of %u cards, %llu that say something, %llu faults: %s\n", (unsigned long long)(round - from),
+         (unsigned long long)began, (unsigned long long)pixels, cards_n, (unsigned long long)sayings, (unsigned long long)faults,
+         bad == 0 ? "they agree" : "they don't agree");
+  if (getenv("VERBOSE") != NULL) printf("%llu faults were elsewhere than the plain way's\n", (unsigned long long)other_faults);
   return bad != 0;
 }

@@ -4,12 +4,12 @@
 // asked for yet isn't there: the thread stops, and it is for the next.
 //
 // What the CPU would say a word about stays the CPU's: a state that's wrong, a
-// texture that was drawn to and not flushed. So do formats that library.comp
+// texture that was drawn to and not flushed. So do formats that sampler.comp
 // doesn't have.
 #include "gpu_surface.h"
 #include <stdlib.h>
 
-enum { SURFACES = 1024, SLOTS = 4096, TILINGS_MOST = 32, GONE = 1 };
+enum { SURFACES = 1024, SLOTS = 4096, GONE = 1 };
 struct gpu_slot {
   u64 state, surface;
 };
@@ -24,21 +24,14 @@ struct gpu_surfaces {
   } one[SURFACES];
   u32 n;
   struct gpu_slot slots[SLOTS];
-  struct gpu_buffer there, slots_there, tables;
-  const struct tiling *tilings[TILINGS_MOST];
-  u32 tilings_n;
-};
-/** A tiling's tables, as they are in struct tiling. */
-struct tables {
-  u16 across[1024], down[256], deep[32];
+  struct gpu_buffer there, slots_there;
 };
 
 struct gpu_surfaces *gpu_surfaces_new(struct gpu_device *d) {
   struct gpu_surfaces *const a = calloc(1, sizeof *a);
   if (a == NULL) return NULL;
   a->d = d;
-  if (gpu_buffer_new(d, &a->there, SURFACES * sizeof(struct gpu_surface), GPU_NEAR) && gpu_buffer_new(d, &a->slots_there, sizeof a->slots, GPU_NEAR) &&
-      gpu_buffer_new(d, &a->tables, TILINGS_MOST * sizeof(struct tables), GPU_NEAR)) {
+  if (gpu_buffer_new(d, &a->there, SURFACES * sizeof(struct gpu_surface), GPU_NEAR) && gpu_buffer_new(d, &a->slots_there, sizeof a->slots, GPU_NEAR)) {
     memset(a->slots_there.map, 0, sizeof a->slots);
     return a;
   }
@@ -49,27 +42,26 @@ void gpu_surfaces_free(struct gpu_surfaces *a) {
   if (a == NULL) return;
   gpu_buffer_free(a->d, &a->there);
   gpu_buffer_free(a->d, &a->slots_there);
-  gpu_buffer_free(a->d, &a->tables);
   free(a);
 }
 static void slot_out(struct gpu_surfaces *a, u32 slot) { memcpy((struct gpu_slot *)a->slots_there.map + slot, &a->slots[slot], sizeof a->slots[0]); }
 
-static u64 tables_of(struct gpu_surfaces *a, const struct tiling *t) {
-  u32 n = 0;
-  while (n < a->tilings_n && a->tilings[n] != t) n++;
-  if (n == TILINGS_MOST) return 0;
-  if (n == a->tilings_n) {
-    a->tilings[a->tilings_n++] = t;
-    struct tables one;
-    memcpy(one.across, t->across, sizeof one.across);
-    memcpy(one.down, t->down, sizeof one.down);
-    memcpy(one.deep, t->deep, sizeof one.deep);
-    memcpy((struct tables *)a->tables.map + n, &one, sizeof one);
+/** A letter's bits in a tiling's pattern, as struct gpu_surface has them. */
+static void runs_of(const char *bits, char letter, u32 *to, u32 most) {
+  u32 n = 0, up = ONES;
+  for (u32 at = 0, nth = 0; bits[at] != 0; at++) {
+    if (bits[at] != letter) continue;
+    if (at - nth != up) {
+      up = at - nth;
+      if (n == most) bug("a tiling's bits lie in too many places");
+      to[n++] = up << 16;
+    }
+    to[n - 1] |= BIT(at);
+    nth++;
   }
-  return a->tables.at + n * sizeof(struct tables);
 }
 /** false: the CPU's to read. */
-static bool made(struct gpu_surfaces *a, const struct surface *s, struct gpu_surface *to) {
+static bool made(const struct surface *s, struct gpu_surface *to) {
   *to = (struct gpu_surface){.type = (u32)s->type};
   if (s->type == TYPE_NULL) return true;
   const struct format *const f = s->format;
@@ -87,8 +79,9 @@ static bool made(struct gpu_surfaces *a, const struct surface *s, struct gpu_sur
   }
   if (s->type == TYPE_BUFFER) return true;
   if (s->tiling != NULL) {
-    to->tiling = tables_of(a, s->tiling);
-    if (to->tiling == 0) return false;
+    runs_of(s->tiling->bits, 'u', to->u, COUNT(to->u));
+    runs_of(s->tiling->bits, 'v', to->v, COUNT(to->v));
+    runs_of(s->tiling->bits, s->tiling->r != 0 ? 'r' : 's', to->w, COUNT(to->w));
     to->bits = s->tiling->u | (u32)s->tiling->v << 5 | (u32)s->tiling->r << 10 | (u32)s->tiling->s << 15;
   }
   for (u32 l = 0; l < LEVELS; l++) {
@@ -149,7 +142,7 @@ bool gpu_surface_want(struct gpu_surfaces *a, struct worker *w, const struct sha
   if (!words_of(w->x->c, &a->space, state, a->one[i].words)) return false;
   const struct surface *const there = surface_in(w, s, state, "sampler message");
   struct gpu_surface to;
-  if (there == NULL || stale(w->x, there) || !made(a, there, &to)) return false;
+  if (there == NULL || stale(w->x, there) || !made(there, &to)) return false;
   a->one[i].state = state;
   a->one[i].slot = at % SLOTS;
   a->one[i].s = *there;
