@@ -113,11 +113,13 @@ static const struct output {
   /** ADLP_DDC_BUS_PORT_TC1 to TC4, which Linux takes to GMBUS's pins 9 to 12. */
   u8 ddc;
   bool displayport;
+  /** Its lanes are the other way round: so a real one's firmware sets TC3 up (DDI_BUF_CTL's bit 16). The others' aren't known. */
+  bool reversed;
 } OUTPUTS[] = {
-    {0x0004, 13, 0x60, 3, true},
-    {0x0040, 15, 0x70, 4, true},
-    {0x0020, 18, 0, 5, false},
-    {0x0010, 19, 0x90, 6, true},
+    {0x0004, 13, 0x60, 3, true, false},
+    {0x0040, 15, 0x70, 4, true, false},
+    {0x0020, 18, 0, 5, false, true},
+    {0x0010, 19, 0x90, 6, true, false},
 };
 
 static void block(u32 id, u32 bytes) {
@@ -133,7 +135,7 @@ static void device(const struct output *o) {
   put(at + 16, 1, o->port);
   put(at + 19, 1, o->ddc);
   // Four lanes (less 1); HDMI, DisplayPort, TMDS.
-  put(at + 23, 1, 3 << 6);
+  put(at + 23, 1, 3 << 6 | (o->reversed ? 1 << 1 : 0));
   put(at + 24, 1, 1 | (o->displayport ? 1 << 1 : 0) | 1 << 2);
   put(at + 25, 1, o->aux);
   // DisplayPort's highest rate: the display's own (0).

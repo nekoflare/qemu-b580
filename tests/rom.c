@@ -85,7 +85,8 @@ static void vbt(u32 end) {
       check(((type & 4) != 0) == (port != 2), "TC%d is of type %x", port + 1, type);
       check(d[i + 19] == port + 3, "TC%d's DDC is on pin %u", port + 1, d[i + 19]);
       check((type & 4) == 0 || d[i + 25] == 0x60 + port * 0x10, "TC%d's AUX is %x", port + 1, d[i + 25]);
-      check(d[i + 23] >> 6 == 3 && (d[i + 23] & 0x20) == 0, "TC%d's lanes: %x", port + 1, d[i + 23]);
+      // Four lanes, TC3's the other way round; and no levels of its own, which Linux warns about.
+      check((d[i + 23] & 0xe2) == (port == 2 ? 0xc2 : 0xc0), "TC%d's lanes: %x", port + 1, d[i + 23]);
     }
   }
   check(ports == 15, "the VBT has ports %x", ports);
@@ -164,14 +165,18 @@ static efi_status EFIAPI uninstall_protocols(efi_handle on, ...) {
   return EFI_SUCCESS;
 }
 
+/** TC3's PLL doesn't lock until it's been switched off so often. */
+static int broken;
 static efi_status EFIAPI mem_read(struct pci_io *p, u32 width, u8 bar, u64 at, size_t n, void *to) {
   check(width == WIDTH_U32 && bar == 0 && n == 1, "a read of BAR %u, %zu of kind %u", bar, n, width);
   *(u32 *)to = rd32(k, (u32)at);
+  if (at == 0x16f660 && broken > 0) *(u32 *)to &= ~(BIT(30) | BIT(26));
   return EFI_SUCCESS;
 }
 static efi_status EFIAPI mem_write(struct pci_io *p, u32 width, u8 bar, u64 at, size_t n, const void *from) {
   check(width == WIDTH_U32 && bar == 0 && n == 1, "a write of BAR %u, %zu of kind %u", bar, n, width);
   wr32(k, (u32)at, *(const u32 *)from);
+  if (at == 0x64530 && *(const u32 *)from == 0 && broken > 0) broken--;
   return EFI_SUCCESS;
 }
 /** BAR 2 is where the client has mapped it. */
@@ -300,6 +305,10 @@ static void driver(void) {
     }
     free(info);
   }
+  // One that can't be set leaves the one before, and its picture.
+  broken = 2;
+  check(g->set(g, 1) == EFI_DEVICE_ERROR && broken == 0 && g->mode->mode == 0 && g->mode->info->width == 1920, "a mode that fails is set");
+  check(look_at_monitor() && seen_width == 1920 && pixel(500, 500) == 0x204060, "the monitor is dark after a mode that failed");
   check(b->stop(b, on, 1, &child) == EFI_SUCCESS && b->stop(b, on, 0, NULL) == EFI_SUCCESS && opened == 0, "it doesn't stop: %d", opened);
 }
 
