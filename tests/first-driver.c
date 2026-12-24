@@ -83,13 +83,14 @@ static void find_card(void) {
 // compression's state begins, whichever comes first. The last needs the GT
 // awake (step 3), so here it's taken from the size: 1 byte for 512.
 //
-// The lowest 16 MiB may have the picture the firmware shows: they're left
-// alone. This driver takes its memory from 1 GiB on, one piece after another.
+// The lowest 64 MiB may have the picture the firmware shows: they're left
+// alone. This driver takes its memory from there on, one piece after another,
+// which is where the CPU reaches it even if BAR 2 is small.
 // =========================================================================
 
 enum { GMD_ID = 0xd8c, GU_CNTL = 0x101010, SG_TILE_ADDR_RANGE = 0x1083a0, DSMBASE = 0x1080c0, GSMBASE = 0x108100 };
 
-static u64 next_memory = 1 * GIB, end_of_memory;
+static u64 next_memory = 64 * MIB, end_of_memory;
 
 static void look_at_it(void) {
   const u32 id = rd32(k, GMD_ID);
@@ -104,7 +105,6 @@ static void look_at_it(void) {
   const u64 table = (u64)rd32(k, GSMBASE + 4) << 32 | (rd32(k, GSMBASE) & 0xfff00000);
   end_of_memory = stolen < table ? stolen : table;
   end_of_memory -= size / 512;
-  if (end_of_memory > k->bar2) end_of_memory = k->bar2;
   say_so(" 2. graphics %u.%02u, %llu GiB of memory, of which the driver may have up to %llx", id >> 22, id >> 14 & 0xff,
       (unsigned long long)(size / GIB), (unsigned long long)end_of_memory);
 }
@@ -194,7 +194,8 @@ static struct piece take(u32 bytes) {
   bytes = (bytes + PAGE - 1) / PAGE * PAGE;
   // (64 KiB apart, which is what some of the card's units want; most don't care.)
   const u64 at = (next_memory + 0xffff) & ~0xffffull;
-  if (at + bytes > end_of_memory) stop("no more video memory");
+  // (What's past BAR 2's end is there, too, but only for the card.)
+  if (at + bytes > end_of_memory || at + bytes > k->bar2) stop("no more video memory");
   next_memory = at + bytes;
   next_page = (next_page + 15) & ~15u;
   const struct piece p = {at, next_page * PAGE, (u32 *)(k->vram + at), bytes};
