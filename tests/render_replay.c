@@ -112,7 +112,8 @@ static u32 load(FILE *f, const char *name, u64 *batch) {
   }
   return space;
 }
-static bool draw(u32 space, u64 batch) {
+/** kill: the engine is stopped by force right in it. */
+static bool draw(u32 space, u64 batch, bool kill) {
   struct context x = new_context(space);
   const u32 words[] = {0x04000001, 0, 0x18800101, (u32)batch, (u32)(batch >> 32), 0};
   memcpy(at32(x.ring), words, sizeof words);
@@ -122,6 +123,13 @@ static bool draw(u32 space, u64 batch) {
   mmio_write(c, base + 0x510, (u32)x.descriptor);
   mmio_write(c, base + 0x514, (u32)(x.descriptor >> 32));
   mmio_write(c, base + 0x550, 1);
+  if (kill) {
+    while (seconds() < began + 0.02) card_turn(c);
+    if (engine_running(c, RCS0) == 0) printf("it was done before it could be stopped\n");
+    engine_kill(c, RCS0);
+    set_right();
+    return true;
+  }
   const char *most = getenv("SECONDS_MOST");
   const double until = began + (most != NULL ? atof(most) : 60);
   while (engine_running(c, RCS0) != 0 && seconds() < until) {
@@ -167,7 +175,9 @@ int main(int argc, char **argv) {
     if (f == NULL) return fprintf(stderr, "there's no %s\n", argv[i]), 2;
     u64 batch;
     const u32 space = load(f, argv[i], &batch);
-    good &= draw(space, batch);
+    // (The first is begun and given up, as a reset by GuC would have it.)
+    if (i == 1 && !out) draw(space, batch, true);
+    good &= draw(space, batch, false);
     if (out) {
       FILE *o = fopen(argv[2], "wb");
       if (o == NULL) return 2;

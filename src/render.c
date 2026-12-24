@@ -66,11 +66,15 @@ void render_reset(struct card *c) {
     r->contexts[e].written_n = 0;
   }
 }
+void render_stop(struct card *c, enum engine e) {
+  struct render *r = c->render;
+  if (r->working == &r->contexts[e]) pool_stop(r->pool);
+}
 void render_save(struct card *c, enum engine e, void *to) { memcpy(to, &c->render->contexts[e].state, sizeof(struct state)); }
 void render_load(struct card *c, enum engine e, const void *from) {
   struct context *x = &c->render->contexts[e];
   // (Another context comes: what was being drawn isn't any more.)
-  if (pool_busy(x->pool) && c->render->working == x) pool_stop(x->pool);
+  render_stop(c, e);
   memcpy(&x->state, from, sizeof x->state);
   if (x->state.magic != MAGIC) memset(&x->state, 0, sizeof x->state);
   x->state.magic = MAGIC;

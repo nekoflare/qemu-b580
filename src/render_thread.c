@@ -127,7 +127,11 @@ bool thread_run(struct worker *w, struct thread *t, bool *waits) {
           w->x->job.who, t->kind, (unsigned long long)t->ran);
       pool_fault(w, 0, false, "a shader doesn't end");
       return false;
-    default: pool_fault(w, 0, false, "a shader's thread is stuck"); return false;
+    default:
+      // (Why was said, with the instruction.)
+      if (t->faulted) pool_fault(w, t->fault, t->writing, "a shader's message met an address that isn't there");
+      else pool_fault(w, 0, false, "a shader's thread is stuck");
+      return false;
     }
   }
 }

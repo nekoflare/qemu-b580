@@ -517,6 +517,7 @@ void engine_kill(struct card *c, enum engine id) {
       engine_say(c, e, WRONG, "is where it's stopped by force, %llu ms after it was given the context at %08x%s", ms,
                  e->lrca, e->idle_commands > 4096 ? ": it goes round without doing anything" : "");
   }
+  render_stop(c, id);
   let_go(e);
   e->rests = 0;
   // Its own registers are as after a reset, but those GuC sets again.

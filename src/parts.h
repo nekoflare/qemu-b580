@@ -101,6 +101,8 @@ enum result copy_command(struct card *c, const struct job *j, const u32 *words, 
 
 void render_new(struct card *c);
 void render_reset(struct card *c);
+/** The engine is stopped by force (engine_kill()): what it was drawing is given up. */
+void render_stop(struct card *c, enum engine e);
 /** A command of client 3 (3D and compute), PIPE_CONTROL aside, whose cache bits only are told here. A draw is worked on for some ms at a time. */
 enum result render_command(struct card *c, const struct job *j, const u32 *words, u32 n);
 void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1);
