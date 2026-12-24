@@ -409,6 +409,93 @@ machine's memory XY_CTRL_SURF_COPY_BLT has these bytes in a buffer of their
 own, "direct" (bit 21 for the source, 20 for the target). Linux:
 emit_copy_ccs() in xe_migrate.c.
 
+## GuC
+
+**... and WOPCM isn't split ...**
+
+WOPCM is 8 MiB of memory that only the card's own processors reach, and HuC's
+code goes to its beginning. GuC is told which part is its own: GUC_WOPCM_SIZE
+(c050) and DMA_GUC_WOPCM_OFFSET (c340). Both can be written once, and are
+locked until the power is off. Linux: xe_wopcm_init().
+
+**... is moved to N in WOPCM ...**
+
+The boot ROM's stack is below 2000 in GuC's part, so its firmware goes there:
+header and code, without the key. Linux: xe_uc_fw_upload(), with 0x2000 from
+__xe_guc_upload().
+
+**... and its hash isn't its signature's ...**
+
+What's moved is the file's header (128 bytes) and its code, exactly. The
+code's size is the header's: its whole size less its own less the key's.
+Linux: uc_fw_xfer(), and struct uc_css_header.
+
+**... It's the N bytes after the code in the file ...**
+
+The boot ROM checks what was moved by the key that follows the code in the
+file, 384 bytes. UOS_RSA_SCRATCH(0) (c200) has the GGTT address of it. Linux:
+guc_xfer_rsa().
+
+**... with ARAT's interrupt masked ...**
+
+GuC's only timer is an interrupt called ARAT. PMINTRMSK (a168) bit 9 has to be
+0 before GuC is loaded. Linux: guc_prepare_xfer().
+
+**... has no ADS ...**
+
+The additional data structure is how GuC is told about the card: engines,
+policies, registers to set again after a reset, first contexts, and memory of
+its own. GUC_CTL_ADS has its page's number in bits 21:1. Linux:
+xe_guc_ads_populate(), guc_ctl_ads_flags().
+
+**... has its private data at ...**
+
+GuC wants memory of its own at the end of the ADS. How much the firmware's
+header says (private_data_size, its word 30), and it begins with a page.
+Linux: guc_ads_private_data_size().
+
+**... has class N's first context at ...**
+
+After GuC has reset an engine it begins again with a context's image as it is
+at first, one for each class of engine. Linux: guc_golden_lrc_init().
+
+**... it wasn't told all of where they are ...**
+
+The rings between host and GuC are described by SELF_CFG (508), a key at a
+time, by registers: 902 to 904 the one to GuC (its ring, its descriptor, its
+size), 905 to 907 the one from it. Then CONTROL_CTB (4509) switches both on.
+Linux: xe_guc_ct_enable().
+
+**... It sets the descriptor's status to ...**
+
+A ring's descriptor has three words: head, tail and status. Whoever reads
+moves the head, whoever writes moves the tail, and both count words. Once the
+status isn't 0 the ring is dead, and only a reset of GuC helps. Linux:
+h2g_write() and g2h_read().
+
+**... refuses N (error N)N ...**
+
+GuC answers a request (type 0) with an error, and that's all. One that wanted
+no answer (type 2) has its error sent all the same, and Linux gives up the
+whole channel then, as it can't tell what else was lost. Linux:
+parse_g2h_response().
+
+**... finds a message from itself on the ring to it ...**
+
+A message's first word has who sent it in bit 31: 0 is the host, 1 is GuC.
+Linux: abi/guc_messages_abi.h.
+
+**... it's to be 1 (WQ_STATUS_ACTIVE ...**
+
+A parallel context has several LRCs, which start together, and a queue in
+memory that says so. Linux: __register_mlrc_exec_queue(), wq_item_append().
+
+**... which is the media GT's ...**
+
+The card has two GuCs: the main GT's, and the media GT's, whose registers are
+380000 higher. HuC, which decodes video's headers, is the media one's to
+check. Linux: xe_huc_auth().
+
 ## Interrupts
 
 **... and nobody asked IIR_REG_SELECTOR ...**

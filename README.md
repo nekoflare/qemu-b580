@@ -65,13 +65,14 @@ There so far:
   told to forget
 - the GT's registers: forcewake, steering, fuses, resets, workarounds
 - interrupts
-- the engines: contexts, rings, batches, MI commands, copies and fills, by an
-  engine's own ports so far
+- the engines: contexts, rings, batches, MI commands, copies and fills, by GuC or by
+  an engine's own ports
+- GuC: its boot ROM, its messages, contexts, its power management
 - the display: what the firmware leaves, planes, modes, a monitor that has an EDID,
   on HDMI or on DisplayPort, whose cable can be pulled
 - the power controller's mailbox, sensors, the flash (to be read)
 
-To come: GuC, and what's computed and drawn.
+To come: what's computed and drawn.
 
 What it won't be:
 

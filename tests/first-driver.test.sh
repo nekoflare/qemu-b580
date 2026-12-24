@@ -9,7 +9,7 @@ for _ in $(seq 100); do [ -S "$S" ] && break; sleep 0.02; done
 O=$($T/first-driver --no-guc "$S" 2>&1); E=$?
 kill $P; wait $P
 [ $E = 0 ] && grep -q "^13\." <<< "$O" || { echo "$O"; exit 1; }
+# With GuC. (Without its firmware it says so, and goes on without it.)
 O=$($T/first-driver 2>&1); E=$?
 echo "$O"
-# (Until GuC is there: its five steps before that.)
-grep -q "^ 5\." <<< "$O" && { [ $E = 0 ] || ! grep -q "^ 6\." <<< "$O"; }
+[ $E = 0 ] && grep -q "^13\." <<< "$O" && ! grep -E "WRONG |DANGER |unknown a" tmp/first-driver-card.txt
