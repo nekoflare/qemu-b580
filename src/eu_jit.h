@@ -63,8 +63,8 @@ struct jit {
   /** Code that's there, from `first` on; constants are before it. */
   u8 *buffer, *at, *first;
   u32 constants;
-  /** Where a constant is by its bytes: its number + 1. */
-  u16 hash[1 << 13];
+  /** Where a constant is by its bytes: its number + 1. (Twice as much room as there can be constants, so that whoever looks for one finds an end.) */
+  u16 hash[1 << 16];
   /** In, and out. */
   void (*enter)(struct thread *t, struct going *g, const u8 *code);
   u8 *leave;
