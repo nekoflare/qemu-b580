@@ -97,3 +97,5 @@ the masters' rights are (`+0xc` of that: regions 0 to 11 from bit 8 on, 12 to
 - VGACNTRL (`0x41000`) reads 0, which is "VGA is on" (`intel_vga.c`
   `intel_vga_disable`): bit 31 set is off, as the firmware must leave it.
 - `0x64110` is read.
+- `intel_dram_detect` finds 6 channels of memory: a real card has twelve.
+- The TBT PLL is on (`intel_dpll_sanitize_state` switches it off).
