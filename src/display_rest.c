@@ -98,6 +98,8 @@ static const struct {
     {0x70070, 2, PIPE, 0x1000, "PIPE_SRCSZ_ERLY_TPT", 0},
     {0x70880, 64, PIPE, 0x1000, "SEL_FETCH", 0},
     {0x78000, 0x60, PIPE, 0x200, "PIPE_DSS", 0},
+    // How often DMC let the display sleep: never.
+    {0x134154, 3, ONCE, 0, "DG1_DMC_DEBUG", 0},
     // The south display's, of which only names are left.
     {0xc2014, 1, ONCE, 0, "SFUSE_STRAP", 0},
     {0xc2020, 1, ONCE, 0, "SOUTH_DSPCLK_GATE_D", 0},

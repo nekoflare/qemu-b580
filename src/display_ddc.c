@@ -25,6 +25,8 @@ struct bus {
 
 static bool has_pin(u32 pin) { return (pin >= 1 && pin <= 5) || (pin >= 9 && pin <= 12); }
 static struct port *port_at(struct card *c, u32 pin) {
+  // (On a DisplayPort monitor's cable there are no such wires: AUX is all it has.)
+  if (monitor_is_dp(c)) return NULL;
   struct port *q = monitor_port(c);
   if (q == NULL) return NULL;
   return pin == (q->i == 0 ? 1u : 8u + (u32)q->i) ? q : NULL;

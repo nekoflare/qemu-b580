@@ -507,6 +507,21 @@ static int aux(const u8 *ask, u32 n, u8 *answer) {
   for (u32 i = 0; i < got && i < 20; i++) answer[i] = (u8)(r32(AUX + 4 + i / 4 * 4) >> (24 - i % 4 * 8));
   return (int)got;
 }
+static void aux_edid(u8 from, u8 *to, u32 size) {
+  u8 a[20];
+  int n = aux((u8[]){0x40, 0, 0x50}, 3, a);
+  check(n == 1 && a[0] == 0, "nobody's at 50 over AUX (%d, %02x)", n, a[0]);
+  n = aux((u8[]){0x40, 0, 0x50, 0, from}, 5, a);
+  check(n == 1 && a[0] == 0, "an offset isn't taken over AUX (%d, %02x)", n, a[0]);
+  aux((u8[]){0x50, 0, 0x50}, 3, a);
+  for (u32 i = 0; i < size; i += 16) {
+    const u32 part = size - i < 16 ? size - i : 16;
+    n = aux((u8[]){0x50, 0, 0x50, (u8)(part - 1)}, 4, a);
+    check(n == (int)part + 1 && a[0] == 0, "the EDID's bytes from %u don't come (%d, %02x)", from + i, n, a[0]);
+    memcpy(to + i, a + 1, part);
+  }
+  aux((u8[]){0x10, 0, 0x50}, 3, a);
+}
 static void dpcd_put(u32 at, u8 v) {
   u8 a[20];
   const int n = aux((u8[]){(u8)(0x80 | at >> 16), (u8)(at >> 8), (u8)at, 0, v}, 5, a);
@@ -529,20 +544,32 @@ static void test_displayport(void) {
   check(r32(0x16f210) >> 18 & 1, "AUX's power doesn't come");
   int n = aux((u8[]){0x90, 0, 0, 15}, 4, a);
   check(n == 17 && a[0] == 0 && a[1] == 0x12 && a[2] == 0x14 && (a[3] & 31) == 4, "what it can is %d: %02x %02x %02x %02x", n, a[0], a[1], a[2], a[3]);
-  // Its EDID, sixteen bytes at a time.
-  u8 e[128];
-  n = aux((u8[]){0x40, 0, 0x50, 0, 0}, 5, a);
-  check(n == 1 && a[0] == 0, "nobody's at 50 over AUX (%d, %02x)", n, a[0]);
-  for (u32 i = 0; i < 128; i += 16) {
-    n = aux((u8[]){i < 112 ? 0x50 : 0x10, 0, 0x50, 15}, 4, a);
-    check(n == 17 && a[0] == 0, "the EDID's bytes from %u don't come (%d, %02x)", i, n, a[0]);
-    memcpy(e + i, a + 1, 16);
+  // Its EDID as Linux asks for it (drm_dp_i2c_xfer): a byte first, to see whether it's there; then each block, from an offset of its own.
+  u8 e[256] = {0};
+  aux_edid(0, e, 1);
+  aux_edid(0, e, 128);
+  aux_edid(128, e + 128, 128);
+  for (u32 b = 0; b < 2; b++) {
+    u8 sum = 0;
+    for (u32 i = 0; i < 128; i++) sum = (u8)(sum + e[b * 128 + i]);
+    check(sum == 0, "block %u of the EDID over AUX doesn't add up", b);
   }
-  u8 sum = 0;
-  for (u32 i = 0; i < 128; i++) sum = (u8)(sum + e[i]);
-  check(sum == 0 && e[0] == 0 && e[1] == 255 && e[19] == 4 && e[20] >> 7, "the EDID over AUX isn't one");
+  check(e[0] == 0 && e[1] == 255 && e[19] == 4 && e[20] >> 7 && e[126] == 1 && e[128] == 2, "the EDID over AUX isn't one");
+  // Without a new address, it goes on where it was.
+  aux((u8[]){0x40, 0, 0x50}, 3, a), aux((u8[]){0x40, 0, 0x50, 0, 18}, 5, a);
+  n = aux((u8[]){0x50, 0, 0x50, 0}, 4, a);
+  check(n == 2 && a[1] == e[18], "byte 18 is %02x", a[1]);
+  n = aux((u8[]){0x10, 0, 0x50, 0}, 4, a);
+  check(n == 2 && a[1] == e[19], "byte 19 is %02x", a[1]);
   n = aux((u8[]){0x10, 0, 0x33, 0}, 4, a);
   check(n == 1 && a[0] >> 4 == 4, "somebody answers at 33 (%d, %02x)", n, a[0]);
+  // HDMI's wires aren't there: nobody answers on them.
+  w32(0xc5100, 9);
+  w32(0xc5104, 1 << 30 | 1 << 25 | 4 << 16 | 0xa1);
+  check(until(0xc5108, 1 << 10, 1 << 10, 10), "a DisplayPort monitor answers on HDMI's wires");
+  w32(0xc5104, 1u << 31);
+  w32(0xc5104, 0);
+  w32(0xc5100, 0);
   check(!said("WRONG"), "a right request is called wrong");
 
   // A link: nothing's recovered without a signal, nor at another rate; then the clock, then all.

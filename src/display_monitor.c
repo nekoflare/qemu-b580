@@ -28,8 +28,8 @@ struct monitor {
   /** Its registers, if it's a DisplayPort one; what training has come to: bits, 0 for its clock, 1 for all. */
   u8 *dpcd;
   u32 trained;
-  /** What an I2C message that isn't at its end is: the first byte of its request. */
-  u8 open;
+  /** An I2C message over AUX that isn't at its end, and which way it goes. */
+  enum { NO_MESSAGE, WRITING, READING } open;
   /** I2C: who's spoken to, and where in it. */
   u32 at;
   u8 segment, offset;
@@ -212,16 +212,18 @@ u32 aux_ask(struct card *c, const struct port *q, const u8 *ask, u32 n, u8 *answ
     if (at <= 0x102 && at + size > 0x102) train(c);
     return 1;
   }
-  // Its EDID, by I2C: a message is one until a request without bit 2 (MOT).
+  // Its EDID, by I2C (drm_dp_i2c_xfer). A request without a length only says the address: with bit 2 (MOT) a message begins with it,
+  // again if there's one, and without that it ends. What has a length goes on with the message there is, or begins one.
   const bool read = kind & 1, more = kind & 4;
+  const u32 way = read ? READING : WRITING;
   bool ok = true;
-  if ((m->open | 4 << 4) != (ask[0] | 4 << 4) || read) ok = i2c_start(c, at & 127, read);
-  m->open = more ? ask[0] : 0;
-  if (!ok) return answer[0] = 4 << 4, 1;
+  if (m->open != way || (size == 0 && more)) ok = i2c_start(c, at & 127, read);
+  m->open = ok && more ? way : NO_MESSAGE;
   u32 got = 1;
-  if (read) for (u32 i = 0; i < size && i < 16; i++) answer[got++] = i2c_get(c);
-  else for (u32 i = 0; i < size && 4 + i < n; i++) i2c_put(c, ask[4 + i]);
+  if (read) for (u32 i = 0; ok && i < size && i < 16; i++) answer[got++] = i2c_get(c);
+  else for (u32 i = 0; ok && i < size && 4 + i < n; i++) ok = i2c_put(c, ask[4 + i]);
   if (!more) i2c_stop(c);
+  if (!ok) return answer[0] = 4 << 4, 1;
   return got;
 }
 
@@ -229,7 +231,8 @@ u32 aux_ask(struct card *c, const struct port *q, const u8 *ask, u32 n, u8 *answ
 
 void monitor_reset(struct card *c) {
   struct monitor *m = c->display->monitor;
-  m->at = m->segment = m->offset = m->open = 0;
+  m->at = m->segment = m->offset = 0;
+  m->open = NO_MESSAGE;
   m->trained = 0;
   // DisplayPort 1.2: 5.4 GHz, four lanes, patterns up to the third, one screen, awake.
   static const u8 can[] = {0x12, 0x14, 0xc4, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00};
