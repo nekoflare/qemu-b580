@@ -542,7 +542,7 @@ static void single(struct card *c, const struct shader *x, const char *name, boo
       for (u32 q = 0; q < i->sources && r >= 48; q++) {
         const u32 lane = (at - (i->dst.nr * 64u + i->dst.sub)) / (i->dst.hstride * type_size(i->dst.type));
         const i32 p = i->src[q].file == IMM ? -1 : eu_lane(&before[t], i, &i->src[q], true, lane);
-        if (p >= 0 && p < 128 * 64) used += snprintf(told + used, sizeof told - (size_t)used, "; source %u: %08x %08x", q, *(u32 *)(void *)(before[t].grf[0] + (p & ~3)), *(u32 *)(void *)(before[t].grf[0] + (p & ~3) + 4));
+        if (p >= 0 && p < 128 * 64) used += snprintf(told + used, sizeof told - (size_t)used, "; source %u: %08x %08x", q, *(const u32 *)(const void *)((const u8 *)before[t].grf + (p & ~3)), *(const u32 *)(const void *)((const u8 *)before[t].grf + (p & ~3) + 4));
       }
     }
   }
@@ -1196,11 +1196,11 @@ static void programs(struct card *c, u32 many, bool wild, bool memory, bool link
         const u64 a = GUEST + t * WINDOW + (orderly == 0 ? lane : slot) * 64 + by + odd, b = GUEST + REGION + t * WINDOW + slot * 64 + by;
         const u32 d = any(8) == 0 ? any(DATA_BYTES) & ~3u : any(120) * 4, e = lane * 256 + any(48) * 4 + (any(300) == 0 ? 4096 : 0) + (1u << 28);
         const u32 f = (lane * mix + first) % 16 * 32;
-        memcpy(before[t].grf[AT_PAGES] + lane * 8, &a, 8);
-        memcpy(before[t].grf[AT_REGION] + lane * 8, &b, 8);
-        memcpy(before[t].grf[AT_BUFFER] + lane * 4, &d, 4);
-        memcpy(before[t].grf[AT_SCRATCH] + lane * 4, &f, 4);
-        memcpy(before[t].grf[AT_SHARED] + lane * 4, &e, 4);
+        memcpy((u8 *)before[t].grf + AT_PAGES * 64 + lane * 8, &a, 8);
+        memcpy((u8 *)before[t].grf + AT_REGION * 64 + lane * 8, &b, 8);
+        memcpy((u8 *)before[t].grf + AT_BUFFER * 64 + lane * 4, &d, 4);
+        memcpy((u8 *)before[t].grf + AT_SCRATCH * 64 + lane * 4, &f, 4);
+        memcpy((u8 *)before[t].grf + AT_SHARED * 64 + lane * 4, &e, 4);
       }
     }
     snprintf(name, sizeof name, "%s%u", wild ? "wild" : memory ? "memory" : linked ? "links" : "program", n);
