@@ -276,6 +276,29 @@ static void video_memory(struct client *k, u64 bar2, u64 memory) {
   check(~(((u64)cfg32(k, 0x1c) << 32 | cfg32(k, 0x18)) & ~15ull) + 1 == bar2, "its size by its address");
 }
 
+/** Messages by chance, whole ones: each is answered, or it's hung up. */
+static void noise(struct client *k) {
+  static u8 to[1 << 20];
+  u64 seed = 88172645463325252ull;
+  u32 words[64];
+  for (int i = 0; i < 4000; i++) {
+    for (u32 j = 0; j < COUNT(words); j++) {
+      seed ^= seed << 13;
+      seed ^= seed >> 7;
+      seed ^= seed << 17;
+      const u32 v = (u32)(seed >> 16);
+      // Mostly small numbers and addresses there are.
+      words[j] = v % 7 == 0 ? v : v % 7 == 1 ? ONES : v % 7 == 2 ? 0 : v % 7 == 3 ? v % 16 : v % 7 == 4 ? (v & 0xfff) : (v & 0xfff000);
+    }
+    const u16 command = (u16)(seed % 19);
+    const int fds[3] = {2, k->socket, k->msi};
+    if (!client_send(k, command, seed % 50 == 0 ? (u32)seed & ~(u32)NO_REPLY : 0, words, (u32)(seed >> 40) % sizeof words, fds, seed % 5 == 0 ? 3 : 0) ||
+        client_reply(k, to, sizeof to, NULL) == -10000)
+      still_there(k, "a message by chance");
+  }
+  still_there(k, "messages by chance");
+}
+
 int main(void) {
   struct client *k = client_start(NULL);
   const int before = files(k);
@@ -286,6 +309,7 @@ int main(void) {
   resets(k);
   accesses(k);
   video_memory(k, 16 * GIB, 12 * GIB);
+  noise(k);
   still_there(k, "all that");
   // Sixteen files with a message that wants none.
   int many[16];

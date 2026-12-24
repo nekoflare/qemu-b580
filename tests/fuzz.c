@@ -1,0 +1,325 @@
+// Accesses of all kinds, by chance: none may end the card, reach past its
+// memory (make SAN=1 test sees that), or keep it busy for long. Most are
+// nearly right, as nonsense is turned away at the door: registers there are,
+// bits one at a time, entries and tables that lead to memory with commands
+// in it.
+//
+//   fuzz [MILLISECONDS [SEED]]     FUZZ_MS, FUZZ_SEED do the same
+//
+// The card is in a process of its own; this one says how it ended, after
+// which step.
+#define _GNU_SOURCE
+#include "../src/parts.h"
+#include "client.h"
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+/** What the one process tells the other. */
+struct state {
+  u64 step;
+  char doing[200];
+  /** The step that took longest, in µs. */
+  u64 longest;
+  char slow[200];
+  bool done;
+};
+static struct state *state;
+/** One step may take that long at most: a guest's CPU stands still meanwhile. (The sanitizers make it slower.) */
+enum { MOST_US = 300000 };
+
+static u64 seed;
+static u64 any(void) {
+  seed ^= seed << 13;
+  seed ^= seed >> 7;
+  seed ^= seed << 17;
+  return seed * 0x2545f4914f6cdd1dull;
+}
+static u32 below(u32 n) { return (u32)((any() >> 20) % n); }
+static bool one_in(u32 n) { return below(n) == 0; }
+static u64 us(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (u64)t.tv_sec * 1000000 + (u64)t.tv_nsec / 1000;
+}
+#define DOING(...) snprintf(state->doing, sizeof state->doing, __VA_ARGS__)
+
+// ------------------------------------------------------- what's nearly right
+
+/** Memory of both kinds that things are put into, and mapped from: 4 MiB of each. */
+enum { AREA = 4 << 20 };
+#define AREA_AT (1 * GIB)
+/** The GGTT's pages that lead there: video memory's, then the machine's. */
+enum { GGTT_VRAM = 0x10000, GGTT_SYSTEM = GGTT_VRAM + AREA / PAGE, GGTT_END = GGTT_SYSTEM + AREA / PAGE };
+
+/** An address somebody might give: mostly of the GGTT's that lead to memory. */
+static u32 ggtt_address(void) {
+  const u32 page = GGTT_VRAM + below(GGTT_END - GGTT_VRAM);
+  switch (below(8)) {
+  case 0: return (u32)any();
+  case 1: return page * PAGE + (PAGE - 4);
+  case 2: return page * PAGE + below(PAGE);
+  default: return page * PAGE;
+  }
+}
+static u32 value(u32 old) {
+  const u32 bit = BIT(below(32)), low = BIT(below(16));
+  switch (below(12)) {
+  case 0: return (u32)any();
+  case 1: return 0;
+  case 2: return ONES;
+  case 3: return bit;
+  case 4: return low << 16 | low;
+  case 5: return low << 16;
+  case 6: return old ^ bit;
+  case 7: return old | bit;
+  case 8: return below(64);
+  case 9: return 0xffff0000 | (u32)(any() & 0xffff);
+  default: return ggtt_address();
+  }
+}
+static u64 entry(void) {
+  const u64 page = below(AREA / PAGE);
+  switch (below(10)) {
+  case 0: return any();
+  case 1: return 0;
+  case 2: return (any() & 0xffffffffff000ull) | (any() & 3);
+  // Around the end of video memory.
+  case 3: return (VRAM - 2 * PAGE + below(4) * PAGE) | 3;
+  case 4: return VRAM_DSM + page * PAGE + 3;
+  default: return (AREA_AT + page * PAGE) | (one_in(2) ? 3 : 1) | (u64)below(4) << 52;
+  }
+}
+/** A page of tables' entries that lead back into the area. */
+static u64 table_entry(void) {
+  u64 e = (AREA_AT + (u64)below(AREA / PAGE) * PAGE) | 3;
+  if (one_in(2)) e |= 0x800;
+  if (one_in(4)) e |= 0x80;
+  if (one_in(16)) e |= 0x200;
+  return one_in(12) ? any() : e;
+}
+/** Words as a ring or a batch has them: some commands with their right lengths, and what goes with them. */
+static u32 command(void) {
+  static const u32 known[] = {
+      0x00000000, 0x01000000, 0x02800000, 0x02800101, 0x04000000, 0x04000001, 0x05000000, 0x05000001, 0x10400002, 0x10000002, 0x11080001,
+      0x11081001, 0x12480002, 0x13004002, 0x13000001, 0x14800002, 0x15000001, 0x17000003, 0x18800001, 0x18800101, 0x1a000001, 0x1c004003,
+      0x5c000000, 0x6904000a, 0x7a000004, 0x7a000204, 0x54c00008, 0x51000010, 0x52000010, 0x5240000e, 0x5a000000, 0x60040000,
+  };
+  switch (below(8)) {
+  case 0: return (u32)any();
+  // Any client's, with any opcode, and few words.
+  case 1: return below(8) << 29 | below(64) << 23 | below(4) << 16 | below(20);
+  // 3D's and compute's.
+  case 2: return 0x60000000 | below(4) << 27 | below(8) << 24 | below(256) << 16 | below(20);
+  default: return known[below(COUNT(known))] ^ (one_in(6) ? BIT(below(32)) : 0);
+  }
+}
+static u8 *area(struct card *c, bool system) {
+  return system ? guest(c, AREA_AT, AREA, true, "the test") : vram(c, AREA_AT, AREA, "the test");
+}
+static void put_page(struct card *c) {
+  u8 *a = area(c, one_in(2));
+  if (a == NULL) return;
+  u8 *page = a + below(AREA / PAGE) * PAGE;
+  const u32 kind = below(6);
+  DOING("puts a page of kind %u at %zx", kind, (size_t)(page - a));
+  for (u32 i = 0; i < PAGE;) {
+    u64 v;
+    u32 n = 4;
+    switch (kind) {
+    case 0: v = any(), n = 8; break;
+    case 1: v = table_entry(), n = 8; break;
+    case 2:
+      v = command();
+      memcpy(page + i, &v, 4);
+      // (Its other words: addresses and numbers.)
+      for (u32 k = below(6); k > 0 && i + 8 <= PAGE; k--) {
+        i += 4;
+        v = value(0);
+        memcpy(page + i, &v, 4);
+      }
+      break;
+    case 3: v = ggtt_address(); break;
+    case 4: v = value(0); break;
+    default: v = 0;
+    }
+    memcpy(page + i, &v, n);
+    i += n;
+  }
+}
+/** A context's image, as far as it's one for the engine: its registers' offsets and what's in them. */
+static u32 put_context(struct card *c, enum engine e) {
+  u8 *a = area(c, false);
+  const u32 page = below(AREA / PAGE - 8), at = (GGTT_VRAM + page) * PAGE;
+  u32 *w = (u32 *)(a + (page + 1) * PAGE);
+  const u32 base = ENGINE[e].base;
+  static const u16 first[] = {0x244, 0x34, 0x30, 0x38, 0x3c, 0x168, 0x140, 0x110, 0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
+  static const u16 second[] = {0x3a8, 0x3ac, 0x108, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270};
+  memset(w, 0, PAGE);
+  w[1] = 0x11081000 | (2 * COUNT(first) - 1);
+  for (u32 i = 0; i < COUNT(first); i++) w[2 + 2 * i] = base + first[i];
+  w[0x21] = 0x11081000 | (2 * COUNT(second) - 1);
+  for (u32 i = 0; i < COUNT(second); i++) w[0x22 + 2 * i] = base + second[i];
+  w[3] = 0x00090009;
+  w[5] = one_in(8) ? value(0) : below(16) * 8;
+  w[7] = one_in(8) ? value(0) : below(512) * 8;
+  w[9] = one_in(8) ? value(0) : (GGTT_VRAM + below(AREA / PAGE)) * PAGE;
+  w[0xb] = one_in(8) ? value(0) : 0x3001;
+  const u64 root = table_entry();
+  w[0x31] = (u32)(root >> 32);
+  w[0x33] = (u32)root;
+  if (one_in(3)) w[below(1024)] = value(0);
+  return at;
+}
+
+// ------------------------------------------------------------------- steps
+
+static struct reg **all;
+static u32 known;
+
+static void step(struct card *c) {
+  const u32 what = below(100);
+  if (what < 40) {
+    struct reg *r = all[below(known)];
+    const u32 v = value(r->value);
+    DOING("writes %x to %s (%x)", v, r->name, r->at);
+    mmio_write(c, r->at, v);
+  } else if (what < 55) {
+    struct reg *r = all[below(known)];
+    DOING("reads %s (%x)", r->name, r->at);
+    mmio_read(c, r->at);
+  } else if (what < 58) {
+    const u32 at = below(2 << 20) * 4, v = (u32)any();
+    DOING("writes %x to %x, and reads it", v, at);
+    mmio_write(c, at, v);
+    mmio_read(c, at);
+  } else if (what < 68) {
+    const u32 page = one_in(6) ? below(1 << 20) : GGTT_VRAM + below(GGTT_END - GGTT_VRAM);
+    const u64 e = entry();
+    DOING("writes %llx to the GGTT's entry %x", (unsigned long long)e, page);
+    ggtt_entry_write(c, page, e);
+  } else if (what < 78) {
+    put_page(c);
+  } else if (what < 86) {
+    const enum engine e = below(ENGINES);
+    const u32 at = put_context(c, e);
+    DOING("runs the context at %x on %s", at, ENGINE[e].name);
+    engine_run(c, e, at | (one_in(2) ? 0x119 : 0x19));
+  } else if (what < 88) {
+    const enum engine e = below(ENGINES);
+    DOING("has %s look, let go, or end", ENGINE[e].name);
+    if (one_in(2)) engine_look(c, e);
+    else if (one_in(2)) engine_take_off(c, e);
+    else engine_kill(c, e);
+  } else if (what < 97) {
+    DOING("a turn");
+    card_turn(c);
+  } else if (what < 98) {
+    const u32 at = below(1024) * 4, v = value(0);
+    DOING("writes %x to configuration space %x", v, at);
+    // (Asleep, or no bus master, it's of no use to this test for long.)
+    config_write(c, at, &v, 4);
+    config_write(c, 0xd4, (u8[]){0, 0}, 2);
+    config_write(c, 4, (u8[]){6, 0}, 2);
+  } else if (what < 99) {
+    if (!one_in(8)) return;
+    DOING("a reset");
+    card_reset(c);
+    config_write(c, 4, (u8[]){6, 0}, 2);
+  } else {
+    // The machine's memory goes, and comes back.
+    DOING("unmaps memory");
+    guest_unmap(c, AREA_AT, AREA, false);
+    card_turn(c);
+    const int f = memfd_create("machine-memory", MFD_CLOEXEC);
+    if (f < 0 || ftruncate(f, AREA) != 0 || guest_map(c, AREA_AT, AREA, 0, f, !one_in(8)) != 0) abort();
+  }
+}
+
+static void put_back(struct card *c) {
+  // What makes the rest reachable: the GGTT's entries, both domains awake.
+  for (u32 i = 0; i < AREA / PAGE; i++) {
+    if (one_in(2)) ggtt_entry_write(c, GGTT_VRAM + i, (AREA_AT + (u64)i * PAGE) | 3);
+    if (one_in(2)) ggtt_entry_write(c, GGTT_SYSTEM + i, (AREA_AT + (u64)i * PAGE) | 1);
+  }
+  mmio_write(c, 0xa188, 0x00010001);
+  mmio_write(c, 0xa278, 0x00010001);
+}
+
+static void run(u64 ms) {
+  static struct card card;
+  struct card *c = &card;
+  c->o.verbose = true;
+  card_new(c);
+  const int f = memfd_create("machine-memory", MFD_CLOEXEC);
+  if (f < 0 || ftruncate(f, AREA) != 0 || guest_map(c, AREA_AT, AREA, 0, f, true) != 0) abort();
+  config_write(c, 4, (u8[]){6, 0}, 2);
+  all = calloc(2 << 20, sizeof *all);
+  for (u32 at = 0; at < 8 << 20; at += 4)
+    if (reg_find(c, at) != NULL) all[known++] = reg_find(c, at);
+  const u64 end = us() + ms * 1000;
+  for (u64 from = us(); from < end;) {
+    if (state->step % 5000 == 0) {
+      put_back(c);
+      say_forget(c);
+      // (What it says fills no disk.)
+      if (ftruncate(2, 0) == 0) lseek(2, 0, SEEK_SET);
+    }
+    state->step++;
+    step(c);
+    const u64 now = us();
+    if (now - from > state->longest) {
+      state->longest = now - from;
+      strcpy(state->slow, state->doing);
+    }
+    from = now;
+  }
+  state->done = true;
+}
+
+int main(int n, char **args) {
+  const char *time = n > 1 ? args[1] : getenv("FUZZ_MS"), *with = n > 2 ? args[2] : getenv("FUZZ_SEED");
+  const u64 ms = time != NULL ? strtoull(time, NULL, 0) : 400;
+  const u64 began = with != NULL ? strtoull(with, NULL, 0) : 1;
+  state = mmap(NULL, sizeof *state, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  const pid_t child = fork();
+  if (child == 0) {
+    mkdir("tmp", 0777);
+    if (freopen("tmp/fuzz-card.txt", "w+", stderr) == NULL) _exit(3);
+    setvbuf(stderr, NULL, _IOFBF, 1 << 16);
+    seed = began * 0x9e3779b97f4a7c15ull | 1;
+    run(ms);
+    fflush(stderr);
+    _exit(0);
+  }
+  // It has as long as it was given, and some more for its last step.
+  int status = 0;
+  bool stuck = true;
+  u64 last = ~0ull;
+  for (u64 since = us(); us() - since < 20000000;) {
+    if (waitpid(child, &status, WNOHANG) == child) {
+      stuck = false;
+      break;
+    }
+    if (state->step != last) {
+      last = state->step;
+      since = us();
+    }
+    usleep(2000);
+  }
+  if (stuck) {
+    kill(child, SIGKILL);
+    waitpid(child, &status, 0);
+  }
+  printf("%llu steps, the longest %llu us: %s\n", (unsigned long long)state->step, (unsigned long long)state->longest, state->slow);
+  if (!stuck && WIFEXITED(status) && WEXITSTATUS(status) == 0 && state->done && state->longest < MOST_US) return 0;
+  printf("%s in step %llu of seed %llu: it %s; what the card said: tmp/fuzz-card.txt\n",
+         stuck ? "stuck" : state->done ? "too slow" : "ended", (unsigned long long)state->step, (unsigned long long)began, state->doing);
+  return 1;
+}
