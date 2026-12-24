@@ -368,6 +368,8 @@ void gpu_start(struct card *c) {
   g->c = c;
   const char *const rule = getenv("GPU_RULE");
   g->always = rule != NULL && strcmp(rule, "always") == 0;
+  const char *const says = getenv("GPU_SAYS");
+  g->tells = says != NULL && strcmp(says, "draws") == 0;
   pthread_mutex_init(&g->programs->lock, NULL);
   pthread_cond_init(&g->programs->changed, NULL);
   sigset_t none, was;

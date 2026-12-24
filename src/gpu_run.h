@@ -19,6 +19,8 @@ struct gpu {
   struct gpu_samplers *samplers;
   /** For tests: programs are waited for, and nothing's left to the CPU because that may be faster. */
   bool always;
+  /** $GPU_SAYS is "draws": what each draw that it had a part in took. */
+  bool tells;
   struct gpu_programs *programs;
   /** gpu_batch.c's, for each of two batches: what threads begin with; what they leave; and that of it which the CPU wants, where it has it. */
   struct gpu_room {
