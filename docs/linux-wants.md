@@ -49,3 +49,13 @@ And of both:
   (`0x1d8000`) too: only MI commands are asked of them by the kernel.
   Interrupts: `GT_INTR_DW1`, bits 0, 2, 31, 30; class 1 (decode) and 2
   (enhance), masks `0x1900a8`, `0x1900ac`, `0x1900d0`, enabled by `0x190034`.
+
+## The flash
+
+`rom` has it (`src/flash.c`). Besides what the display reads, xe tells
+`mtd_intel_dg.c` of it, if that's loaded, which reads region 0, the
+descriptor: at `0x10` `0x0ff0a55a`; at `0x18`, bits 7:0, a sixteenth of where
+the masters' rights are (`+0xc` of that: regions 0 to 11 from bit 8 on, 12 to
+15 from bit 0); the regions from `0x40` on, a word each, first and last page.
+`0x102088` erases, `0x1020b0` bits 2:0 are errors, forgotten by writing them;
+`0x102044` is the upper half of 64 bits read at once.

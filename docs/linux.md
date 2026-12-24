@@ -7,6 +7,9 @@ in `tmp/NAME-card.txt`. How far it gets:
 
 - The probe begins: `xe` binds to `8086:e20b`, maps BAR 0, and reads `GMD_ID`
   of graphics and display.
+- GT and memory: both GTs wake up and are told apart, it finds 12 GiB of which
+  11.93 are free, stolen memory, compression's state, and goes on until it
+  sets up GuC.
 
 Tried with 7.3.3. What it still wants of the parts is in
 [linux-wants.md](linux-wants.md).
