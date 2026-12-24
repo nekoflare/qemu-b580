@@ -250,8 +250,11 @@ static struct tlb *my_tlb(struct card *c) {
   mine->of = c;
   return mine;
 }
+/** Addresses have 48 bits, whose uppermost may be repeated above them, as CPUs want it ("canonical"). */
+static u64 plain(u64 va) { return va >> 47 == 0x1ffff ? va & 0xffffffffffffull : va; }
 void tlb_forget(struct card *c, u32 asid, u64 va, u64 size) {
   struct tables *m = c->tables;
+  va = plain(va);
   if (m == NULL || size == 0) return;
   const u32 n = m->n_told;
   m->told[n % TOLD].asid = asid;
@@ -326,7 +329,7 @@ static bool walk(struct card *c, u64 root, u64 page, struct way *w, who_t who) {
 }
 static struct way *way(struct card *c, const struct space *s, u64 va, who_t who) {
   const u64 page = va & ~(u64)(PAGE - 1);
-  struct way *w = &my_tlb(c)->way[((page / PAGE) ^ (page >> 21) ^ s->asid * 0x9e5u ^ (s->root >> 12) * 0x61u) % WAYS];
+  struct way *w = &my_tlb(c)->way[((page / PAGE) ^ (page >> 21) ^ (page >> 30) ^ (page >> 39) ^ s->asid * 0x9e5u ^ (s->root >> 12) * 0x61u) % WAYS];
   if (w->there && w->page == page && w->asid == s->asid && w->root == s->root && !forgotten(c->tables, w)) {
     bool same = true;
     for (int i = w->level; i <= 4; i++) same &= __atomic_load_n(w->at[i], __ATOMIC_RELAXED) == w->was[i];
@@ -354,6 +357,7 @@ static struct way *way(struct card *c, const struct space *s, u64 va, who_t who)
 u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who) {
   // (A null page's: what's read there is 0, and what's written is lost.)
   static _Thread_local u8 nothing[PAGE];
+  va = plain(va);
   struct way *w = way(c, s, va, who);
   if (w == NULL) return NULL;
   if (pat != NULL) *pat = w->pat;

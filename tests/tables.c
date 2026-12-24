@@ -93,6 +93,13 @@ static void spaces(void) {
   check(!space_write(c, &s, va + 0x1000, &v, 4, "rcs0", &fault) && fault == va + 0x1000, "a page that's only read is written");
   check(!said("TLB"), "a TLB is wrong");
 
+  // The same address as a CPU has it, with bit 47 repeated.
+  const u64 high = 0x800000000000ull | va;
+  put(ROOT, L3 | 3);
+  put(L3 + 256 * 8, L2 | 3);
+  check(space_read(c, &s, 0xffff800000000000ull | va, &v, 4, "rcs0", NULL) && v == 0x11, "a canonical address isn't there");
+  check(space_read(c, &s, high, &v, 4, "rcs0", NULL) && v == 0x11, "nor a plain one");
+
   // Bound otherwise.
   put(L0, 0x201000 | 0x803);
   check(space_read(c, &other, va, &v, 4, "rcs0", NULL) && v == 0x33, "another space's: %x", v);

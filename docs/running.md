@@ -21,6 +21,7 @@ card is another `b580`, with another socket.
 | `--fatal wrong` | the card stops at the first mistake: it does nothing more, and every register reads as all ones, as with a card that's gone. The other kinds are `danger` and `unknown` |
 | `--explain` | below a message, the first time, what the hardware does there, and where Linux does it right |
 | `--trace` | every access to a register, the GGTT and configuration space, in words, and the messages to GuC |
+| `--watch-ggtt` | every write of the GGTT's table comes to the card, instead of to memory QEMU maps: only so does it notice an entry that's used before it's sure to be there, or more than 1100 in one go (Wa_22019338487). It takes 80 µs for each, so more than a minute for the whole table |
 | `--verbose` | notes, too: what's unusual, but not wrong |
 | `--bar2 256M` | a computer without "resizable BAR": the CPU sees only the first 256 MiB of video memory |
 | `--vram 2G` | less memory, for a driver to run out of |

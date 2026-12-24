@@ -185,6 +185,17 @@ static u32 clock_read(struct card *c, struct reg *r) {
   // 8:0 the clock in 50/3 MHz, 12:9 the state: 3 is C6.
   return awake(c, gt_of(r->at) == 1 ? MEDIA : GT) ? r->value : 3u << 9;
 }
+/** Without GuC's SLPC a driver asks for a clock itself: what it gets is within what the fuses allow. */
+static u32 clock_asked(struct card *c, struct reg *r, u32 now, u32 old) {
+  const int gt = gt_of(r->at) == 1;
+  const u32 cap = peek(c, gt ? 0x138020 : 0x138000), most = FIELD(cap, 8, 0), least = FIELD(cap, 24, 16);
+  u32 v = FIELD(now, 31, 23);
+  if (v > most)
+    say(c, WRONG, "RPNSWREQ (%x) asks for %u MHz, and %u are the most this card has (138000): it gets those", r->at, v * 50 / 3, most * 50 / 3);
+  v = v > most ? most : v < least ? least : v;
+  if (!gt_guc_runs(c, gt)) poke(c, gt * MEDIA_GT + 0xc60, v);
+  return now;
+}
 static u32 gmd_id_write(struct card *c, struct reg *r, u32 now, u32 old) {
   ggtt_drained(c, true);
   return old;
@@ -237,7 +248,7 @@ static void both(struct card *c, int which) {
   // 38.4 MHz the crystal, half of it for timestamps.
   reg(c, gt + 0xd00, "RPM_CONFIG0", 0x80000014, 0);
   // What's asked for without GuC: 31:23, in 50/3 MHz.
-  reg(c, gt + 0xa008, "RPNSWREQ", 0x06000000, ONES);
+  reg(c, gt + 0xa008, "RPNSWREQ", 0x06000000, ONES)->write = clock_asked;
   reg(c, gt + 0xa024, "RP_CONTROL", 0, ONES);
   reg(c, gt + 0xa090, "RC_CONTROL", 0, ONES);
   reg(c, gt + 0xa094, "RC_STATE", 0, ONES);
