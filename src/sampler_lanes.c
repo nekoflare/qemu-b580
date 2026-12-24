@@ -916,7 +916,7 @@ INLINE void raw_at(const struct plan *p, const u8 *base, uints at, enum reading 
   }
 }
 /** Eight texels of four halves, each component by itself. */
-INLINE void halves_at(const u8 *base, uints at, floats t[4]) {
+INLINE void halves_at(const struct plan *p, const u8 *base, uints at, floats t[4]) {
   __m256i a, b;
   longs_at(base, at, &a, &b);
   const __m256i pairs = _mm256_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15, 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15);
@@ -926,14 +926,14 @@ INLINE void halves_at(const u8 *base, uints at, floats t[4]) {
   t[0] = (floats)_mm256_cvtph_ps(_mm256_castsi256_si128(rg));
   t[1] = (floats)_mm256_cvtph_ps(_mm256_extracti128_si256(rg, 1));
   t[2] = (floats)_mm256_cvtph_ps(_mm256_castsi256_si128(ba));
-  t[3] = (floats)_mm256_cvtph_ps(_mm256_extracti128_si256(ba, 1));
+  if (p->wants & 8) t[3] = (floats)_mm256_cvtph_ps(_mm256_extracti128_si256(ba, 1));
 }
 /** Texels as they are. */
 INLINE void as_they_are(const struct plan *p, const u8 *base, uints at, enum reading how, floats out[4]) {
   if (how == HALVES) {
-    halves_at(base, at, out);
+    halves_at(p, base, at, out);
     // (A half that's no number may be one of those that the CPU changes.)
-    const floats none_of = (out[0] - out[0]) + (out[1] - out[1]) + (out[2] - out[2]) + (out[3] - out[3]);
+    const floats alpha = p->wants & 8 ? out[3] - out[3] : all(0), none_of = (out[0] - out[0]) + (out[1] - out[1]) + (out[2] - out[2]) + alpha;
     if (bits_of(none_of != none_of) == 0) return;
     how = OF_8;
   }
@@ -1060,8 +1060,9 @@ INLINE bool eager(struct call *k, const struct spots *q, const struct sizes *s, 
     return true;
   }
   if (how == HALVES) {
-    for (u32 n = 0; n < 4; n++) halves_at(base, at[n], t[n]);
-    for (u32 i = 0; i < 4; i++) out[i] = (t[0][i] * qx + t[1][i] * px) * qy + (t[2][i] * qx + t[3][i] * px) * py;
+    for (u32 n = 0; n < 4; n++) halves_at(p, base, at[n], t[n]);
+    for (u32 i = 0; i < 4; i++)
+      if (i < 3 || (p->wants & 8)) out[i] = (t[0][i] * qx + t[1][i] * px) * qy + (t[2][i] * qx + t[3][i] * px) * py;
     return true;
   }
   uints w[4][4];
@@ -1675,30 +1676,32 @@ INLINE __m128i to_halves(floats x) {
 INLINE void give(const struct plan *p, u8 *to, u32 from, u32 lanes, answer out) {
   if (p->gives_numbers) out[4] = all(0), out[5] = (floats)word_all(p->one);
   const u8 *const answers = (const u8 *)out;
+  // (Taken out of the plan first: for all the compiler knows it may be written to by what goes back.)
+  const u32 n = p->give_n, apart = p->back, where[4] = {p->give_at[0], p->give_at[1], p->give_at[2], p->give_at[3]};
   if (!p->small_back) {
     u8 *at = to + from * 4;
     if (lanes == 255) {
-      for (u32 i = 0; i < p->give_n; i++, at += p->back) _mm256_storeu_ps((float *)(void *)at, *(const __m256 *)(const void *)(answers + p->give_at[i]));
+      for (u32 i = 0; i < n; i++, at += apart) _mm256_storeu_ps((float *)(void *)at, *(const __m256 *)(const void *)(answers + where[i]));
       return;
     }
     const ints mask = mask_of(lanes);
-    for (u32 i = 0; i < p->give_n; i++, at += p->back) {
+    for (u32 i = 0; i < n; i++, at += apart) {
       const floats was = (floats)_mm256_loadu_ps((const float *)(const void *)at);
-      _mm256_storeu_ps((float *)(void *)at, (__m256)choose(mask, *(const floats *)(const void *)(answers + p->give_at[i]), was));
+      _mm256_storeu_ps((float *)(void *)at, (__m256)choose(mask, *(const floats *)(const void *)(answers + where[i]), was));
     }
     return;
   }
   const ints mask = mask_of(lanes);
   const __m128i narrow = _mm_packs_epi32(_mm256_castsi256_si128((__m256i)mask), _mm256_extracti128_si256((__m256i)mask, 1));
-  for (u32 i = 0; i < p->give_n; i++) {
-    const floats x = *(const floats *)(const void *)(answers + p->give_at[i]);
+  for (u32 i = 0; i < n; i++) {
+    const floats x = *(const floats *)(const void *)(answers + where[i]);
     __m128i h;
     if (p->floats) h = to_halves(x);
     else {
       const __m256i low = _mm256_and_si256((__m256i)x, _mm256_set1_epi32(0xffff));
       h = _mm_packus_epi32(_mm256_castsi256_si128(low), _mm256_extracti128_si256(low, 1));
     }
-    __m128i *const at = (__m128i *)(void *)(to + i * p->back + from * 2);
+    __m128i *const at = (__m128i *)(void *)(to + i * apart + from * 2);
     _mm_storeu_si128(at, _mm_blendv_epi8(_mm_loadu_si128(at), h, narrow));
   }
 }

@@ -563,6 +563,8 @@ static void speed(const char *only, bool timed) {
       {"BC5 trilinear", 394, TYPE_2D, TILE4, 1024, 11, 1, 1, 3, 0, 0, 1.7f, 0.3f, 0.1f},
       {"BC7 sRGB trilinear", 419, TYPE_2D, TILE64, 1024, 11, 1, 1, 3, 0, 0, 1.7f, 0.3f, 0.1f},
       {"RGBA16F bilinear", 132, TYPE_2D, TILE4, 1024, 1, 1, 1, 0, 2, 0, 0.7f, 0.3f, 0.1f},
+      {"RGBA16F blurred", 132, TYPE_2D, TILE4, 1024, 1, 1, 1, 0, 2, 0, 1, 0, 0.3f},
+      {"RGBA16F enlarged", 132, TYPE_2D, TILE4, 1024, 1, 1, 1, 0, 2, 0, 0.5f, 0, 0.3f},
       {"R11G11B10F bilinear", 211, TYPE_2D, TILE4, 1024, 1, 1, 1, 0, 2, 0, 0.5f, 0, 0.1f},
       {"shadow D32 bilinear", 216, TYPE_2D, TILE4, 1024, 1, 1, 1, 0, 4, 25, 1.7f, 0.3f, 0.1f},
       {"cube RGBA8 bilinear", 199, TYPE_CUBE, TILE4, 512, 1, 1, 1, 0, 2, 0, 0.7f, 0.3f, 0.1f},
