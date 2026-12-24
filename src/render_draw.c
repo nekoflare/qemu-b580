@@ -65,6 +65,20 @@ static bool vertex_state(struct worker *w, struct draw *d) {
         to->format = NULL;
       }
     }
+    if (to->format != NULL) {
+      const u32 *b = s->buffers[to->buffer];
+      to->from = get(b, VB_BufferStartingAddress);
+      to->size = get(b, VB_BufferSize);
+      to->pitch = (u32)get(b, VB_BufferPitch);
+      to->null = on(b, VB_NullVertexBuffer);
+      to->one = format_is_float(to->format) ? as_bits(1) : 1;
+      // Numbers of 32 bits, one after the other, are as a shader has them.
+      u32 plain = 0;
+      while (plain < 4 && to->format->c[plain].bits == 32 && to->format->c[plain].at == plain * 32 &&
+             (to->format->c[plain].type == CH_SF || to->format->c[plain].type == CH_UI || to->format->c[plain].type == CH_SI))
+        plain++;
+      if (d->fast && plain * 4 == to->bytes && to->format->spread == SPREAD_NONE) to->plain = (u8)plain;
+    }
     if (s->instancing[i][0] >> 8 & 1) to->step = most(1, s->instancing[i][1]);
     to->components = packs ? packing[1 + i / 8] >> i % 8 * 4 & 15 : 15;
     for (u32 k = 0; k < 4; k++)
@@ -150,14 +164,21 @@ static bool fetch(struct worker *w, struct draw *d, u32 index, u32 instance, u32
     const struct element *e = &d->elements[i];
     union texel t = {.u = {0, 0, 0, 0}};
     if (e->format != NULL) {
-      const u32 *b = d->state->buffers[e->buffer];
       const u32 n = e->step > 0 ? d->start_instance + instance / e->step : index + (d->indexed ? (u32)d->base : 0);
-      const u64 at = (u64)n * get(b, VB_BufferPitch) + e->offset;
-      u8 bytes[32] = {0};
-      if (!on(b, VB_NullVertexBuffer) && at + e->bytes <= get(b, VB_BufferSize)) {
-        if (!reach_read(&w->reach, get(b, VB_BufferStartingAddress) + at, bytes, e->bytes)) return false;
-        texel_decode(e->format, bytes, &t);
-      } else if (!on(b, VB_NullVertexBuffer)) {
+      const u64 at = (u64)n * e->pitch + e->offset;
+      if (!e->null && at + e->bytes <= e->size) {
+        const u64 from = e->from + at;
+        u8 bytes[32] = {0};
+        const u8 *there = from % PAGE + e->bytes <= PAGE ? reach_at(&w->reach, from, false) : bytes;
+        if (there == NULL || (there == bytes && !reach_read(&w->reach, from, bytes, e->bytes))) return false;
+        if (e->plain > 0) {
+          t.u[3] = e->one;
+          for (u32 k = 0; k < e->plain; k++) memcpy(&t.u[k], there + k * 4, 4);
+        } else {
+          if (there != bytes) memcpy(bytes, there, e->bytes);
+          texel_decode(e->format, bytes, &t);
+        }
+      } else if (!e->null) {
         if (d->state->buffers[e->buffer][3] == 0)
           say(d->x->c, WRONG, "%s: vertex element %u is read from buffer %u, whose size is 0: all of it is 0", d->x->job.who, i, e->buffer);
         else
@@ -259,11 +280,13 @@ static bool shade_some(struct worker *w, struct draw *d, u32 first) {
   }
   const u32 start = d->vs.start + d->vs.push_grfs;
   if (t != NULL) grf_given(t, start, (d->inputs_n + 7) / 8 * 8);
+  // (Numbers may be counted into places past the last element.)
+  const bool numbers = d->vertex_id.there || d->instance_id.there || d->xp[0].there || d->xp[1].there || d->xp[2].there;
+  memset(words, 0, sizeof words);
   for (u32 lane = 0; lane < n; lane++) {
     const u32 at = d->urb_at + (first + lane) * d->urb_entry;
-    memset(words, 0, sizeof words);
     if (!fetch(w, d, d->batch.vertex[first + lane].index, d->batch.vertex[first + lane].instance, words)) return pool_goes_on(w);
-    counted(d, d->batch.vertex[first + lane].index, d->batch.vertex[first + lane].instance, words);
+    if (numbers) counted(d, d->batch.vertex[first + lane].index, d->batch.vertex[first + lane].instance, words);
     if (t == NULL) {
       // Without a shader, elements are the vertex as it is: its header, its position and so on.
       memset(d->urb + at, 0, d->urb_entry);
@@ -574,6 +597,7 @@ static bool primitive_state(struct worker *w, struct draw *d) {
   if (d->attributes > 0 && (d->first_slot + d->slots) * 16 > d->urb_entry)
     say(d->x->c, WRONG, "%s: 3DSTATE_SBE reads up to byte %u of a vertex, and its URB entry has %u (3DSTATE_URB_ALLOC_VS)", d->x->job.who,
         (d->first_slot + d->slots) * 16, d->urb_entry);
+  raster_state(d);
   return true;
 }
 

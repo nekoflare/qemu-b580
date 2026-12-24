@@ -60,6 +60,20 @@ struct element {
   u32 step;
   /** Components that a shader gets. */
   u32 components;
+  /** Of the buffer: where element 0 is, from one to the next, and how many bytes the buffer has. */
+  u64 from, size;
+  u32 pitch;
+  bool null;
+  /** So many numbers of 32 bits, as they are; 0: they've to be unpacked. The fourth is `one` if it isn't there. */
+  u8 plain;
+  u32 one;
+};
+/** Where an attribute's value comes from, for a primitive's front or back: the vertex's word, or a constant for some components. */
+struct origin {
+  u16 word;
+  bool there, flat;
+  /** Components that are overridden, and how. */
+  u8 overridden, constant;
 };
 /** The blending of a target. */
 struct blend {
@@ -112,6 +126,7 @@ struct draw {
   i32 scissors[16][4], rectangle[4];
   /** The fragment's inputs: so many, from this slot of a vertex on, and slots that are read. */
   u32 attributes, first_slot, slots;
+  struct origin origins[2][ATTRIBUTES];
   u32 clip_planes, cull_planes;
 
   // Pixels.
@@ -194,6 +209,8 @@ struct square {
   /** For threads that are for one sample of each pixel: which. */
   u8 sample;
 };
+/** Where attributes come from: once for a draw. */
+void raster_state(struct draw *d);
 /** Clips and sets up one primitive, as the `at`th that's ready; how many come of it: 0, 1, or one for each edge if it's only an outline. */
 u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 at);
 /** Draws all that are ready. */

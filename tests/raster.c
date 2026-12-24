@@ -163,7 +163,8 @@ struct scene {
   /** To depth, before: by a command of its own. */
   bool clears;
   float clear_to;
-  bool samples_apart;
+  /** Of the attributes in memory: 0, or others. */
+  u32 attribute[2];
   /** Bytes of each buffer that are looked at. */
   u32 used[BUFFERS_N];
 };
@@ -292,7 +293,7 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
   for (u32 i = 0; i < 4; i++) {
     u32 *const e = &ve[1 + i * 2];
     put(e, VE_Valid, 1);
-    put(e, VE_SourceElementFormat, i == 0 ? 2 : 0);
+    put(e, VE_SourceElementFormat, i == 0 ? 2 : i == 1 ? 0 : s->attribute[i - 2]);
     put(e, VE_SourceElementOffset, i * 16);
     put(e, VE_Component0Control, 1), put(e, VE_Component1Control, 1), put(e, VE_Component2Control, 1), put(e, VE_Component3Control, 1);
   }
@@ -496,6 +497,8 @@ static bool random_scene(struct scene *s) {
   s->rectangle[3] = one_in(4) ? below(h) : h - 1 + 4 * below(2);
   if (one_in(4)) s->rectangle[0] = below(s->rectangle[2] + 1), s->rectangle[1] = below(s->rectangle[3] + 1);
 
+  if (one_in(5))
+    for (u32 i = 0; i < 2; i++) s->attribute[i] = whole ? ONE_OF(2, 1, 66, 134, 135, 215) : ONE_OF(64, 133, 216, 132, 199, 128);
   // Vertices: large ones, small ones, thin ones, on whole pixels or halves, behind the eye.
   const u32 all = 3 + below(one_in(3) ? 900 : 120);
   s->vertices = all;

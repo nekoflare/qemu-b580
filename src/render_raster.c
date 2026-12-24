@@ -11,56 +11,71 @@ static const u32 HEADER_LAYER = 1, HEADER_VIEWPORT = 2, HEADER_SIZE = 3, POSITIO
 
 static const u32 *corner_words(const struct draw *d, u32 v) { return (const u32 *)(void *)(d->urb + d->urb_at + v * d->urb_entry); }
 
+void raster_state(struct draw *d) {
+  const u32 *sbe = d->sbe;
+  const bool swizzles = on(sbe, SBE_AttributeSwizzleEnable);
+  const u32 flat = (u32)get(sbe, SBE_ConstantInterpolationEnable);
+  const u32 number_at = (u32)get(sbe, SBE_PrimitiveIDOverrideAttributeSelect), number_of = FIELD(sbe[1], 19, 16);
+  for (u32 back = 0; back < 2; back++)
+    for (u32 i = 0; i < d->attributes; i++) {
+      u32 slot = i, constant = 0, overridden = 0;
+      if (swizzles && i < 16) {
+        const u32 a = d->swizzle[1 + i / 2] >> i % 2 * 16 & 0xffff;
+        slot = (u32)get(&a, ATT_SourceAttribute);
+        const u32 how = (u32)get(&a, ATT_SwizzleSelect);
+        // (Two colors, one after the other, for the front and the back.)
+        if ((how & 1) && back) slot++;
+        overridden = FIELD(a, 15, 12);
+        constant = (u32)get(&a, ATT_ConstantSource);
+      }
+      if (i == number_at && number_of != 0) {
+        overridden = number_of;
+        constant = 3;
+      }
+      const u32 word = (d->first_slot + slot) * 4;
+      d->origins[back][i] = (struct origin){.word = (u16)word, .there = (word + 4) * 4 <= d->urb_entry, .flat = flat >> i & 1, .overridden = (u8)overridden,
+                                            .constant = (u8)constant};
+    }
+}
 /** The values pixels get between corners: for each component one at the first corner, and what two shares add to it. */
 static void attributes(struct draw *d, const u32 *const *v, u32 corners, u32 provoking, const struct prim *p, bool point, float (*to)[16]) {
   const u32 *sbe = d->sbe;
-  const bool swizzles = on(sbe, SBE_AttributeSwizzleEnable);
-  const u32 flat = (u32)get(sbe, SBE_ConstantInterpolationEnable), sprites = point ? (u32)get(sbe, SBE_PointSpriteTextureCoordinateEnable) : 0;
-  const u32 number_at = (u32)get(sbe, SBE_PrimitiveIDOverrideAttributeSelect), number_of = FIELD(sbe[1], 19, 16);
+  const u32 sprites = point ? (u32)get(sbe, SBE_PointSpriteTextureCoordinateEnable) : 0;
+  // (Five components in each register, of three numbers.)
+  float *three = to[0];
+  u32 in_register = 0;
   for (u32 i = 0; i < d->attributes; i++) {
-    u32 slot = i, constant = 0, overridden = 0;
-    if (swizzles && i < 16) {
-      const u32 a = d->swizzle[1 + i / 2] >> i % 2 * 16 & 0xffff;
-      slot = (u32)get(&a, ATT_SourceAttribute);
-      const u32 how = (u32)get(&a, ATT_SwizzleSelect);
-      // (Two colors, one after the other, for the front and the back.)
-      if ((how & 1) && p->back) slot++;
-      overridden = FIELD(a, 15, 12);
-      constant = (u32)get(&a, ATT_ConstantSource);
-    }
-    if (i == number_at && number_of != 0) {
-      overridden = number_of;
-      constant = 3;
-    }
-    const u32 word = (d->first_slot + slot) * 4;
-    const bool there = (word + 4) * 4 <= d->urb_entry;
+    const struct origin *const s = &d->origins[p->back][i];
+    const float *const a = (const float *)(const void *)(v[0] + s->word), *const b = corners < 2 ? a : (const float *)(const void *)(v[1] + s->word),
+                *const c = corners < 3 ? a : (const float *)(const void *)(v[2] + s->word);
+    // Most are of three corners, and nothing else.
+    const bool usual = corners == 3 && s->there && !s->flat && s->overridden == 0 && !(sprites >> i & 1);
     for (u32 k = 0; k < 4; k++) {
-      const u32 n = i * 4 + k;
-      float *three = &to[n / 5][n % 5 * 3];
-      three[1] = three[2] = 0;
-      if (overridden >> k & 1) {
-        three[0] = constant == 3 ? as_float(p->id) : constant == 2 || (constant == 1 && k == 3) ? 1 : 0;
-        continue;
+      if (usual) {
+        three[0] = a[k];
+        three[1] = b[k] - a[k];
+        three[2] = c[k] - a[k];
+      } else {
+        three[0] = three[1] = three[2] = 0;
+        if (s->overridden >> k & 1) three[0] = s->constant == 3 ? as_float(p->id) : s->constant == 2 || (s->constant == 1 && k == 3) ? 1 : 0;
+        else if (sprites >> i & 1) {
+          const bool upwards = on(sbe, SBE_PointSpriteTextureCoordinateOrigin);
+          three[0] = k == 3 || (k == 1 && upwards) ? 1 : 0;
+          if (k == 0) three[1] = 1;
+          if (k == 1) three[2] = upwards ? -1 : 1;
+        } else if (!s->there) three[0] = 0;
+        else if (s->flat || corners == 1) memcpy(&three[0], &v[provoking][s->word + k], 4);
+        else {
+          three[0] = a[k];
+          three[1] = b[k] - a[k];
+          if (corners == 3) three[2] = c[k] - a[k];
+        }
       }
-      if (sprites >> i & 1) {
-        const bool upwards = on(sbe, SBE_PointSpriteTextureCoordinateOrigin);
-        three[0] = k == 3 || (k == 1 && upwards) ? 1 : 0;
-        if (k == 0) three[1] = 1;
-        if (k == 1) three[2] = upwards ? -1 : 1;
-        continue;
+      three += 3;
+      if (++in_register == 5) {
+        in_register = 0;
+        three++;
       }
-      if (!there) {
-        three[0] = 0;
-        continue;
-      }
-      if ((flat >> i & 1) || corners == 1) {
-        memcpy(&three[0], &v[provoking][word + k], 4);
-        continue;
-      }
-      const float a = as_float(v[0][word + k]), b = as_float(v[1][word + k]);
-      three[0] = a;
-      three[1] = b - a;
-      if (corners == 3) three[2] = as_float(v[2][word + k]) - a;
     }
   }
 }
@@ -247,10 +262,19 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
     // (How far from the middle the rasterizer can count; what's drawn ends at the viewport's edges all the same.)
     const bool guard = on(d->clip, CLIP_GuardbandClipTestEnable);
     const float gx0 = guard ? vp[8] : -1, gx1 = guard ? vp[9] : 1, gy0 = guard ? vp[10] : -1, gy1 = guard ? vp[11] : 1;
-    for (u32 k = 0; k < 7; k++) {
-      if (k == 1 && !on(d->raster, RAS_ViewportZNearClipTestEnable)) continue;
-      if (k == 2 && !on(d->raster, RAS_ViewportZFarClipTestEnable)) continue;
-      if (k > 2 && (corners == 1 || (!guard && !on(d->clip, CLIP_ViewportXYClipTestEnable)))) continue;
+    // Most are inside of all of them, which is asked at once.
+    const bool near = on(d->raster, RAS_ViewportZNearClipTestEnable), away = on(d->raster, RAS_ViewportZFarClipTestEnable),
+               sides = guard || on(d->clip, CLIP_ViewportXYClipTestEnable);
+    bool good = d->fast && corners == 3 && (d->clip_planes | d->cull_planes) == 0;
+    for (u32 i = 0; good && i < 3; i++) {
+      const float x = at[i][0], y = at[i][1], z = at[i][2], far = at[i][3];
+      good = (far - 1e-7f >= 0) & (!near | ((gl ? z + far : z) >= 0)) & (!away | (far - z >= 0)) &
+             (!sides | ((x - gx0 * far >= 0) & (gx1 * far - x >= 0) & (y - gy0 * far >= 0) & (gy1 * far - y >= 0)));
+    }
+    for (u32 k = 0; k < 7 && !good; k++) {
+      if (k == 1 && !near) continue;
+      if (k == 2 && !away) continue;
+      if (k > 2 && (corners == 1 || !sides)) continue;
       for (u32 i = 0; i < corners; i++) {
         const float x = at[i][0], y = at[i][1], z = at[i][2], far = at[i][3];
         inside[planes][i] = k == 0   ? far - 1e-7f
@@ -263,7 +287,7 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
       }
       planes++;
     }
-    for (u32 k = 0; k < 8; k++) {
+    for (u32 k = 0; k < 8 && !good; k++) {
       if (!((d->clip_planes | d->cull_planes) >> k & 1)) continue;
       u32 out = 0;
       for (u32 i = 0; i < corners; i++) {
@@ -321,10 +345,26 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
       p->w[1] = ends[1].w;
     }
   } else {
+    // One that isn't cut, whose corners are somewhere: whether it's seen is known before anything is made of it.
+    const u32 cull = (u32)get(d->raster, RAS_CullMode);
+    i64 grid[EDGES + 2][2];
+    bool somewhere = d->fast && needed == 0 && !rectangle;
+    if (somewhere) {
+      double x[3], y[3];
+      for (u32 i = 0; i < 3; i++) {
+        somewhere &= place[i].x - place[i].x == 0 && place[i].y - place[i].y == 0 && place[i].w - place[i].w == 0;
+        grid[i][0] = fixed(place[i].x / place[i].w), grid[i][1] = fixed(place[i].y / place[i].w);
+        x[i] = (double)grid[i][0], y[i] = (double)grid[i][1];
+      }
+      const double area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
+      const bool back = ((area > 0) != d->batch.one[which].odd) == on(d->raster, RAS_FrontWinding);
+      if (somewhere && (area == 0 || cull == 0 || (cull == 2 && !back) || (cull == 3 && back))) return 0;
+    }
     if (!shares(p, place)) return 0;
     // Its corners, by the shares they have of the three it's of.
-    double shape[EDGES + 2][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, -1, 1}};
     u32 n = rectangle ? 4 : 3;
+    double shape[EDGES + 2][3];
+    if (!somewhere) memcpy(shape, (const double[4][3]){{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, -1, 1}}, 12 * sizeof(double));
     for (u32 k = 0; k < planes && n > 0; k++) {
       if (!(needed >> k & 1)) continue;
       double next[EDGES + 2][3];
@@ -346,8 +386,7 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
       memcpy(shape, next, n * sizeof shape[0]);
     }
     if (n < 3) return 0;
-    i64 grid[EDGES + 2][2];
-    for (u32 i = 0; i < n; i++) {
+    for (u32 i = 0; i < n && !somewhere; i++) {
       double x = 0, y = 0, far = 0;
       for (int c = 0; c < 3; c++) {
         x += shape[i][c] * place[c].x;
@@ -366,7 +405,6 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
     if (area == 0) return 0;
     const bool clockwise = (area > 0) != d->batch.one[which].odd;
     p->back = !rectangle && clockwise == on(d->raster, RAS_FrontWinding);
-    const u32 cull = (u32)get(d->raster, RAS_CullMode);
     if (!rectangle && (cull == 0 || (cull == 2 && !p->back) || (cull == 3 && p->back))) return 0;
     const u32 fill = rectangle ? 0 : (u32)get(d->raster, p->back ? RAS_BackFaceFillMode : RAS_FrontFaceFillMode);
     if (fill == 0) {
