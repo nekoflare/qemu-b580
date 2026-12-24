@@ -199,7 +199,8 @@ static struct piece take(u32 bytes) {
     wr64(k, 0x800000 + (next_page + i) * 8, (at + i * PAGE) | 3ull | 2ull << 52);
     // The card loses some if more than 1100 come without a pause (Wa_22019338487: ggtt_update_access_counter). Writing GMD_ID, which
     // can't be written, has it finish those that are under way.
-    if (i % 1024 == 1023) wr32(k, GMD_ID, 0);
+    static u32 written;
+    if (++written % 1024 == 0) wr32(k, GMD_ID, 0);
   }
   next_page += bytes / PAGE;
   return p;
