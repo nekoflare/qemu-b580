@@ -69,6 +69,8 @@ i32 eu_place(const struct operand *o, u32 grfs, i32 *end) {
   const u32 kind = o->nr >> 4;
   if (o->file != ARF || KINDS[kind].many == 0 || n >= (u32)KINDS[kind].many) return -1;
   *end = ARF0 + KINDS[kind].at + KINDS[kind].each * KINDS[kind].many;
+  // (32 bits of f3.1, which jay reads for the lower 16 of them: eu_wonders().)
+  if (kind == A_FLAG) *end += 2;
   return ARF0 + KINDS[kind].at + (i32)n * KINDS[kind].each + o->sub;
 }
 i32 eu_lane(const struct thread *t, const struct inst *i, const struct operand *o, bool source, u32 lane) {

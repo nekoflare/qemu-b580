@@ -362,23 +362,65 @@ static void look_at_flag(struct run *r, struct step *s) {
   if (i->predicate != P_NONE && r->active != 0 && !written(r->t, ARF0 + FLAGS + i->flag * 2 + i->first / 8))
     eu_say(r->c, r->t, s, WRONG, "its predicate is a flag that nothing was written to");
 }
+/**
+ * It only moves what's there, whatever that is: values that are "undefined" go through code so, where branches meet, and nothing comes
+ * of them. What it writes counts as written then as far as what it read does; whoever computes with it, or sends it, is told.
+ */
+static bool copies(const struct inst *i) {
+  const struct operand *const d = &i->dst;
+  if ((i->op != OP_MOV && (i->op != OP_SEL || i->predicate == P_NONE)) || i->saturate || i->cond != C_NONE) return false;
+  if (d->indirect || (d->file == ARF && d->nr >> 4 != A_ACC)) return false;
+  for (u32 k = 0; k < i->sources; k++) {
+    const struct operand *const o = &i->src[k];
+    if (o->file == IMM) continue;
+    if (o->negate || o->abs || o->indirect || (o->file == ARF && o->nr >> 4 != A_ACC)) return false;
+    if (type_size(o->type) != type_size(d->type) || type_float(o->type) != type_float(d->type)) return false;
+  }
+  return true;
+}
+static void copy_what_is_known(struct thread *t, const struct step *s, u32 mask) {
+  const struct inst *const i = &s->i;
+  const u32 size = type_size(i->dst.type), first = i->op == OP_SEL ? predicated(t, s) : ONES;
+  // (All that's read first: it may be what's written.)
+  bool known[LANES][8];
+  for (u32 m = mask; m != 0; m &= m - 1) {
+    const u32 n = (u32)__builtin_ctz(m);
+    const struct operand *const o = &i->src[first >> n & 1 ? 0 : 1];
+    const i32 p = o->file == IMM ? -1 : eu_lane(t, i, o, true, n);
+    for (u32 b = 0; b < size; b++) known[n][b] = p < 0 || written(t, (u32)p + b);
+  }
+  for (u32 m = mask; m != 0; m &= m - 1) {
+    const u32 n = (u32)__builtin_ctz(m);
+    const i32 p = eu_lane(t, i, &i->dst, false, n);
+    for (u32 b = 0; b < size && p >= 0; b++) {
+      const u32 at = (u32)p + b;
+      if (known[n][b]) t->written[at / 64] |= BIT64(at % 64);
+      else t->written[at / 64] &= ~BIT64(at % 64);
+    }
+  }
+}
 /** Whether what's read was ever written. */
 static void look_at_sources(struct run *r, struct step *s, u32 mask) {
   struct thread *const t = r->t;
   const struct inst *const i = &s->i;
   u16 at[256];
-  if (mask == 0) return;
+  if (mask == 0 || copies(i)) return;
   for (u32 k = 0; k < i->sources; k++) {
     // (Something xor itself is 0, whatever it was, and is itself.)
     if ((i->op == OP_XOR || (i->op == OP_CMP && !type_float(i->src[0].type))) && k == 0 && i->src[0].file == GRF &&
         memcmp(&i->src[0], &i->src[1], sizeof i->src[0]) == 0)
       return;
-    const u32 n = eu_bytes(t, i, &i->src[k], true, mask, at);
+    // (Of sel's two each lane takes one, and nothing comes of the other.)
+    const u32 lanes = i->op != OP_SEL || i->predicate == P_NONE ? mask : k == 0 ? mask & predicated(t, s) : mask & ~predicated(t, s);
+    if (lanes == 0) continue;
+    const u32 n = eu_bytes(t, i, &i->src[k], true, lanes, at);
     if (i->src[k].file != IMM && (i->src[k].indirect || i->src[k].nr >> 4 != A_NULL || i->src[k].file == GRF) && n == 0)
       eu_say(r->c, t, s, WRONG, "source %u is of no register", k);
     // One for whichever lanes ("NoMask") may read what those that don't run left out, and nothing comes of that.
     bool any = false;
-    for (u32 b = 0; b < n && i->no_mask && i->lanes > 1 && !any; b++)
+    // Nor may much come of the upper half of a flag register, if the lower one is what's wanted.
+    const bool flag = i->src[k].file == ARF && i->src[k].nr >> 4 == A_FLAG;
+    for (u32 b = 0; b < n && ((i->no_mask && i->lanes > 1) || flag) && !any; b++)
       any = written(t, at[b]) || (mine->meant[at[b] / 64] >> (at[b] % 64) & 1);
     for (u32 b = 0; b < n && !any; b++) {
       if (written(t, at[b])) continue;
@@ -395,6 +437,10 @@ static void look_at_result(struct run *r, const struct step *s, u32 mask) {
   if (mask != s->all) {
     n = eu_bytes(r->t, i, &i->dst, false, s->all, at);
     for (u32 b = 0; b < n; b++) mine->meant[at[b] / 64] |= BIT64(at[b] % 64);
+  }
+  if (copies(i)) {
+    if (i->dst.file == GRF || i->dst.nr >> 4 != A_NULL) copy_what_is_known(r->t, s, mask);
+    return;
   }
   n = eu_bytes(r->t, i, &i->dst, false, mask, at);
   for (u32 b = 0; b < n; b++) r->t->written[at[b] / 64] |= BIT64(at[b] % 64);

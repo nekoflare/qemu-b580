@@ -223,6 +223,8 @@ const char *eu_board_step(struct board *b, const struct thread *t, const struct 
     const u32 now = ++b->begun[pipe];
     if (i->predicate != P_NONE)
       for (u32 k = 0; k < bytes; k++) b->read[pipe][f + k] = now;
+    // (After an if or a loop jay takes what's inside for done, whether anybody jumped there or not.)
+    if (i->op == OP_ENDIF || i->op == OP_WHILE) eu_board_jumped(b);
     return early ? b->words : NULL;
   }
   for (u32 k = 0; k < i->sources; k++) {
