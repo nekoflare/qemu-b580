@@ -444,7 +444,7 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
     if (sfid == TO_SLM) at &= 0xffffff;
     places[n] = at;
   }
-  if (m->lanes == 0 || (!write && !atomics && m->to == NULL)) return true;
+  if (m->lanes == 0 || many == 0 || (!write && !atomics && m->to == NULL)) return true;
   if (!atomics && !turned && kind != 6 && in_a_page(&a, places, some ? mask : BIT(many) - 1, size, room, step, write)) return true;
 
   u8 answer[8 * 4 * 64 * 2];
