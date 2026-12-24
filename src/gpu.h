@@ -47,7 +47,7 @@ struct gpu_start {
 };
 _Static_assert(sizeof(struct gpu_start) == 16, "SPIR-V counts on it");
 
-/** The push constants: a Block with these offsets (the numbers are bytes). All addresses are the GPU's own, but for the last five. */
+/** The push constants: a Block with these offsets (the numbers are bytes). Addresses are the GPU's own, but where it's said that they're the guest's. */
 struct gpu_push {
   /** 0: the table of pages (below), and 8: how many regions it has, less one: that's all ones in binary. */
   u64 table;
@@ -73,8 +73,13 @@ struct gpu_push {
   /** 96, 104, 112, 120, 128: the guest's addresses: Surface State Base Address, the bindless one, the binding table, General State Base
    *  Address, and the program's first instruction. */
   u64 surfaces, bindless, binding_table, general, instructions;
+  /** 136, 144: the guest's, too: Dynamic State Base Address, and the first of the shader's samplers' states. */
+  u64 dynamic, samplers;
+  /** 152: surfaces' states that the sampler's functions (src/gpu/library.comp) have made ready for them, and 160: their number, less one. */
+  u64 slots;
+  u32 slots_n, unused;
 };
-_Static_assert(sizeof(struct gpu_push) == 136 && offsetof(struct gpu_push, starts) == 24 && offsetof(struct gpu_push, instructions) == 128, "SPIR-V counts on it");
+_Static_assert(sizeof(struct gpu_push) == 168 && offsetof(struct gpu_push, starts) == 24 && offsetof(struct gpu_push, instructions) == 128, "SPIR-V counts on it");
 
 // --------------------------------------------------------------- memory
 
@@ -142,6 +147,8 @@ enum gpu_why {
   GPU_LONG,
   /** Something the CPU would say a word about, or that's rare: an address beyond SLM's end, one that isn't aligned, more than two pages. */
   GPU_ODD,
+  /** A surface's state that isn't among those made ready: where it is, in `address`. */
+  GPU_SURFACE,
 };
 struct gpu_left {
   /** Bytes from the program's first instruction, as struct thread's ip. */

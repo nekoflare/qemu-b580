@@ -176,7 +176,8 @@ struct gpu *gpu_of(struct card *c) {
   g->c = c;
   g->table = gpu_table_new(c, g->d);
   g->programs = calloc(1, sizeof *g->programs);
-  if (g->table == NULL || g->programs == NULL || (g->programs->texts = gpu_texts_new()) == NULL) bug("no memory");
+  g->surfaces = gpu_surfaces_new(g->d);
+  if (g->table == NULL || g->surfaces == NULL || g->programs == NULL || (g->programs->texts = gpu_texts_new()) == NULL) bug("no memory");
   const char *const rule = getenv("GPU_RULE");
   g->always = rule != NULL && strcmp(rule, "always") == 0;
   pthread_mutex_init(&g->programs->lock, NULL);
@@ -219,6 +220,7 @@ void gpu_free(struct gpu *g) {
   gpu_texts_free(a->texts);
   free(a);
   gpu_table_free(g->table);
+  gpu_surfaces_free(g->surfaces);
   gpu_buffer_free(g->d, &g->near);
   gpu_buffer_free(g->d, &g->far);
   gpu_device_close(g->d);

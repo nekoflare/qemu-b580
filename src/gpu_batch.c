@@ -101,7 +101,7 @@ bool gpu_batch_new(struct gpu *g, struct gpu_batch *b) {
 }
 
 /** Whether pages that threads stopped at are in the table now: at least one that they want. */
-static bool pages(struct gpu *g, const struct gpu_batch *b, const struct space *s, u32 *again) {
+static bool pages(struct gpu *g, const struct gpu_batch *b, struct worker *w, u32 *again) {
   u64 seen[64] = {0};
   bool more = false;
   *again = 0;
@@ -110,12 +110,14 @@ static bool pages(struct gpu *g, const struct gpu_batch *b, const struct space *
     if (how == GPU_AGAIN) ++*again;
     else if (how != GPU_STOPPED) continue;
     const struct gpu_left *const l = &b->lefts[n];
-    if (l->why != GPU_PAGE) continue;
-    const u64 what = (l->address & 0xffffffffffffull) / PAGE * 4 + (l->more & 1) * 2 + 1;
+    if (l->why != GPU_PAGE && l->why != GPU_SURFACE) continue;
+    const bool surface = l->why == GPU_SURFACE;
+    const u64 what = surface ? l->address << 8 | 2 : (l->address & 0xffffffffffffull) / PAGE * 4 + (l->more & 1) * 2 + 1;
     const u32 i = (u32)(what * 0x9e3779b1u >> 20) % COUNT(seen);
     if (seen[i] == what) continue;
     seen[i] = what;
-    more |= gpu_table_want(g->table, s, l->address, l->more & 1);
+    if (surface) more |= gpu_surface_want(g->surfaces, w, b->shader, l->address);
+    else more |= gpu_table_want(g->table, &w->x->job.space, l->address, l->more & 1);
   }
   return more;
 }
@@ -132,11 +134,14 @@ bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
   push->binding_table = b->shader->binding_table;
   push->general = 0;
   push->instructions = b->shader->instructions;
+  push->dynamic = b->shader->dynamic;
+  push->samplers = b->shader->samplers;
   memset((void *)(uintptr_t)b->hows, 0, b->threads * 4ull);
   u64 all = 0;
   u32 begun = b->threads, again = 0;
   for (u32 round = 0;; round++) {
     if (!gpu_table_ready(g->table, space, push)) return false;
+    gpu_surfaces_ready(g->surfaces, w, push);
     u64 ns = 0;
     bool good = gpu_begin(g->d);
     if (good) {
@@ -158,7 +163,7 @@ bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
     g->dispatches++;
     g->ns += ns;
     all += ns;
-    const bool more = pages(g, b, space, &again);
+    const bool more = pages(g, b, w, &again);
     // (How long one takes is by those that got anywhere: one that only wanted a page says nothing of that.)
     if (begun > again) {
       const float each = (float)ns / (float)(begun - again);

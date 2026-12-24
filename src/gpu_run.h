@@ -4,6 +4,7 @@
 #pragma once
 #include "gpu.h"
 #include "gpu_device.h"
+#include "gpu_surface.h"
 #include "gpu_table.h"
 #include "render.h"
 
@@ -13,6 +14,7 @@ struct gpu {
   struct card *c;
   struct gpu_device *d;
   struct gpu_table *table;
+  struct gpu_surfaces *surfaces;
   /** For tests: programs are waited for, and nothing's left to the CPU because that may be faster. */
   bool always;
   struct gpu_programs *programs;
