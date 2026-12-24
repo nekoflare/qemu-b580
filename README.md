@@ -60,8 +60,8 @@ There so far:
   told to forget
 - the GT's registers: forcewake, steering, fuses, resets, workarounds
 - interrupts
-- the display: what the firmware leaves, planes, modes on HDMI, a monitor that
-  has an EDID
+- the display: what the firmware leaves, planes, modes, a monitor that has an EDID,
+  on HDMI or on DisplayPort, whose cable can be pulled
 - the power controller's mailbox, sensors, the flash (to be read)
 
 To come: GuC, the engines, what they copy, compute and draw.

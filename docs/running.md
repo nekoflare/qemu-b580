@@ -16,7 +16,8 @@ card is another `b580`, with another socket.
 
 | Option | |
 |---|---|
-| `--window` | what the monitor shows, in a window (takes SDL3) |
+| `--window` | what the monitor shows, in a window (takes SDL3). The title says the mode, or why it's dark. `U` pulls the monitor's cable, and puts it in again |
+| `--monitor dp` | the monitor is on DisplayPort (TC1) instead of HDMI (TC3), and dark until a driver trains its link; `none`: there's none. `SIGUSR2` pulls the cable, and puts it in again |
 | `--picture FILE` | the same, as a PNG or PPM in the end, and whenever the process gets `SIGUSR1` |
 | `--fatal wrong` | the card stops at the first mistake: it does nothing more, and every register reads as all ones, as with a card that's gone. The other kinds are `danger` and `unknown` |
 | `--explain` | below a message, the first time, what the hardware does there, and where Linux does it right |

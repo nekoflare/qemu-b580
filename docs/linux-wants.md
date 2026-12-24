@@ -37,8 +37,3 @@ And of both:
   `0x550d`, `0x0506` GLOBAL_SCHED_POLICY_CHANGE, `0x509`, `0x4000`,
   `0x5507` CLIENT_SOFT_RESET (unload), `0x30` are sent besides those
   TypeScriptOS's driver sends.
-
-## The display
-
-- What's changed in the GGTT under a plane is told for each page: a line for
-  all of them would do.
