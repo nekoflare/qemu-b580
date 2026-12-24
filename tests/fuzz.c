@@ -30,6 +30,8 @@ struct state {
   /** The step that took longest, in µs. */
   u64 longest;
   char slow[200];
+  /** How often GuC was started, and its rings were on. */
+  u32 gucs;
   bool done;
 };
 static struct state *state;
@@ -184,6 +186,118 @@ static u32 put_context(struct card *c, enum engine e) {
   return at;
 }
 
+// --------------------------------------------------------------------- GuC
+
+/** Its memory, apart from the area, where nothing's written by chance: firmware that's made up, its ADS, its rings. */
+enum {
+  GUC_PAGE = 0x20000,
+  GUC_BYTES = 0x240000,
+  ADS_AT = 0x20000,
+  LOG_AT = 0x100000,
+  RINGS_AT = 0x210000,
+  CODE = 64 << 10,
+};
+#define GUC_AT (2 * GIB)
+static u32 *guc_word(struct card *c, u32 at) { return (u32 *)vram(c, GUC_AT + at, 4, "the test"); }
+
+/** Until its bits are v, or ms are over. */
+static bool until(struct card *c, u32 at, u32 mask, u32 v, u32 ms) {
+  const u64 end = us() + ms * 1000;
+  while ((mmio_read(c, at) & mask) != v) {
+    if (us() > end) return false;
+    card_turn(c);
+    usleep(20);
+  }
+  return true;
+}
+static bool guc_runs(struct card *c) { return FIELD(peek(c, 0xc000), 15, 8) == 0xf0; }
+static bool ask_guc(struct card *c, u32 a, u32 b, u32 d, u32 e) {
+  const u32 w[4] = {a, b, d, e};
+  for (u32 i = 0; i < 4; i++) mmio_write(c, 0x190240 + i * 4, w[i]);
+  mmio_write(c, 0x1901f0, 0);
+  return until(c, 0x190240, BIT(31), BIT(31), 50) && FIELD(mmio_read(c, 0x190240), 30, 28) == 7;
+}
+/** Loads it, and has its rings on, as tests/guc.c and first-driver.c do it, with the least it takes. */
+static void start_guc(struct card *c) {
+  const u32 at = (u32)GUC_PAGE * PAGE;
+  for (u32 i = 0; i < GUC_BYTES / PAGE; i++) ggtt_set(c, GUC_PAGE + i, (GUC_AT + (u64)i * PAGE) | 3);
+  tlb_forget_ggtt(c);
+  memset(guc_word(c, 0), 0, GUC_BYTES);
+  // A header, code and a key.
+  u32 *file = guc_word(c, 0);
+  file[0] = 6, file[1] = 32 + 96 + 96 + 1, file[4] = 0x8086, file[6] = file[1] + CODE / 4;
+  file[7] = file[8] = 96, file[9] = 1, file[16] = 70 << 16 | 99 << 8, file[30] = 0x10000, file[31] = 0x00610100;
+  for (u32 i = 32; i < 32 + CODE / 4 + 96; i++) file[i] = i * 0x9e3779b9u;
+  // The ADS: policies, which engines there are, memory of its own.
+  u32 *ads = guc_word(c, ADS_AT);
+  ads[4100 / 4] = at + ADS_AT + 4572;
+  ads[(4572 + 64) / 4] = 500000, ads[(4572 + 68) / 4] = 1, ads[(4572 + 72) / 4] = 15;
+  ads[4104 / 4] = at + ADS_AT + 4668;
+  u8 *map = (u8 *)ads + 4668;
+  memset(map, 32, 16 * 32);
+  for (enum engine e = RCS0; e <= CCS1; e++) {
+    map[ENGINE[e].guc_class * 32 + ENGINE[e].logical] = ENGINE[e].irq_instance;
+    ads[(4668 + 512 + ENGINE[e].guc_class * 4) / 4] |= BIT(ENGINE[e].irq_instance);
+  }
+  ads[4244 / 4] = at + ADS_AT + 0x1a000;
+
+  if (!(peek(c, 0xc050) & 1)) mmio_write(c, 0xc050, 0x7f3000);
+  if (!(peek(c, 0xc340) & 1)) mmio_write(c, 0xc340, 0x4000);
+  mmio_write(c, 0x941c, 1 << 3);
+  until(c, 0x941c, ONES, 0, 5);
+  const u32 parameters[14] = {(at + LOG_AT) | 0x3f7, 0x800, 0x10, 0x40, (at + ADS_AT) / PAGE * 2, 0xe20b0000};
+  for (u32 i = 0; i < 14; i++) mmio_write(c, 0xc184 + i * 4, parameters[i]);
+  mmio_write(c, 0xc064, 0x03008602);
+  mmio_write(c, 0xc200, at + 128 + CODE);
+  const u32 dma[5] = {at, 8 << 16, 0x2000, 7 << 16, 128 + CODE};
+  for (u32 i = 0; i < 5; i++) mmio_write(c, 0xc300 + i * 4, dma[i]);
+  mmio_write(c, 0xc314, 0x00110011);
+  until(c, 0xc000, 0xff00, 0xf000, 200);
+  const u32 rings = at + RINGS_AT;
+  const u32 keys[6][3] = {{0x903, 2, rings},         {0x902, 2, rings + 0x1000}, {0x904, 1, 4096},
+                          {0x906, 2, rings + 0x800}, {0x905, 2, rings + 0x2000}, {0x907, 1, 131072}};
+  bool all = guc_runs(c);
+  for (u32 i = 0; i < 6 && all; i++) all = ask_guc(c, 0x508, keys[i][0] << 16 | keys[i][1], keys[i][2], 0);
+  if (all && ask_guc(c, 0x4509, 1, 0, 0)) state->gucs++;
+}
+/** A message on its ring, nearly right; now and then the ring itself isn't. */
+static void tell_guc(struct card *c) {
+  static const u16 actions[] = {0x1000, 0x1000, 0x1001, 0x1001, 0x100b, 0x4502, 0x4502, 0x4503, 0x7000,
+                                0x7002, 0x0509, 0x550e, 0x3003, 0x3004, 0x4100, 0x0506, 0x550c, 0x550d,
+                                0x5507, 0x4000, 0x0030, 0x4601, 0x4602, 0x7003, 0x0508, 0x4509};
+  u32 *to = guc_word(c, RINGS_AT), *from = guc_word(c, RINGS_AT + 0x800), *ring = guc_word(c, RINGS_AT + 0x1000);
+  // What it said is taken; or it isn't.
+  if (!one_in(20)) from[0] = from[1];
+  u32 w[32], n = 1 + below(16);
+  const u32 action = one_in(12) ? (u32)any() & 0xffff : actions[below(COUNT(actions))];
+  w[0] = (one_in(12) ? below(8) : one_in(3) ? 0 : 2) << 28 | action;
+  for (u32 i = 1; i < 32; i++) w[i] = one_in(3) ? value(0) : below(6);
+  if (action == 0x4502 && !one_in(6)) {
+    const enum engine e = below(CCS1 + 1);
+    const u32 at = put_context(c, e) | 0x119;
+    const u32 context[] = {w[0], 1, below(6), ENGINE[e].guc_class, 1, 0, 0, 0, 0, 0, at, 0};
+    memcpy(w, context, sizeof context);
+    n = COUNT(context);
+  }
+  if ((action == 0x1000 || action == 0x4503) && !one_in(6)) n = 2;
+  if (action == 0x1001 && !one_in(6)) n = 3, w[2] = below(2);
+  if (action == 0x100b) {
+    for (u32 i = 2; i < 32; i += 2) w[i] = (0x2001 + below(6)) << 16 | 1;
+    n = 2 + below(4) * 2;
+  }
+  u32 tail = to[1];
+  if (tail >= 1024 || tail + n + 1 > 1024) {
+    for (; tail < 1024; tail++) ring[tail] = 0;
+    tail = 0;
+  }
+  ring[tail] = (u32)any() << 16 | (one_in(200) ? below(256) : n);
+  memcpy(ring + tail + 1, w, n * 4);
+  to[1] = one_in(500) ? value(0) : (tail + n + 1) % 1024;
+  if (one_in(800)) to[below(3)] = value(0);
+  DOING("tells GuC %x, %x, %x, %x (%u words)", w[0], w[1], w[2], w[3], n);
+  mmio_write(c, 0x1901f0, 0);
+}
+
 // ------------------------------------------------------------------- steps
 
 static struct reg **all;
@@ -212,6 +326,8 @@ static void step(struct card *c) {
     ggtt_entry_write(c, page, e);
   } else if (what < 78) {
     put_page(c);
+  } else if (what < 82) {
+    tell_guc(c);
   } else if (what < 86) {
     const enum engine e = below(ENGINES);
     const u32 at = put_context(c, e);
@@ -256,6 +372,8 @@ static void put_back(struct card *c) {
   }
   mmio_write(c, 0xa188, 0x00010001);
   mmio_write(c, 0xa278, 0x00010001);
+  DOING("loads GuC");
+  start_guc(c);
 }
 
 /**
@@ -329,7 +447,7 @@ static void run(u64 ms) {
 
 int main(int n, char **args) {
   const char *time = n > 1 ? args[1] : getenv("FUZZ_MS"), *with = n > 2 ? args[2] : getenv("FUZZ_SEED");
-  const u64 ms = time != NULL ? strtoull(time, NULL, 0) : 400;
+  const u64 ms = time != NULL ? strtoull(time, NULL, 0) : 600;
   const u64 began = with != NULL ? strtoull(with, NULL, 0) : 1;
   state = mmap(NULL, sizeof *state, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   const pid_t child = fork();
@@ -361,8 +479,8 @@ int main(int n, char **args) {
     kill(child, SIGKILL);
     waitpid(child, &status, 0);
   }
-  printf("%llu steps, the longest %llu us: %s\n", (unsigned long long)state->step, (unsigned long long)state->longest,
-         state->slow);
+  printf("%llu steps, GuC started %u times, the longest step %llu us: %s\n", (unsigned long long)state->step,
+         state->gucs, (unsigned long long)state->longest, state->slow);
   if (!stuck && WIFEXITED(status) && WEXITSTATUS(status) == 0 && state->done && state->longest < MOST_US) return 0;
   printf("%s in step %llu of seed %llu: it %s; what the card said: tmp/fuzz-card.txt\n",
          stuck         ? "stuck"
