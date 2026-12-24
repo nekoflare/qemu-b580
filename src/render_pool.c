@@ -49,6 +49,7 @@ static void rest(struct pool *p, bool (*there)(struct pool *, struct worker *, u
   p->running++;
   // (Pages may have gone since.)
   memset(w->reach.seen, 0, sizeof w->reach.seen);
+  eu_memory_forget();
 }
 static bool at_once(struct pool *p, struct worker *w, u64 n) { return true; }
 static bool has_work(struct pool *p, struct worker *w, u64 n) { return p->busy && !p->taken; }

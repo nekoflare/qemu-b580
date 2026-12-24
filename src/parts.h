@@ -233,6 +233,8 @@ void eu_give(struct thread *t, u32 grf, u32 at, const void *from, u32 n);
 enum ran eu_run(struct card *c, struct thread *t, u64 most);
 /** To be called before each draw and each dispatch: instructions in memory may be others than the last time. */
 void eu_look(struct card *c);
+/** For the thread of the host's that calls it: the card did something else since its last eu_run(), so that memory may be elsewhere. */
+void eu_memory_forget(void);
 /** A command invalidated the instruction cache. What was changed without that is said. */
 void eu_invalidate(struct card *c);
 
