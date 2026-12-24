@@ -65,12 +65,30 @@ void engine_say(struct card *c, struct engine_state *e, enum kind kind, const ch
   explain(c, fmt);
 }
 
+void engine_fault(struct card *c, enum engine id, u64 va, bool write, const char *why) {
+  struct engine_state *e = state_of(c, id);
+  if (!e->by_ports) return guc_fault(c, id, va, write, why);
+  e->faulted = true;
+  guc_page_fault(c, id, e->space.asid, va, write);
+}
+void engine_fault_over(struct card *c, enum engine id, bool failed) {
+  struct engine_state *e = state_of(c, id);
+  if (!e->faulted) return;
+  e->faulted = false;
+  if (failed) {
+    // RING_RESET_CTL's bit 2: a catastrophic error (i915's RESET_CTL_CAT_ERROR).
+    own_set(c, e, 0xd0, own(c, e, 0xd0) | 4);
+    return;
+  }
+  e->stuck = false;
+  engines_wake(c);
+}
+
 /** It stands where it is, its registers with it, until GuC resets it. */
 static enum result stands(struct card *c, struct engine_state *e, u64 va, bool write, const char *why) {
   e->stuck = true;
   engine_show(c, e);
-  if (e->by_ports) return FAULTED;
-  guc_fault(c, e->id, va, write, why);
+  if (!e->by_ports) guc_fault(c, e->id, va, write, why);
   return FAULTED;
 }
 enum result engine_lost(struct card *c, struct engine_state *e, struct place to, bool write, const char *what) {
@@ -78,6 +96,12 @@ enum result engine_lost(struct card *c, struct engine_state *e, struct place to,
   if (!to.ggtt) snprintf(space, sizeof space, "its address space (ASID %u)", e->space.asid);
   engine_say(c, e, WRONG, "%s %llx for %s, where %s has nothing%s: the context is done for", write ? "writes" : "reads",
              (unsigned long long)to.at, what, space, write ? ", or nothing that may be written" : "");
+  if (e->by_ports && !to.ggtt) {
+    e->stuck = true;
+    engine_show(c, e);
+    engine_fault(c, e->id, to.at, write, "");
+    return FAULTED;
+  }
   return stands(c, e, to.at, write, "an address that isn't mapped");
 }
 enum result engine_bad(struct card *c, struct engine_state *e, const char *fmt, ...) {
@@ -290,14 +314,14 @@ static enum result one_command(struct card *c, struct engine_state *e) {
   }
   // (One that waits hasn't done anything, and may be begun again on its context's next turn on the engine; a draw may not.)
   e->midway = r == MORE && e->pause == GOES_ON;
-  if (r == MORE) {
+  // (After a page fault that's answered it's carried out again, all of it.)
+  if (r == MORE || (r == FAULTED && e->faulted)) {
     e->head = head;
     e->wraps = wraps;
     e->depth = depth;
     if (b != NULL) b->at = before;
-  } else {
-    e->progress = 0;
   }
+  if (r != MORE) e->progress = 0;
   return r;
 }
 
@@ -305,7 +329,7 @@ static enum result one_command(struct card *c, struct engine_state *e) {
 
 static void let_go(struct engine_state *e) {
   e->descriptor = 0;
-  e->stuck = e->leaves = e->restoring = false;
+  e->stuck = e->faulted = e->leaves = e->restoring = false;
   e->pause = GOES_ON;
   e->depth = 0;
   e->progress = 0;
@@ -444,7 +468,7 @@ static void wake_in(struct card *c, u64 ns) {
 }
 void engines_wake(struct card *c) { wake_in(c, 0); }
 
-static bool runs(struct engine_state *e) { return e->descriptor != 0 && !e->stuck; }
+static bool runs(struct engine_state *e) { return e->descriptor != 0 && !e->stuck && !e->halted; }
 static bool work(struct card *c) {
   if (c->stopped) return false;
   u32 n = 0;
@@ -522,6 +546,8 @@ void engine_kill(struct card *c, enum engine id) {
   }
   render_stop(c, id);
   let_go(e);
+  e->halted = false;
+  memset(e->next, 0, sizeof e->next);
   e->rests = 0;
   // Its own registers are as after a reset, but those GuC sets again.
   const u32 base = e->info->base;
@@ -533,6 +559,18 @@ void engine_kill(struct card *c, enum engine id) {
 }
 u64 engine_running(struct card *c, enum engine id) { return state_of(c, id)->descriptor; }
 
+/**
+ * RING_RESET_CTL, as i915's gen8_engine_reset_prepare() uses it, and GuC's own code: bit 0 asks the engine to get ready for a reset, and bit 1
+ * says it is. (Bit 2: it met a catastrophic error, engine_fault_over().)
+ */
+static u32 reset_asked(struct card *c, struct reg *r, u32 now, u32 old) {
+  struct engine_state *e = r->arg;
+  e->halted = now & 1;
+  if (!e->halted) engines_wake(c);
+  engine_show(c, e);
+  return (now & ~2u) | (e->halted ? 2 : 0);
+}
+
 void engines_new(struct card *c) {
   c->engines = calloc(1, sizeof *c->engines);
   if (c->engines == NULL) bug("no memory");
@@ -540,6 +578,11 @@ void engines_new(struct card *c) {
     struct engine_state *e = state_of(c, id);
     e->id = id;
     e->info = &ENGINE[id];
+    struct reg *r = reg(c, e->info->base + 0xd0, "RING_RESET_CTL", 0, 0xffff);
+    r->masked = true;
+    r->domain = e->info->domain;
+    r->write = reset_asked;
+    r->arg = e;
   }
   image_new(c);
   engine_ports_new(c);

@@ -16,9 +16,11 @@
 // answered by guc_ask.c. The host's
 // interrupt is line 12, its cause c590's bit 0; it interrupts the host by
 // 190000: the reasons, its class from bit 16 on, its instance from bit 20 on.
+// What else interrupts it, its timer for one, does so by a tree like the
+// host's (guc_irq.c), and engines' reports by line 17.
 //
 // Only that file is run (guc.c knows it by its hash). It's a beginning. Registers the card knows are the card's; any other holds
-// what was written. No engine's interrupt gets to it, nor a timer's.
+// what was written.
 #include "guc.h"
 #include "xtensa.h"
 #include <stdio.h>
@@ -41,6 +43,11 @@ static const struct {
   u8 class;
   u32 count, port;
 } QUEUES[5] = {{0, 0xc5c0, 0xc5b0}, {3, 0xc5c4, 0xc5b4}, {1, 0xc5c8, 0xc5b8}, {2, 0xc5cc, 0xc5bc}, {5, 0xc5e4, 0xc5e0}};
+/**
+ * Its timer: a174 is how long from now on, in ticks of 19.2 MHz, times two, and bit 0; then there is an interrupt (ARAT). 0 stops it. So it is
+ * 38400 | 1 for a time slice of 1 ms. (It writes 0 to a170 before each: what that is, is not known.)
+ */
+enum { TIMER = 0xa174, TIMER_MASK = 0xa168, ARAT = BIT(9), BANK_LINE = 22 };
 enum { QUEUED = 128, ENGINES_LINE = 17, ENGINES_CAUSE = 0xc5f0, NO_CONTEXT = 0xffff };
 /**
  * The boot ROM's functions, which are C's here (rom_call): at 7ff8 is where the table of them is, four addresses, which GuC looks
@@ -71,6 +78,7 @@ struct ucode {
   u32 log, told;
   /** What the engines of a class have to tell it, by enum engine_class' place in QUEUES. */
   struct queue { u32 words[QUEUED]; u32 first, n; } from[5];
+  struct guc_irq irq;
 };
 
 /** As the card has it: its own registers and its GT's are at the GT's place. */
@@ -78,6 +86,27 @@ static u32 bar(const struct uc *u, u32 at) {
   // (VF_SW_FLAG: both have theirs at the main GT's place.)
   if (at >= 0x190240 && at < 0x190250) return u->sw_flag + at - 0x190240;
   return at < 0x40000 ? u->base + at : at;
+}
+
+static void lines(struct ucode *k) {
+  for (u32 bank = 0; bank < 2; bank++) xt_interrupt(k->x, BANK_LINE + bank, k->irq.set[bank] != 0);
+}
+void guc_engine_interrupt(struct card *c, enum engine e, u32 reasons) {
+  struct uc *u = c->guc == NULL ? NULL : uc_of(c, ENGINE[e].domain >= MEDIA);
+  if (u == NULL || u->ucode == NULL || !u->ucode->runs) return;
+  // (Not that it has gone to another context: its reports say so.)
+  guc_irq_raise(&u->ucode->irq, e, reasons & ~BIT(8));
+  lines(u->ucode);
+}
+static void timer_over(struct card *c, void *arg) {
+  struct ucode *k = arg;
+  if (!k->runs || (peek(c, k->u->base + TIMER_MASK) & ARAT)) return;
+  guc_irq_raise(&k->irq, GUC_FROM_GTPM, ARAT);
+  lines(k);
+}
+static void timer_set(struct ucode *k, u32 v) {
+  never(k->u->c, timer_over, k);
+  if (v & 1) later(k->u->c, (u64)(v >> 1) * 625 / 12, timer_over, k);
 }
 
 static u32 queue_take(struct ucode *k, u32 i) {
@@ -104,6 +133,65 @@ void guc_switched(struct card *c, enum engine e, u64 to, u64 away, bool fresh, u
     xt_interrupt(k->x, ENGINES_LINE, true);
   }
 }
+/**
+ * What the GT's memory unit has to tell it: line 24, c5f4's bit 13, and which of it in c65c, where written 1s take it back. Bit 8 is that a
+ * TLB's invalidation is done (it looks at PVC_GUC_TLB_INV_DESC0 after it has written that, too, but not if there's another by then), 10 page
+ * faults, 11 their answers, 12 access counters.
+ */
+enum { MEMORY_LINE = 24, MEMORY_CAUSE = 0xc5f4, MEMORY = 0xc65c, TLB_DONE = BIT(8), FAULTS = BIT(10), ANSWERS = BIT(11) };
+/**
+ * The queues it gave for that at its start, from what the ADS says of them (guc_um_init_params): where in video memory (31:12, base_dpa), how
+ * large (4 KiB, twice as large for each in 3:1), and that it's on (bit 0); the upper half; its head, which it writes; and the tail, in bytes.
+ */
+enum { FAULT_QUEUE = 0xcf88, ANSWER_QUEUE = 0xcfa8, HEAD = 8, TAIL = 12 };
+/** How far the page faults' queue is written in memory: only when that's its tail it's read. (The others have no such register.) */
+enum { FAULTS_THERE = 0xcfbc };
+
+static void memory_raise(struct ucode *k, u32 cause) {
+  k->others[MEMORY / 4] |= cause;
+  xt_interrupt(k->x, MEMORY_LINE, true);
+}
+bool guc_tlb_done(struct card *c, int gt) {
+  struct ucode *k = c->guc == NULL ? NULL : uc_of(c, gt)->ucode;
+  if (k == NULL || !k->runs) return false;
+  memory_raise(k, TLB_DONE);
+  return true;
+}
+/** Puts words into one of the queues; false: there's none, or no place in it. */
+static bool memory_tells(struct ucode *k, u32 queue, const u32 *w, u32 bytes, u32 cause) {
+  u32 *const q = &k->others[queue / 4];
+  const u32 size = PAGE << FIELD(q[0], 3, 1), tail = q[TAIL / 4] % size, next = (tail + bytes) % size;
+  if (!(q[0] & 1) || next == q[HEAD / 4] % size) return false;
+  void *const to = vram(k->u->c, ((u64)q[1] << 32 | (q[0] & 0xfffff000)) + tail, bytes, uc_name(k->u));
+  if (to == NULL) return false;
+  memcpy(to, w, bytes);
+  q[TAIL / 4] = next;
+  if (queue == FAULT_QUEUE) k->others[FAULTS_THERE / 4] = next;
+  memory_raise(k, cause);
+  return true;
+}
+void guc_page_fault(struct card *c, enum engine e, u32 asid, u64 va, bool write) {
+  struct ucode *k = uc_of(c, ENGINE[e].domain >= MEDIA)->ucode;
+  if (k == NULL || !k->runs) return;
+  // struct xe_guc_pagefault_desc, which GuC gives the host as it is (6002): its engine as interrupts have it, "not present" (0).
+  const u32 w[4] = {(u32)ENGINE[e].irq_instance << 19 | (u32)ENGINE[e].irq_class << 25, asid << 12, ((u32)va & 0xfffff000) | (write ? 1 : 0),
+                    (u32)(va >> 32)};
+  if (!memory_tells(k, FAULT_QUEUE, w, sizeof w, FAULTS))
+    say(c, UNKNOWN, "%s isn't told of %s's page fault at %llx: it has no queue for that (the ADS's um_init_data), or that's full",
+        uc_name(k->u), ENGINE[e].name, (unsigned long long)va);
+}
+void guc_page_fault_answered(struct card *c, int gt, u32 w0, u32 w1) {
+  struct ucode *k = uc_of(c, gt)->ucode;
+  for (enum engine e = 0; e < ENGINES; e++)
+    if (ENGINE[e].irq_class == FIELD(w1, 15, 13) && ENGINE[e].irq_instance == FIELD(w1, 12, 7)) engine_fault_over(c, e, (w0 & 2) != 0);
+  // It hears that it was, too: for render and compute that's when it takes their fault for done. (That the words are the same is a guess: it
+  // looks at bits 4:1 of the first, which are 0 if there's a page now, at the ASID and the engine's class.)
+  const u32 w[2] = {w0, w1};
+  // As long as it takes one for unanswered it gives nobody else a turn on the engine. After a "no" the card would have an error of the context's
+  // to tell it (it has a message for the host, 6000): how isn't known. So the context stays, until the host has it switched off.
+  if (k != NULL && k->runs) memory_tells(k, ANSWER_QUEUE, w, sizeof w, ANSWERS);
+}
+
 static u32 register_read_(struct ucode *k, u32 at) {
   struct card *c = k->u->c;
   struct reg *r = reg_find(c, bar(k->u, at));
@@ -111,12 +199,14 @@ static u32 register_read_(struct ucode *k, u32 at) {
     if (at == QUEUES[q].count) return k->from[q].n / 2;
     if (at == QUEUES[q].port) return queue_take(k, q);
   }
+  if (guc_irq_has(at)) return guc_irq_read(&k->irq, at);
   if (at == ENGINES_CAUSE) {
     u32 v = k->others[at / 4];
     k->others[at / 4] = 0;
     for (u32 q = 0; q < COUNT(QUEUES); q++) v |= k->from[q].n != 0 ? BIT(24 + q) : 0;
     return v;
   }
+  if (at == MEMORY_CAUSE) return k->others[at / 4] | (k->others[MEMORY / 4] != 0 ? BIT(13) : 0);
   if (r == NULL || at == WHY) return k->others[at / 4];
   return reg_of_guc_read(c, r);
 }
@@ -146,6 +236,16 @@ static void register_write(struct ucode *k, u32 at, u32 v) {
   if (at == 0x2550 && !uc_first_go) uc_first_go = now_ns(k->u->c);
   struct uc *u = k->u;
   struct card *c = u->c;
+  if (guc_irq_has(at)) {
+    guc_irq_write(&k->irq, at, v);
+    return lines(k);
+  }
+  if (at == MEMORY) {
+    k->others[at / 4] &= ~v;
+    xt_interrupt(k->x, MEMORY_LINE, k->others[at / 4] != 0);
+    return;
+  }
+  if (at == TIMER) timer_set(k, v);
   if (at == CAUSE) {
     // What's written as 1 is taken back.
     k->others[at / 4] &= ~v;
@@ -354,6 +454,8 @@ void ucode_start(struct uc *u) {
   k->x->done = 0;
   k->others[WHY / 4] = 1;
   memset(k->from, 0, sizeof k->from);
+  guc_irq_reset(&k->irq);
+  timer_set(k, 0);
   const u32 log = uc_get(u, 0xc184); // GUC_CTL_LOG_PARAMS
   k->log = log & 1 ? log & 0xfffff000 : 0, k->told = 0;
   k->others[0xc008 / 4] = u->header[31] >> 16;
@@ -364,7 +466,10 @@ void ucode_start(struct uc *u) {
   k->others[0x12001c / 4] = revision & 0xff;
   k->runs = true;
 }
-void ucode_reset(struct uc *u) { u->ucode->runs = false; }
+void ucode_reset(struct uc *u) {
+  u->ucode->runs = false;
+  timer_set(u->ucode, 0);
+}
 void ucode_rung(struct uc *u) {
   struct ucode *k = u->ucode;
   if (!k->runs) return;

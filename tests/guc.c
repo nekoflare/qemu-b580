@@ -21,6 +21,10 @@
 
 static struct card card;
 static struct card *const c = &card;
+/** Its own code runs (--ucode): what it answers is Intel's doing then, and nothing is said of what's wrong. */
+static bool own;
+/** What's answered here, and by its own code, where that's something else. */
+static u32 either(u32 here, u32 its) { return own ? its : here; }
 static char said[] = "tmp/guc-said.txt";
 
 /** Whether that was said since the last time this was asked; what was said is forgotten. */
@@ -41,7 +45,7 @@ static bool was_said(const char *words) {
   return is;
 }
 #define nothing_said() check(!was_said(NULL), "something was said")
-#define says(words) check(was_said(words), "it isn't said: %s", words)
+#define says(words) check(was_said(own ? "" : words), "it isn't said: %s", words)
 
 // ------------------------------------------------------------- its memory
 
@@ -60,6 +64,13 @@ static void turns(u32 ms) {
   const u64 until = now_ns(c) + ms * MS;
   for (u32 n = 0; n < 100 || now_ns(c) < until; n++)
     if (card_turn(c) > 0) usleep(5);
+}
+/** Until the engine has the context at that address of the GGTT (0: none), so many ms at most. */
+static bool gets(enum engine e, u32 lrc, u32 ms) {
+  const u64 until = now_ns(c) + ms * MS;
+  while (((u32)engine_running(c, e) & 0xfffff000u) != lrc && now_ns(c) < until)
+    if (card_turn(c) > 0) usleep(5);
+  return ((u32)engine_running(c, e) & 0xfffff000u) == lrc;
 }
 /** Until the word at that address is v, a second at most. */
 static bool becomes(u32 at, u32 v) {
@@ -148,8 +159,8 @@ static u32 make_ads(void) {
       w[(4252 + (owner * 16 + class) * 4) / 4] = w[(4380 + (owner * 16 + class) * 4) / 4] = ads + CAPTURE;
     w[(4508 + owner * 4) / 4] = ads + CAPTURE;
   }
-  // The PF's: GUC_STATUS of all; nothing of the copy class; RING_TAIL and RING_HEAD of each of its engines.
-  w[4508 / 4] = ads + CAPTURE + 0x100, w[(CAPTURE + 0x100) / 4] = 1, w[(CAPTURE + 0x104) / 4] = 0xc000;
+  // The PF's: FORCEWAKE_GT of all, as Linux has it (its own code doesn't capture GUC_STATUS); nothing of the copy class; RING_TAIL and RING_HEAD of each of its engines.
+  w[4508 / 4] = ads + CAPTURE + 0x100, w[(CAPTURE + 0x100) / 4] = 1, w[(CAPTURE + 0x104) / 4] = 0xa188;
   w[(4252 + 3 * 4) / 4] = ads + CAPTURE + 0x200, w[(CAPTURE + 0x200) / 4] = 2;
   w[(CAPTURE + 0x204) / 4] = 0x30, w[(CAPTURE + 0x214) / 4] = 0x34;
   const u32 queues = take(3 * 65536);
@@ -274,6 +285,18 @@ static u32 *from_guc(void) { return at32(rings + 0x2000); }
 static u32 *to_desc(void) { return at32(rings); }
 static u32 *from_desc(void) { return at32(rings + 0x800); }
 
+/** New rings, where they are told, and switched on. */
+static void give_rings(void) {
+  rings = take(0x22000);
+  const struct {
+    u32 key, words, value;
+  } config[] = {{0x903, 2, rings},          {0x902, 2, rings + 0x1000}, {0x904, 1, TO_WORDS * 4},
+                {0x906, 2, rings + 0x800},  {0x905, 2, rings + 0x2000}, {0x907, 1, FROM_WORDS * 4}};
+  for (u32 i = 0; i < COUNT(config); i++)
+    check(ask(0x508, config[i].key << 16 | config[i].words, config[i].value, 0) == 0xf0000001, "key %x isn't taken",
+          config[i].key);
+  check(ask(0x4509, 1, 0, 0) == 0xf0000000, "the rings aren't switched on");
+}
 static void registers(void) {
   // The hardware's table: its size, then into memory.
   check(ask(0x4100, 0, 0, 0) == 0xf0000240, "GET_HWCONFIG's size isn't 576 bytes");
@@ -288,17 +311,9 @@ static void registers(void) {
   check((ask(0x1234, 0, 0, 0) & 0xf000ffff) == 0xe0000030, "an unknown action isn't refused as one");
   says("refused as unknown");
 
-  rings = take(0x22000);
-  const struct {
-    u32 key, words, value;
-  } config[] = {{0x903, 2, rings},          {0x902, 2, rings + 0x1000}, {0x904, 1, TO_WORDS * 4},
-                {0x906, 2, rings + 0x800},  {0x905, 2, rings + 0x2000}, {0x907, 1, FROM_WORDS * 4}};
   check(ask(0x508, 0x904 << 16 | 2, 0, 0) >> 28 == 0xe, "a key of the wrong length isn't refused");
   says("it has 1");
-  for (u32 i = 0; i < COUNT(config); i++)
-    check(ask(0x508, config[i].key << 16 | config[i].words, config[i].value, 0) == 0xf0000001, "key %x isn't taken",
-          config[i].key);
-  check(ask(0x4509, 1, 0, 0) == 0xf0000000, "the rings aren't switched on");
+  give_rings();
   nothing_said();
 }
 
@@ -401,7 +416,7 @@ static struct context engine_context(u32 id, u32 base) {
   static const u16 first[] = {0x244, 0x34,  0x30,  0x38,  0x3c,  0x168, 0x140, 0x110,
                               0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
   static const u16 second[] = {0x3a8, 0x3ac, 0x108, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270};
-  struct context x = {.id = id, .ring = take(RING), .page = take(2 * PAGE)};
+  struct context x = {.id = id, .ring = take(RING), .page = take(5 * PAGE)};
   x.descriptor = x.page | 0x19;
   u32 *w = at32(x.page + PAGE);
   w[1] = 0x1108101d;
@@ -424,6 +439,8 @@ static void push(struct context *x, const u32 *w, u32 n) {
 }
 #define PUSH(x, ...) push(x, (const u32[]){__VA_ARGS__}, COUNT(((const u32[]){__VA_ARGS__})))
 
+/** What policies (100b) are answered: its own code says how many it took. */
+static u32 took(u32 n) { return either(0xf0000000, 0xf0000000 | n); }
 static void contexts(void) {
   u32 w[4];
   struct context x = new_context(5);
@@ -431,18 +448,21 @@ static void contexts(void) {
   // Registering: what's wrong in which word.
   check((REQUEST(0x4502, 1, 70000, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == 0x61, "context 70000 is taken");
   says("word 2 is context 70000");
-  check((REQUEST(0x4502, 1, 5, 3, 4, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == 0x64, "logical engine 2 is taken");
+  check((REQUEST(0x4502, 1, 5, 3, 4, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == either(0x64, 0x62), "logical engine 2 is taken");
   says("has none of them");
-  check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor & ~0x18u, 0) & 0xffff) == 0x104, "a descriptor that "
-        "isn't 64-bit is taken");
+  // (Its own code doesn't look: the engine would have to.)
+  if (!own)
+    check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor & ~0x18u, 0) & 0xffff) == 0x104, "a descriptor that "
+          "isn't 64-bit is taken");
   says("4:3 are 3");
-  check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor) & 0xffff) == 0x60, "11 words are taken");
+  // (Its own code takes 11 words, too; and it answers policies with how many it knew.)
+  if (!own) check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor) & 0xffff) == 0x60, "11 words are taken");
   check(REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 5 isn't registered");
   check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == 0x101, "context 5 is registered twice");
   was_said("");
-  check((REQUEST(0x100b, 5, 0x20030001, 2, 0x20990001, 0) & 0xffff) == 0x105, "an unknown policy is taken");
+  check((REQUEST(0x100b, 5, 0x20030001, 2, 0x20990001, 0) & 0xffff) == either(0x105, 1), "an unknown policy is taken");
   says("word 4's key is 2099");
-  check(REQUEST(0x100b, 5, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 20000) == 0xf0000000, "policies aren't taken");
+  check(REQUEST(0x100b, 5, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 20000) == took(3), "policies aren't taken");
 
   // Its first work comes with its scheduling switched on, and more by SCHED_CONTEXT.
   PUSH(&x, 0x10400002, out, 0, 1);
@@ -452,7 +472,7 @@ static void contexts(void) {
   PUSH(&x, 0x10400002, out, 0, 2);
   TELL(2, 0x1000, 5);
   check(becomes(out, 2), "its second work isn't done");
-  check((REQUEST(0x4503, 5) & 0xffff) == 0x62, "it's deregistered while it's on");
+  check((REQUEST(0x4503, 5) & 0xffff) == either(0x62, 0x104), "it's deregistered while it's on");
   says("while its scheduling is on");
   TELL(2, 0x1001, 5, 0);
   check(hear(0x1002, 0, w, 3, 1000) && w[1] == 5 && w[2] == 0, "it isn't switched off");
@@ -461,16 +481,21 @@ static void contexts(void) {
   nothing_said();
   check((REQUEST(0x1000, 5) & 0xffff) == 0x100, "work for a context that's gone is taken");
   says("which isn't registered");
+}
 
+/** An engine that's hung is reset. */
+static void hangs(void) {
+  u32 w[4];
+  const u32 out = take(PAGE);
   // One that doesn't let go of the engine: a batch that jumps to itself, with arbitration off; and one of a higher
   // priority that wants it. GuC resets the engine after the first's preemption's timeout, and says so.
   struct context y = new_context(6), z = new_context(7);
   const u32 loop = take(PAGE);
   at32(loop)[0] = 0x18800001, at32(loop)[1] = loop, at32(loop)[2] = 0;
   check(REQUEST(0x4502, 1, 6, 3, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context 6 isn't registered");
-  check(REQUEST(0x100b, 6, 0x20030001, 2, 0x20020001, 20000) == 0xf0000000, "context 6's policies aren't taken");
+  check(REQUEST(0x100b, 6, 0x20030001, 2, 0x20020001, 20000) == took(2), "context 6's policies aren't taken");
   check(REQUEST(0x4502, 1, 7, 3, 1, 0, 0, 0, 0, 0, z.descriptor, 0) == 0xf0000000, "context 7 isn't registered");
-  check(REQUEST(0x100b, 7, 0x20030001, 0) == 0xf0000000, "context 7's policies aren't taken");
+  check(REQUEST(0x100b, 7, 0x20030001, 0) == took(1), "context 7's policies aren't taken");
   PUSH(&y, 0x04000000, 0x18800001, loop, 0);
   TELL(2, 0x1001, 6, 1);
   check(hear(0x1002, 0, w, 3, 1000) && w[1] == 6, "context 6 isn't switched on");
@@ -479,14 +504,15 @@ static void contexts(void) {
   TELL(2, 0x1001, 7, 1);
   // What it captured of bcs0 comes first: in the capture part of the log (after 4 KiB, 64 KiB of events and 16 of a
   // crash's dump), as xe_guc_capture.c reads it.
-  const u32 tail = mmio_read(c, 0x22030), status = mmio_read(c, GUC_STATUS);
+  // (Of what isn't of an engine, or not of one alone, its own code says that it's of class or instance f: 11:8, 7:4.)
+  const u32 tail = mmio_read(c, 0x22030), wake = mmio_read(c, 0xa188);
   check(hear(0x8002, 0, w, 2, 1000) && w[1] == 0, "there's no capture");
   const u32 *state = at32(log + 72), *g = at32(log + 0x15000);
   check(state[2] == 0 && state[3] == 8 + 60 + 48 && state[5] == state[3] && (state[7] & 1), "the capture's state is %x %x %x %x",
         state[2], state[3], state[5], state[7]);
-  check(g[1] == 3 && g[3] == 0 && g[6] == 1 && g[7] == 0xc000 && g[8] == status, "its global capture is %x %x %x %x %x",
+  check(g[1] == 3 && g[3] == either(0, 0xff0) && g[6] == 1 && g[7] == 0xa188 && g[8] == wake, "its global capture is %x %x %x %x %x",
         g[1], g[3], g[6], g[7], g[8]);
-  check(g[12] == (1 | 3 << 4) && g[15] == 0, "its class' capture is %x %x", g[12], g[15]);
+  check(g[12] == (1 | 3 << 4 | either(0, 0xf00)) && g[15] == 0, "its class' capture is %x %x", g[12], g[15]);
   check(g[17] == (2 | 3 << 4) && g[18] == (y.descriptor & 0xfffff000) && g[19] == 6 && g[20] == 2, "its instance's is %x %x %x %x",
         g[17], g[18], g[19], g[20]);
   check(g[21] == 0x30 && g[22] == tail && g[25] == 0x34, "its registers are %x %x, %x", g[21], g[22], g[25]);
@@ -495,6 +521,16 @@ static void contexts(void) {
   was_said("");
 }
 
+/** Has a page of a space, whose top table that is, lead to video memory: 4 KiB, five levels (as tests/engines.c has it). */
+static void map(u32 top, u64 va, u32 to) {
+  u32 table = top;
+  for (int level = 4; level > 0; level--) {
+    u32 *e = at32(table + (u32)(va >> (12 + 9 * level)) % 512 * 8);
+    if (e[0] == 0) e[0] = take(PAGE) | 3;
+    table = e[0] & ~(PAGE - 1);
+  }
+  at32(table + (u32)(va >> 12) % 512 * 8)[0] = to | 0x803;
+}
 /** A context with an address space that has nothing in it writes there: GuC tells the host, and the host refuses. */
 static void page_faults(void) {
   u32 w[8];
@@ -511,12 +547,71 @@ static void page_faults(void) {
   // {engine's class 27:25 and instance 24:19, ASID 31:12, write 0 | the address}.
   check(FIELD(w[1], 27, 25) == 3 && FIELD(w[1], 24, 19) == 0 && w[2] >> 12 == 42 && w[3] == 0x12345001 && w[4] == 0x7f,
         "the page fault is %08x %08x %08x %08x", w[1], w[2], w[3], w[4]);
-  check((REQUEST(0x6003, 1 | 1 << 10 | 42 << 12, 1 << 7 | 3 << 13, 0) & 0xffff) == 0x0a, "an answer for bcs8 is taken");
+  // (Its own code hands any answer on to the card.)
+  if (!own) check((REQUEST(0x6003, 1 | 1 << 10 | 42 << 12, 1 << 7 | 3 << 13, 0) & 0xffff) == 0x0a, "an answer for bcs8 is taken");
   says("which has none told");
   // As Linux answers for a VM that isn't in fault mode: it failed (bit 1). That's a CAT error then.
   TELL(2, 0x6003, 1 | 2 | 1 << 2 | 1 << 10 | 42 << 12, 3 << 13, 0);
-  check(hear(0x6000, 0, w, 2, 1000) && w[1] == 8, "there's no CAT error");
+  if (own) {
+    // How the card tells GuC of a CAT error isn't known: the context stands, and is reset once it's switched off, as Linux does after a while.
+    check(REQUEST(0x100b, 8, 0x20020001, 5000) == took(1), "context 8's policy isn't taken");
+    TELL(2, 0x1001, 8, 0);
+    check(hear(0x1008, 0, w, 2, 1000) && w[1] == 8, "context 8 isn't reset");
+    check(hear(0x1002, 0, w, 3, 1000) && w[1] == 8 && w[2] == 0, "context 8 isn't switched off");
+  } else
+    check(hear(0x6000, 0, w, 2, 1000) && w[1] == 8, "there's no CAT error");
   check(mmio_read(c, 0x2229c) & BIT(3), "RING_MODE isn't kept through the reset: %x", mmio_read(c, 0x2229c));
+  was_said("");
+}
+
+/** One whose page the host puts there: it goes on. (Of render, too, whose faults GuC keeps account of.) */
+static void faults_mended(void) {
+  static const struct {
+    u32 base, class, irq_class;
+  } on[] = {{0x22000, 3, 3}, {0x2000, 0, 0}};
+  u32 w[8];
+  for (u32 i = 0; i < COUNT(on); i++) {
+    const u32 top = take(PAGE), out = take(PAGE), id = 30 + i;
+    struct context x = engine_context(id, on[i].base), y = engine_context(id + 10, on[i].base);
+    x.descriptor |= 0x100;
+    at32(x.page + PAGE)[0x33] = top | 0x1b, at32(x.page + PAGE)[0x2f] = 43;
+    check(REQUEST(0x4502, 1, id, on[i].class, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context %u isn't registered", id);
+    check(REQUEST(0x4502, 1, id + 10, on[i].class, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context %u isn't registered", id + 10);
+    PUSH(&x, 0x10000002, 0x12345010, 0x7f, 77 + i);
+    TELL(2, 0x1001, id, 1);
+    check(hear(0x6002, 0, w, 5, 1000) && w[1] == on[i].irq_class << 25 && w[2] >> 12 == 43 && w[3] == 0x12345001 && w[4] == 0x7f,
+          "context %u's page fault is %08x %08x %08x %08x", id, w[1], w[2], w[3], w[4]);
+    map(top, 0x7f12345000, out);
+    TELL(2, 0x6003, 1 | 1 << 10 | 43 << 12, on[i].irq_class << 13, 0);
+    check(becomes(out + 0x10, 77 + i), "context %u doesn't go on: %x", id, at32(out + 0x10)[0]);
+    // The engine is free again.
+    PUSH(&y, 0x10400002, out, 0, 5);
+    TELL(2, 0x1001, id + 10, 1);
+    check(becomes(out, 5), "context %u doesn't run after it", id + 10);
+  }
+  was_said("");
+}
+
+/** CLIENT_SOFT_RESET, by registers, as Linux gives up, and GuC goes on: an engine that hangs is reset, contexts are forgotten, and the rings. */
+static void soft_reset(void) {
+  u32 w[4];
+  struct context x = new_context(20), y = new_context(20);
+  const u32 loop = take(PAGE), out = take(PAGE);
+  at32(loop)[0] = 0x18800001, at32(loop)[1] = loop, at32(loop)[2] = 0;
+  check(REQUEST(0x4502, 1, 20, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 20 isn't registered");
+  PUSH(&x, 0x04000000, 0x18800001, loop, 0);
+  TELL(2, 0x1001, 20, 1);
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 20 && gets(BCS0, x.page, 20), "context 20 doesn't run");
+  // (By the ring it isn't known.)
+  check(REQUEST(0x5507) == 0xe0000030, "a soft reset is taken by the ring");
+  check(ask(0x5507, 0, 0, 0) == 0xf0000000, "the soft reset isn't done");
+  check(gets(BCS0, 0, 0), "bcs0 still has a context after it");
+  check(ask(0x4509, 1, 0, 0) == 0xe0000080, "its rings are still known");
+  give_rings();
+  check(REQUEST(0x4502, 1, 20, 3, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context 20 isn't registered again");
+  PUSH(&y, 0x10400002, out, 0, 20);
+  TELL(2, 0x1001, 20, 1);
+  check(becomes(out, 20), "context 20 doesn't run again");
   was_said("");
 }
 
@@ -529,7 +624,7 @@ static void time_slices(void) {
   check(REQUEST(0x4502, 1, 10, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 10 isn't registered");
   check(REQUEST(0x4502, 1, 11, 3, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context 11 isn't registered");
   for (u32 id = 10; id <= 11; id++)
-    check(REQUEST(0x100b, id, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 100000) == 0xf0000000, "no policies");
+    check(REQUEST(0x100b, id, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 100000) == took(3), "no policies");
   // (MI_ARB_CHECK in the loop is where it may be taken off.)
   at32(loop)[0] = 0x02800000, at32(loop)[1] = 0x18800001, at32(loop)[2] = loop, at32(loop)[3] = 0;
   PUSH(&x, 0x18800001, loop, 0);
@@ -539,12 +634,11 @@ static void time_slices(void) {
   TELL(2, 0x1001, 11, 1);
   check(hear(0x1002, 0, w, 3, 1000) && w[1] == 11, "context 11 isn't switched on");
   check(becomes(out, 11), "context 11 doesn't get its turn");
-  check(engine_running(c, BCS0) == x.descriptor, "context 10 doesn't get the engine back: %llx",
-        (unsigned long long)engine_running(c, BCS0));
+  check(gets(BCS0, x.page, 20), "context 10 doesn't get the engine back: %llx", (unsigned long long)engine_running(c, BCS0));
   // Switched off, it's taken off: then it's done (1002 0).
   TELL(2, 0x1001, 10, 0);
   check(hear(0x1002, 0, w, 3, 1000) && w[1] == 10 && w[2] == 0, "context 10 isn't switched off");
-  check(engine_running(c, BCS0) == 0, "bcs0 still has a context");
+  check(gets(BCS0, 0, 0), "bcs0 still has a context");
   was_said("");
 }
 
@@ -723,6 +817,7 @@ static void own_huc(const char *path) {
   free(file);
   const u32 signature = huc + huc_bytes, wrong = take(384);
   // (An ADS and a log of its own, and no more of either GuC's log among what's said.)
+  const u32 ads_was = ads, log_was = log;
   gt = MEDIA_GT, ads = 0;
   c->o.guc_log = false;
   was_said("");
@@ -773,7 +868,7 @@ static void own_huc(const char *path) {
   nothing_said();
   answer = authenticates(signature);
   check(answer == 0xf0000000 && good(), "HuC isn't authenticated after a reset: %08x", answer);
-  gt = 0;
+  gt = 0, ads = ads_was, log = log_was;
 }
 /** SHA-384 of "abc" and of 112 bytes, FIPS 180's examples; HuC's signature is checked with it. */
 static void hashes(void) {
@@ -792,8 +887,8 @@ int main(int argc, char **argv) {
   if (freopen(said, "w", stderr) == NULL) return 1;
   setvbuf(stderr, NULL, _IONBF, 0);
   c->o.verbose = true;
-  const bool own = argc > 2 && strcmp(argv[2], "--ucode") == 0;
-  c->o.ucode = c->o.guc_log = own;
+  const bool code = argc > 2 && strcmp(argv[2], "--ucode") == 0;
+  c->o.ucode = c->o.guc_log = code;
   card_new(c);
   // Forcewake: all of it, for the registers GuC has once it runs.
   static const u32 domains[] = {0xa188, 0xa278, 0x38a188};
@@ -803,9 +898,21 @@ int main(int argc, char **argv) {
   poke(c, 0x2229c, 8);
   make_firmware(argc > 1 ? argv[1] : NULL);
   hashes();
-  if (own) {
+  if (code) {
     own_code();
     if (argc > 3 && checks_failed == 0) own_huc(argv[3]);
+    own = true;
+    c->o.guc_log = false;
+    registers();
+    contexts();
+    hangs();
+    page_faults();
+    faults_mended();
+    time_slices();
+    // (Not parallel(): it takes the context and reads its queue, but loads no copy engine's ports, whatever it waits for. Two video engines it
+    // has run at once, under Linux: tests/linux/store.c.)
+    activity();
+    soft_reset();
     if (checks_failed == 0) printf("GuC's own code runs as it should\n");
     return checks_failed != 0;
   }
@@ -814,6 +921,7 @@ int main(int argc, char **argv) {
   messages();
   slpc();
   contexts();
+  hangs();
   page_faults();
   time_slices();
   parallel();

@@ -151,7 +151,7 @@ enum result pool_more(struct pool *p) {
   pthread_mutex_unlock(&p->lock);
   if (p->busy) return MORE;
   if (!p->faulted) return DONE;
-  guc_fault(p->c, p->x->engine, p->fault, p->writing, p->why);
+  engine_fault(p->c, p->x->engine, p->fault, p->writing, p->why);
   return FAULTED;
 }
 enum result pool_start(struct pool *p, struct context *x, work_fn *f, void *arg) {
