@@ -808,7 +808,7 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
   DO(s, OpFunction, nothing, main, 0, kind);
   spv_at(s, spv_label(s));
   g->active = spv_local(s, U);
-  g->lanes = spv_local(s, U);
+  g->lanes = spv_local_of(s, U, N(0));
   g->to = spv_local(s, U);
   g->how = spv_local_of(s, U, N(GPU_LOST));
   g->ip = spv_local(s, U);
