@@ -199,9 +199,9 @@ static inline u32 with_sample(__m256i of, u32 sample) {
 
 // ---------------------------------------------------------------- coverage
 
-i32 fast_cover(const struct draw *d, const struct prim *p, i32 tx, i32 ty, struct cover *to) {
-  const i32 x0 = p->x0 > tx ? p->x0 : tx, y0 = p->y0 > ty ? p->y0 : ty, x1 = p->x1 < tx + TILE ? p->x1 : tx + TILE,
-            y1 = p->y1 < ty + TILE ? p->y1 : ty + TILE;
+i32 fast_cover(const struct draw *d, const struct prim *p, i32 tx, i32 ty, i32 size, struct cover *to) {
+  const i32 x0 = p->x0 > tx ? p->x0 : tx, y0 = p->y0 > ty ? p->y0 : ty, x1 = p->x1 < tx + size ? p->x1 : tx + size,
+            y1 = p->y1 < ty + size ? p->y1 : ty + size;
   if (x0 >= x1 || y0 >= y1) return 0;
   enum { SUB = 256 };
   // Edges that go through it. One pixel further an edge's value is `a` more, 256 times: so its value over 256, rounded down, does as well.
@@ -1320,7 +1320,7 @@ u32 fast_target(struct worker *w, const struct draw *d, const struct surface *t,
 #pragma clang attribute pop
 #else
 bool fast_there(void) { return false; }
-i32 fast_cover(const struct draw *d, const struct prim *p, i32 tx, i32 ty, struct cover *to) { return -1; }
+i32 fast_cover(const struct draw *d, const struct prim *p, i32 tx, i32 ty, i32 size, struct cover *to) { return -1; }
 u32 fast_squares(const struct cover *c, u32 samples, struct square *to) { return 0; }
 bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struct cover *c, bool writes) { return false; }
 bool fast_test(struct worker *w, const struct draw *d, const struct prim *p, const struct square *q, u32 n, const float *z, bool writes, u16 left[16]) {

@@ -42,9 +42,9 @@ struct prim {
 };
 /** Which of the primitives that are ready each tile of the screen may have something of: a bit each, in their order. */
 struct bins {
-  /** Tiles from there on, so many across. */
+  /** Tiles from there on, so many across; they're 1 << `size` pixels wide and high: 32, or 16 if there are few. */
   i32 x, y;
-  u32 across, down;
+  u32 across, down, size;
   /** Those with any, in the order they came: their numbers, by rows. */
   u32 *some, n;
   /** For each tile, which of its words have any bits. */
@@ -260,7 +260,7 @@ void depth_state(struct draw *d);
 
 /** The CPU has what these need, and nobody wants to do without (B580_DRAW=slow). */
 bool fast_there(void);
-/** What a tile has of a primitive: for each sample a bit for each of 32 pixels, a row after the other. */
+/** What a tile, of 32 pixels at the most, has of a primitive: for each sample a bit for each pixel, a row after the other. */
 struct cover {
   i32 x, y;
   /** Columns there may be something in, and rows: only those are filled in, always two together. */
@@ -268,7 +268,7 @@ struct cover {
   u32 rows[SAMPLES][TILE];
 };
 /** 0: nothing's covered; -1: it can't be told by this. */
-i32 fast_cover(const struct draw *d, const struct prim *p, i32 tx, i32 ty, struct cover *to);
+i32 fast_cover(const struct draw *d, const struct prim *p, i32 tx, i32 ty, i32 size, struct cover *to);
 /** pixel_test() for all of it: what doesn't pass is taken out. */
 bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struct cover *c, bool writes);
 /** Its squares, a row after the other; how many (256 at the most). */

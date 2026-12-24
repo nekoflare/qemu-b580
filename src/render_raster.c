@@ -440,9 +440,9 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
 // ---------------------------------------------------------------- tiles
 
 /** What a tile has of a primitive: whole squares of four pixels, some at a time. */
-static void tile_of(struct worker *w, struct draw *d, const struct prim *p, i32 tx, i32 ty) {
-  const i32 x0 = p->x0 > tx ? p->x0 : tx, y0 = p->y0 > ty ? p->y0 : ty, x1 = p->x1 < tx + TILE ? p->x1 : tx + TILE,
-            y1 = p->y1 < ty + TILE ? p->y1 : ty + TILE;
+static void tile_of(struct worker *w, struct draw *d, const struct prim *p, i32 tx, i32 ty, i32 size) {
+  const i32 x0 = p->x0 > tx ? p->x0 : tx, y0 = p->y0 > ty ? p->y0 : ty, x1 = p->x1 < tx + size ? p->x1 : tx + size,
+            y1 = p->y1 < ty + size ? p->y1 : ty + size;
   if (x0 >= x1 || y0 >= y1) return;
   // Edges the tile is wholly inside of needn't be looked at; if it's outside of one, there's nothing.
   struct {
@@ -509,10 +509,10 @@ static void tile_of(struct worker *w, struct draw *d, const struct prim *p, i32 
   if (n > 0) pixel_shade(w, d, p, squares, n);
 }
 /** The same at once, if it can be. */
-static void tile_at_once(struct worker *w, struct draw *d, const struct prim *p, i32 tx, i32 ty) {
+static void tile_at_once(struct worker *w, struct draw *d, const struct prim *p, i32 tx, i32 ty, i32 size) {
   struct cover cover;
-  const i32 some = fast_cover(d, p, tx, ty, &cover);
-  if (some < 0) tile_of(w, d, p, tx, ty);
+  const i32 some = fast_cover(d, p, tx, ty, size, &cover);
+  if (some < 0) tile_of(w, d, p, tx, ty, size);
   else if (some > 0) pixel_shade_all(w, d, p, &cover);
 }
 void raster_count(struct worker *w, struct draw *d) {
@@ -527,18 +527,18 @@ u32 raster_tile(struct worker *w, struct draw *d, u32 n, u32 from) {
     const i32 x = (d->tiles[0] + (i32)(n % across)) * TILE, y = (d->tiles[1] + (i32)(n / across)) * TILE;
     for (u32 i = from; i < d->batch.ready && !w->reach.faulted; i++) {
       const struct prim *p = &d->batch.prims[i];
-      if (d->batch.there[i] && p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) tile_of(w, d, p, x, y);
+      if (d->batch.there[i] && p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) tile_of(w, d, p, x, y, TILE);
     }
     return d->batch.ready;
   }
   const struct bins *const b = &d->batch.bins;
   const u32 tile = b->some[n];
-  const i32 x = (b->x + (i32)(tile % b->across)) * TILE, y = (b->y + (i32)(tile / b->across)) * TILE;
+  const i32 size = 1 << b->size, x = (b->x + (i32)(tile % b->across)) * size, y = (b->y + (i32)(tile / b->across)) * size;
   for (u32 which = b->which[tile] & ~0u << from / 64; which != 0; which &= which - 1) {
     const u32 word = (u32)__builtin_ctz(which);
     u64 m = b->words[tile][word];
     if (word == from / 64) m &= ~0ull << from % 64;
-    for (; m != 0 && !w->reach.faulted; m &= m - 1) tile_at_once(w, d, &d->batch.prims[word * 64 + (u32)__builtin_ctzll(m)], x, y);
+    for (; m != 0 && !w->reach.faulted; m &= m - 1) tile_at_once(w, d, &d->batch.prims[word * 64 + (u32)__builtin_ctzll(m)], x, y, size);
   }
   return d->batch.ready;
 }
@@ -554,12 +554,15 @@ static void tiles(struct worker *w, void *arg) {
 }
 /** The widest and highest a target is, in tiles (cut() has pixels up to 32768, and one). */
 enum { TILES_MOST = 32768 / TILE + 2 };
-static void bin(struct draw *d) {
+static void bin(struct draw *d, const i32 *box, u32 workers) {
   struct bins *const b = &d->batch.bins;
-  b->x = d->tiles[0];
-  b->y = d->tiles[1];
-  b->across = (u32)(d->tiles[2] - d->tiles[0]);
-  b->down = (u32)(d->tiles[3] - d->tiles[1]);
+  // (Of few tiles one may be most of the work, for which all others wait.)
+  b->size = (u32)(d->tiles[2] - d->tiles[0]) * (u32)(d->tiles[3] - d->tiles[1]) <= 8 * workers && workers > 1 ? 4 : 5;
+  const i32 more = (1 << b->size) - 1;
+  b->x = box[0] >> b->size;
+  b->y = box[1] >> b->size;
+  b->across = (u32)(((box[2] + more) >> b->size) - b->x);
+  b->down = (u32)(((box[3] + more) >> b->size) - b->y);
   b->n = 0;
   if (b->which == NULL) {
     // (All but what's used is never there: it's the largest there can be.)
@@ -572,7 +575,8 @@ static void bin(struct draw *d) {
   for (u32 i = 0; i < d->batch.ready; i++) {
     if (!d->batch.there[i]) continue;
     const struct prim *const p = &d->batch.prims[i];
-    const u32 x0 = (u32)((p->x0 >> 5) - b->x), x1 = (u32)(((p->x1 - 1) >> 5) - b->x), y0 = (u32)((p->y0 >> 5) - b->y), y1 = (u32)(((p->y1 - 1) >> 5) - b->y);
+    const u32 x0 = (u32)((p->x0 >> b->size) - b->x), x1 = (u32)(((p->x1 - 1) >> b->size) - b->x), y0 = (u32)((p->y0 >> b->size) - b->y),
+              y1 = (u32)(((p->y1 - 1) >> b->size) - b->y);
     const u32 word = i / 64;
     for (u32 y = y0; y <= y1; y++)
       for (u32 x = x0; x <= x1; x++) {
@@ -609,7 +613,9 @@ void raster_draw(struct worker *w, struct draw *d) {
     return;
   }
   struct bins *const b = &d->batch.bins;
-  bin(d);
-  pool_some(w, tiles, d, area <= 256 ? 1 : b->n);
+  // (A few hundred pixels are done sooner than somebody else has come.)
+  const u32 most = area <= 256 ? 1 : (u32)((area < 1 << 20 ? area : 1 << 20) / 256);
+  bin(d, box, least(most, (u32)pool_workers(w->pool)));
+  pool_some(w, tiles, d, least(most, b->n));
   for (u32 i = 0; i < b->n; i++) b->which[b->some[i]] = 0;
 }
