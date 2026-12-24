@@ -74,8 +74,8 @@ extern _Thread_local struct memory_seen eu_seen;
 #define PAGE_KEPT(page) (((page) ^ (page) >> 9) & (PAGES_KEPT - 1))
 static inline struct page_seen *page_seen(u64 page, bool write) { return &eu_seen.pages[write][PAGE_KEPT(page)]; }
 static inline u32 place_kept(u64 state) { return (u32)(state >> 6 ^ state >> 12) % PLACES_KEPT; }
-/** Finds a page that isn't in there, by its number: where it is, or NULL if it isn't there, or loses what's written (that's eu_memory()'s, then). */
-u8 *eu_memory_page(struct card *c, struct thread *t, u64 page, bool write);
+/** Finds a page that isn't in there, by the byte of it that's used: where it begins, or NULL if it isn't there, or loses what's written (that's eu_memory()'s, then). */
+u8 *eu_memory_page(struct card *c, struct thread *t, u64 va, bool write);
 /** Reads a state that isn't in there. false: it's none of a buffer, or isn't there. */
 bool eu_memory_state(struct card *c, struct thread *t, u64 state);
 

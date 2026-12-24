@@ -613,6 +613,43 @@ static void blocks(u32 n) {
   }
 }
 
+/**
+ * What's noted of compression is of 256 bytes, and what isn't read of a page isn't to be told of: each page's first ones are compressed here, and only
+ * its other half is asked for, by both ways, of the sampler and of typed messages.
+ */
+static void bytes_used(void) {
+  struct picture p = {.type = TYPE_2D, .tile = LINEAR, .format = 199, .width = 1024, .height = 64, .depth = 1, .levels = 1, .samples = 1, .tail = 15,
+                      .halign = 1, .valign = 1, .select = {4, 5, 6, 7}, .base = TEXELS};
+  lay(&p);
+  put_picture(&p);
+  static const char *const NAMES[5] = {"the nearest texel", "four texels", "a texel by its number", "a typed read", "a typed write"};
+  for (u32 k = 0; k < 10; k++) {
+    const u32 what = k / 2;
+    const bool quickly = k % 2, typed = what > 2;
+    const struct filter f = {.min = what, .mag = what, .wrap = {2, 2, 2}, .high = 14};
+    if (what < 2) put_filter(&f, &(union texel){{0, 0, 0, 1}});
+    struct thread *const t = quickly ? &t_fast : &t_slow;
+    for (u32 l = 0; l < 16; l++) {
+      const u32 column = 600 + l * 20, row = l * 3;
+      const u32 at[2] = {what < 2 ? as_bits((float)column / 1024) : column, what < 2 ? as_bits((float)row / 64) : row};
+      for (u32 g = 0; g < 8; g++) memcpy(t->grf[PAYLOAD + g] + l * 4, g < 2 ? &at[g] : &(u32){0}, 4);
+    }
+    const struct asking a = {.type = what < 2 ? 0 : 26, .mode = 1, .given = 2, .back = 4, .lanes = 0xffff, .split = 31, .to = BACK};
+    const struct typing b = {.op = what == 3 ? 2 : 6, .mask = 15, .width = 16, .given = 3, .back = what == 3 ? 4 : 0, .lanes = 0xffff, .split = 31, .to = BACK};
+    const struct message m = typed ? typed_of(t, &b) : message_of(t, &a);
+    for (u32 at = 0; at < 64 * PAGE; at += PAGE) vram_compressed(c, (quickly ? FAST_TEXELS : SLOW_TEXELS) + (u64)(at / PAGE * 2557u % (TEXELS_SIZE / PAGE)) * PAGE, 256, true);
+    tlb_forget(c, ONES, 0, ~0ull);
+    forget_pages();
+    free(what_was_said());
+    const bool good = (typed ? quickly ? typed_message : typed_slow : quickly ? sampler_message : sampler_slow)(c, t, &m);
+    char *const words = what_was_said();
+    if ((!good || words[0] != 0) && failures++ < 20) printf("%s, the %s way: %s\n", NAMES[what], quickly ? "fast" : "slow", good ? words : "it doesn't go");
+    free(words);
+  }
+  for (u32 at = 0; at < TEXELS_SIZE; at += PAGE) vram_compressed(c, SLOW_TEXELS + at, PAGE, false), vram_compressed(c, FAST_TEXELS + at, PAGE, false);
+  forget_pages();
+}
+
 // ---------------------------------------------------------------- how fast
 
 static double now(void) {
@@ -776,6 +813,7 @@ int main(int n, char **args) {
   FILE *const was = stderr;
   stderr = open_memstream(&said, &said_n);
   if (__builtin_cpu_supports("x86-64-v3")) speed(NULL, false), forget_pages();
+  bytes_used();
   blocks(2000);
   at_random(n >= 2 ? (u32)atoi(args[1]) : 4000);
   typed_at_random(n >= 2 ? (u32)atoi(args[1]) : 4000);
