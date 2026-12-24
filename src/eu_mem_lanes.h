@@ -551,8 +551,44 @@ INLINE bool block(struct card *c, struct thread *t, struct step *s, bool wide, b
 
 // -------------------------------------------------------- which of them it is
 
+/**
+ * One to four numbers of 32 bits, if all lanes ask for the same ones: that's half of what rays ask for, or more, as those next to each other go
+ * the same way through a tree. false: they don't, or it isn't that easy, and nothing was done.
+ */
+INLINE bool load_same(struct card *c, struct thread *t, struct sending *m, u32 mask, enum to where, u32 many) {
+  const u8 *const from = registers(t) + m->addresses;
+  const u32 one = (u32)__builtin_ctz(mask), first = ((const u32 *)(const void *)from)[one];
+  const u64 far = where == MEMORY ? ((const u64 *)(const void *)from)[one] : 0;
+  uints on[2];
+  for (u32 r = 0; r < m->rows; r++) {
+    on[r] = lanes32(mask >> 16 * r & 0xffff);
+    if (where == MEMORY ? any_bit((*(const ulongs *)(const void *)(from + 128 * r) ^ far) & lanes64(mask >> 16 * r & 0xffff))
+                        : any_bit32((*(const uints *)(const void *)(from + 64 * r) ^ first) & on[r]))
+      return false;
+  }
+  struct place to;
+  if (UNLIKELY(!place_of(c, t, m, where, &to))) return false;
+  const u32 span = 4 * many;
+  u32 in = first + (u32)m->more;
+  if (where == BYTES && m->sfid == TO_SLM) in &= 0xffffff;
+  if (where != MEMORY && UNLIKELY(to.size < span || in > to.size - span)) return false;
+  const u8 *p = (const u8 *)to.at + in;
+  if (where != BYTES) {
+    const u64 va = to.at + (where == MEMORY ? far : in);
+    const u8 *const page = page_there(c, t, va, false);
+    if (UNLIKELY(page == NULL || va % PAGE + span > PAGE)) return false;
+    p = page + va % PAGE;
+  }
+  // (All of it is read before any is written.)
+  uints numbers[4];
+  for (u32 k = 0; k < many; k++) numbers[k] = (uints){0} + ((const one32 *)(const void *)p)[k];
+  for (u32 r = 0; r < m->rows; r++)
+    for (u32 k = 0; k < many; k++) put(registers(t) + m->to + k * m->step + 64 * r, numbers[k], mask >> 16 * r & 0xffff, on[r]);
+  return true;
+}
+
 /** Up to so many lanes are done one after the other: about where that's as quick. */
-enum { FEW = 4 };
+enum { ONE_BY_ONE = 4 };
 /** (Those that move numbers share these, so that not too much code is in use at once.) */
 #define FIND(NAME, WHERE, WHY) \
   static __attribute__((noinline)) bool find_##NAME(struct card *c, struct thread *t, struct sending *m, u32 lanes, u32 r, struct found *f) { \
@@ -570,10 +606,11 @@ static find_few_fn *const SOME[3][2] = {{find_few_to_read_far, find_few_to_write
                                         {find_few_to_read_here, find_few_to_write_here}};
 INLINE bool carry_out(struct card *c, struct thread *t, struct step *s, u32 mask, enum to where, bool write, u32 size, u32 room, u32 many) {
   struct sending *const m = s->sending;
+  if (!write && size == 4 && many != 0 && load_same(c, t, m, mask, where, many)) return true;
   u8 *const reg = registers(t);
   struct found f;
   u8 *const *const at = f.at;
-  const bool few = __builtin_popcount(mask) <= FEW;
+  const bool few = __builtin_popcount(mask) <= ONE_BY_ONE;
   if (few) {
     if (UNLIKELY(!SOME[where][write](c, t, m, mask, &f))) return eu_send(c, t, s, mask);
   } else {

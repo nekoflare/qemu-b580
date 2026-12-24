@@ -233,13 +233,13 @@ static void message(void) {
   // Its addresses: near each other, or not; most are multiples of what's asked for.
   t.grfs = any(2) ? 128 : 256;
   for (u32 k = 0; k < 60 * 16; k++) ((u32 *)(void *)t.grf)[k] = any(8) == 0 ? any(3) : any(3) ? 0x3f000000 + any(0x1000000) : bits32();
-  const u32 shape = any(5), stride = any(2) ? 4 * (1 + any(6)) : 1 + any(64), align = any(6) == 0 ? 1 : any(2) ? 4 : 8;
+  const u32 shape = any(6), stride = any(2) ? 4 * (1 + any(6)) : 1 + any(64), align = any(6) == 0 ? 1 : any(2) ? 4 : 8;
   const bool offsets = how != FLAT && !(how == SLOT && i->extended >> 24 == STATELESS);
   const u64 first = sfid != TO_UGM ? any(any(2) ? 64 : 1024) | (any(4) == 0 ? BIT(28) : 0) : offsets ? any(any(2) ? 64 : 2 * PAGE) : edge();
   for (u32 n = 0; n < 32; n++) {
     u64 at = shape == 0 || (shape == 1 && any(12)) ? first + n * stride : shape == 2 ? first + any(64) * 4 : shape == 3 ? first + any(3) * PAGE + any(64) : first;
     if (shape == 4 && sfid == TO_UGM && any(3) == 0) at = offsets ? any(4 * PAGE) : edge();
-    if (any(200) == 0) at = (u64)bits32() << 32 | bits32();
+    if (shape != 5 && any(200) == 0) at = (u64)bits32() << 32 | bits32();
     at = at / align * align - (any(4) ? (u64)(i64)more : 0);
     if (wide == 3 && any(200) == 0) at |= 0xffff000000000000ull;
     u8 *const to = registers(&t) + i->src[0].nr * 64;
@@ -323,6 +323,7 @@ static void speed(void) {
       {"the same, one lane", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0x0010, 1},
       {"the same, two pages", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 2},
       {"the same, eight pages", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 8},
+      {"the same, all at one place", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 0},
       {"load three of 32 bits, surface", LOAD, TO_UGM, SLOT, 2, 2, 2, 0, 16, 0xffff, 1},
       {"load four of 32 bits, flat", LOAD, TO_UGM, FLAT, 3, 2, 3, 0, 16, 0xffff, 1},
       {"load one of 32 bits, 32 lanes", LOAD, TO_UGM, BINDLESS, 2, 2, 0, 0, 32, ONES, 1},
@@ -364,7 +365,7 @@ static void speed(void) {
     eu_memory_ready(&s, 128);
     if (s.send == eu_send) printf("(there's no quick way)\n");
     for (u32 n = 0; n < 32; n++) {
-      const u64 at = (ALL[k].how == FLAT && ALL[k].sfid == TO_UGM ? HERE + PAGE : 0) + (n * 7 % 32) * 32 + n % ALL[k].pages * PAGE;
+      const u64 at = (ALL[k].how == FLAT && ALL[k].sfid == TO_UGM ? HERE + PAGE : 0) + (ALL[k].pages != 0 ? (n * 7 % 32) * 32 + n % ALL[k].pages * PAGE : 64);
       memcpy(registers(&t) + 640 + n * (ALL[k].wide == 3 ? 8 : 4), &at, ALL[k].wide == 3 ? 8 : 4);
     }
     memset(t.grf[20], 0, 640);
