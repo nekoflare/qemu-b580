@@ -185,17 +185,27 @@ const struct surface *surface_in(struct worker *w, const struct shader *s, u64 a
   if (w->surfaces->seen[i].at == at + 1) return w->surfaces->seen[i].good ? &w->surfaces->seen[i].s : NULL;
   u32 state[16];
   if (!reach_read(&w->reach, at, state, sizeof state)) return NULL;
+  if (w->surfaces->seen[i].last == at + 1 && w->surfaces->seen[i].good && !w->surfaces->seen[i].s.odd &&
+      memcmp(w->surfaces->seen[i].state, state, sizeof state) == 0) {
+    // (As an earlier draw had it.)
+    w->surfaces->seen[i].at = at + 1;
+    w->surfaces->seen[i].noted = 0;
+    return &w->surfaces->seen[i].s;
+  }
   char who[96];
   snprintf(who, sizeof who, "%s: a %s's %s", w->x->job.who, s->kind, what);
   bool nothing = true;
   for (int k = 0; k < 16; k++) nothing &= state[k] == 0;
-  w->surfaces->seen[i].at = at + 1;
+  w->surfaces->seen[i].at = w->surfaces->seen[i].last = at + 1;
   w->surfaces->seen[i].noted = 0;
   w->surfaces->seen[i].good = false;
+  memcpy(w->surfaces->seen[i].state, state, sizeof state);
   if (nothing) {
     say(c, WRONG, "%s: its surface's state (at %llx) is all 0: nothing's bound there", who, (unsigned long long)at);
     return NULL;
   }
+  static _Thread_local u64 stamps;
   w->surfaces->seen[i].good = surface_of(c, &w->surfaces->seen[i].s, state, who);
+  w->surfaces->seen[i].s.stamp = ++stamps;
   return w->surfaces->seen[i].good ? &w->surfaces->seen[i].s : NULL;
 }

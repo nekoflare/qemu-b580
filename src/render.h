@@ -84,12 +84,20 @@ struct reach {
 void reach_new(struct reach *r, struct card *c, const struct job *j);
 /** Finds a page that isn't in `seen`. */
 u8 *reach_page(struct reach *r, u64 va, bool write);
+/** The same for reading, but that one that isn't there is no fault yet. */
+u8 *reach_look(struct reach *r, u64 va);
 /** Where va is; what's asked for doesn't go over the end of its page. NULL: nowhere, which `faulted` says then. */
 static inline u8 *reach_at(struct reach *r, u64 va, bool write) {
   const u64 page = (va & 0xffffffffffffull) / PAGE;
   const u32 i = (u32)(page ^ page >> 8) % REACH;
   if (r->seen[write][i].page == page + 1) return r->seen[write][i].at + va % PAGE;
   return reach_page(r, va, write);
+}
+static inline u8 *reach_look_at(struct reach *r, u64 va) {
+  const u64 page = (va & 0xffffffffffffull) / PAGE;
+  const u32 i = (u32)(page ^ page >> 8) % REACH;
+  if (r->seen[false][i].page == page + 1) return r->seen[false][i].at + va % PAGE;
+  return reach_look(r, va);
 }
 bool reach_read(struct reach *r, u64 va, void *to, u64 n);
 bool reach_write(struct reach *r, u64 va, const void *from, u64 n);
@@ -169,6 +177,10 @@ struct surface {
     u32 x, y, z;
   } at[LEVELS];
   u32 mocs, aux;
+  /** Something was said of its state. */
+  bool odd;
+  /** render_thread.c's: another number for each state that was read; the same one is as it was. 0: it's none of those. */
+  u64 stamp;
 };
 /** The hardware's format of that number; NULL: there's none. */
 const struct format *format_of(u32 number);
@@ -365,6 +377,9 @@ struct surfaces {
     bool good;
     /** What of it was noted or asked already: a layer and level + 1. */
     u64 noted;
+    /** The state's words and its address + 1, also once it was forgotten: most often it's still the same one, and `s` needn't be made anew. */
+    u64 last;
+    u32 state[16];
     struct surface s;
   } seen[64];
 };
