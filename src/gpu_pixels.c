@@ -232,12 +232,17 @@ bool pixels_draw(struct worker *w, struct draw *d, i64 area) {
     pool_all(w, gather, d);
     d->gathers = NULL;
     if (!pool_goes_on(w)) break;
+    const u64 gathered = clock_ns();
     a->batch.threads = least(atomic_load(&a->taken), a->room);
     if (a->batch.threads > 0) good = gpu_batch_run(g, &a->batch, w);
     if (!pool_goes_on(w)) break;
+    const u64 ran = clock_ns();
     atomic_store(&d->next, 0);
     pool_all(w, finish, d);
     if (!pool_goes_on(w)) break;
+    g->gathering += gathered - began;
+    g->shading += ran - gathered;
+    g->finishing += clock_ns() - ran;
     p->begun += a->batch.threads;
     const u64 pixels = atomic_load(&d->shaded) - shaded;
     if (pixels >= lanes) gpu_program_was(g, p, (u32)(pixels / lanes), (clock_ns() - began) * workers);

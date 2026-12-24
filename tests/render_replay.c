@@ -240,6 +240,7 @@ static int times(const char *name, int counter) {
     if (used < cpu) cpu = used;
     if ((double)(n1 - n0) < count) count = (double)(n1 - n0);
   }
+  if (getenv("GPU_SAYS") != NULL) gpu_summary(c);
   struct off o;
   const bool good = compare(f, name, &o);
   printf("%.3f %.3f %.3f %.3f ", first * 1e3, wall * 1e3, cpu * 1e3, counter >= 0 ? count / 1e6 : 0);

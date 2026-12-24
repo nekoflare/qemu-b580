@@ -20,14 +20,14 @@ struct gpu {
   struct gpu_buffer near, far;
   /** What it did: dispatches, threads that came to their end, that the CPU finished, or began anew; and the time it took, in ns. */
   u64 dispatches, ended, stopped, lost, ns;
+  /** Of pixels: what the CPU's workers took to gather threads, all of the GPU's part as worker 0 saw it, and to finish them. */
+  u64 gathering, shading, finishing;
 };
 /** The card's, opened when it's first asked for. NULL: nobody wants one (--gpu), there's none, or it's lost: that's said once. */
 struct gpu *gpu_of(struct card *c);
 void gpu_free(struct gpu *g);
 /** For whoever finds that it was lost. */
 void gpu_is_lost(struct gpu *g);
-/** What it's to be asked for before the end of the program: in say_summary()'s words. */
-void gpu_summary(struct card *c);
 
 /** A program as the GPU has it. */
 struct gpu_program {

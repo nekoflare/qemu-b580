@@ -228,7 +228,10 @@ void gpu_free(struct gpu *g) {
 void gpu_summary(struct card *c) {
   const struct gpu *const g = c->gpu;
   if (g == NULL || g->dispatches == 0) return;
-  fprintf(stderr, "the %s ran %llu threads of shaders in %llu dispatches and %.1f ms; %llu more it began and the CPU ended, %llu it gave back\n",
-          gpu_device_name(g->d), (unsigned long long)g->ended, (unsigned long long)g->dispatches, (double)g->ns / 1e6,
-          (unsigned long long)g->stopped, (unsigned long long)g->lost);
+  fprintf(stderr, "the %s was at %llu dispatches for %.1f ms: %llu threads of shaders ended there, %llu the CPU ended, %llu it did all of; %.1f MiB were copied to it\n",
+          gpu_device_name(g->d), (unsigned long long)g->dispatches, (double)g->ns / 1e6, (unsigned long long)g->ended,
+          (unsigned long long)g->stopped, (unsigned long long)g->lost, (double)gpu_table_copied(g->table) / (double)MIB);
+  if (g->shading != 0)
+    fprintf(stderr, "pixels' threads were gathered in %.1f ms, shaded in %.1f, finished in %.1f\n", (double)g->gathering / 1e6, (double)g->shading / 1e6,
+            (double)g->finishing / 1e6);
 }

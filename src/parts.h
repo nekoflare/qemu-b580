@@ -247,6 +247,8 @@ void eu_invalidate(struct card *c);
 
 /** Memory may have changed for shaders to see it (a flush, a new batch, something that was waited for): the host's GPU has copies of some. */
 void gpu_look(struct card *c);
+/** Says what it did, if there's one. */
+void gpu_summary(struct card *c);
 
 // ------------------------------------------------------ display.c, window.c
 

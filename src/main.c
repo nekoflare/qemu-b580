@@ -1,6 +1,5 @@
 // b580: an Intel Arc B580 for QEMU, by its vfio-user-pci.
 #define _GNU_SOURCE
-#include "gpu_run.h"
 #include "parts.h"
 #include <errno.h>
 #include <getopt.h>
