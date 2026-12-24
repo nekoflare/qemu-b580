@@ -391,11 +391,13 @@ static bool flag_bytes(const struct inst *i, u32 *from, u32 *many) {
   *many = i->lanes / 8;
   return i->lanes >= 8 && shift + i->lanes <= 32;
 }
+/** Whether bit n (of a half, if there are no more than 16 lanes) is lane n's: only then "each lane its own" says whose it is. */
+static bool own_bits(const struct gc *g, const struct inst *i) { return g->a->lanes > 16 ? (i->flag & 1) == 0 : i->first + i->lanes <= 16; }
 /** By its predicate: each lane its own bit, or somebody all of them. */
-static void want_flag(u8 *live, const struct inst *i) {
+static void want_flag(const struct gc *g, u8 *live, const struct inst *i) {
   u32 from, many;
   if (i->predicate == P_NONE) return;
-  if (flag_bytes(i, &from, &many) && !i->no_mask && (i->predicate == P_NORMAL || i->op == OP_SEL)) {
+  if (flag_bytes(i, &from, &many) && own_bits(g, i) && !i->no_mask && (i->predicate == P_NORMAL || i->op == OP_SEL)) {
     for (u32 k = 0; k < many; k++) want(live, from + k, EACH);
     return;
   }
@@ -468,14 +470,14 @@ static void back_over(const struct gc *g, const struct gc_step *s, u8 *live) {
   const struct inst *const i = &s->i;
   if (i->form == FORM_NOP || i->op == OP_SYNC) return;
   if (i->form == FORM_BRANCH) {
-    want_flag(live, i);
+    want_flag(g, live, i);
     return;
   }
   // (A condition is written for each lane that runs.)
   u32 flag, flags;
   if (gc_sets_flags(i) && i->predicate == P_NONE && flag_bytes(i, &flag, &flags))
     for (u32 k = 0; k < flags; k++)
-      if (i->no_mask || live[flag + k] == EACH) live[flag + k] = 0;
+      if (i->no_mask || (live[flag + k] == EACH && own_bits(g, i))) live[flag + k] = 0;
   const bool send = i->form == FORM_SEND;
   if (i->form == FORM_DPAS) {
     // (Its rows, in the order of its sources; eu_dpas().)
@@ -506,7 +508,7 @@ static void back_over(const struct gc *g, const struct gc_step *s, u8 *live) {
     gets_message(g, i, live);
     want_message(g, i, live);
   }
-  want_flag(live, i);
+  want_flag(g, live, i);
   if (send) return;
   for (u32 k = 0; k < i->sources; k++) {
     const struct operand *const o = &i->src[k];
@@ -605,6 +607,13 @@ static void find_kept(struct gc *g) {
   }
 }
 
+/** Some bytes that a lane writes (its number + 1; 0: nobody knows whose they are): whether somebody else wants what was there. */
+static void wanted_by_others(struct gc_step *s, const u8 *live, const u8 *waiting, u32 at, u32 bytes, u32 mine) {
+  for (u32 q = at; q < at + bytes && q < GC_BYTES; q++) {
+    s->idle_kept |= waiting[q] != 0 || (live[q] != 0 && live[q] != mine);
+    s->off_kept |= waiting[q] != 0 || live[q] != 0;
+  }
+}
 /** What's wanted of what a step writes, by those who don't run, and by those a predicate leaves out: if nobody does, it needn't be kept. */
 static void find_keeps(struct gc *g) {
   static _Thread_local u8 live[GC_BYTES], waiting[GC_BYTES];
@@ -619,35 +628,33 @@ static void find_keeps(struct gc *g) {
     for (u32 k = b->count; k-- > 0;) {
       struct gc_step *const s = &g->steps[b->first + k];
       const struct inst *const i = &s->i;
-      u16 at[256];
-      u32 many = 0;
       if (i->form == FORM_SEND) {
         const u32 back = i->descriptor_in_a0 ? 31 : i->descriptor >> 20 & 31;
-        for (u32 q = i->dst.nr * 64u; i->dst.file == GRF && q < (i->dst.nr + back) * 64u && q < ARF0; q++) {
-          s->idle_kept |= waiting[q] != 0 || live[q] == ANY;
-          s->off_kept |= waiting[q] != 0 || live[q] != 0;
+        // (Of a vector for each lane it's known whose a byte is: how they lie is as gets_message() has it.)
+        static const u8 IN_REGISTERS[8] = {1, 2, 4, 8, 4, 4, 4, 0};
+        const u32 op = i->descriptor & 63, size = IN_REGISTERS[i->descriptor >> 9 & 7], to = i->dst.nr * 64u;
+        const bool vectors = !i->descriptor_in_a0 && (i->function == TO_UGM || i->function == TO_SLM) && i->lanes >= 16 && size != 0 &&
+                             (op == 2 || (op != 3 && !(i->descriptor >> 15 & 1)));
+        const u32 step = ((i->lanes > 16 ? 32 : 16) * size + 63) / 64 * 64;
+        for (u32 q = to; i->dst.file == GRF && q < to + back * 64u && q < ARF0; q++) {
+          const u32 lane = vectors ? (q - to) % step / size : LANES;
+          wanted_by_others(s, live, waiting, q, 1, lane < i->lanes ? lane + i->first + 1 : 0);
         }
       } else if (i->form != FORM_BRANCH && i->form != FORM_NOP && i->form != FORM_DPAS && i->op != OP_SYNC && !i->dst.indirect) {
-        many = eu_bytes(g->who, i, &i->dst, false, ONES, at);
-        for (u32 q = 0; q < many; q++) {
-          if (at[q] >= GC_BYTES) continue;
-          s->idle_kept |= waiting[at[q]] != 0 || live[at[q]] == ANY;
-          s->off_kept |= waiting[at[q]] != 0 || live[at[q]] != 0;
-          // (And what an accumulator has above 32 bits.)
-          if (at[q] < ARF0 + ACC || at[q] >= ARF0 + ACC + 128) continue;
-          const u32 above = at[q] - ACC + ACC_HIGH;
-          s->idle_kept |= waiting[above] != 0 || live[above] == ANY;
-          s->off_kept |= waiting[above] != 0 || live[above] != 0;
-        }
         const bool leaves = i->op == OP_ADDC || i->op == OP_SUBB || i->op == OP_MACH || i->op == OP_MACL;
-        for (u32 q = ARF0 + ACC; q < ARF0 + FLAGS && leaves; q++) {
-          s->idle_kept |= waiting[q] != 0 || live[q] == ANY;
-          s->off_kept |= waiting[q] != 0 || live[q] != 0;
+        for (u32 lane = 0; lane < i->lanes; lane++) {
+          const u32 mine = lane + i->first + 1;
+          const i32 at = null(&i->dst) ? -1 : eu_lane(g->who, i, &i->dst, false, lane);
+          if (at >= 0) wanted_by_others(s, live, waiting, (u32)at, type_size(i->dst.type), mine);
+          // (And what an accumulator has above 32 bits.)
+          if (at >= ARF0 + ACC && at < ARF0 + ACC + 128) wanted_by_others(s, live, waiting, ARF0 + ACC_HIGH + (((u32)at - ARF0 - ACC) & ~3u), 4, mine);
+          const u32 acc = (lane + i->first % 16) * 4 % 1024;
+          if (leaves) wanted_by_others(s, live, waiting, ARF0 + ACC + acc, 4, mine), wanted_by_others(s, live, waiting, ARF0 + ACC_HIGH + acc % 128, 4, mine);
         }
         u32 flag, flags;
         if (gc_sets_flags(i) && !flag_bytes(i, &flag, &flags)) flag = ARF0 + FLAGS + (i->flag >> 1) * 4, flags = 4;
         for (u32 q = 0; gc_sets_flags(i) && q < flags; q++) {
-          s->idle_flags |= waiting[flag + q] != 0 || live[flag + q] == ANY;
+          s->idle_flags |= waiting[flag + q] != 0 || (live[flag + q] != 0 && (live[flag + q] != EACH || !own_bits(g, i)));
           s->off_flags |= waiting[flag + q] != 0 || live[flag + q] != 0;
         }
       }

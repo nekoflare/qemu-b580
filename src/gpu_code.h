@@ -133,7 +133,7 @@ struct gc {
     /** Whether it's a slot's, or a state's; which one, if that's known; variables: which it was last, if not; what's wrong; where, how large. */
     u32 how, which;
     bool known;
-    u32 last, bad, base, size;
+    u32 last, bad, base, size, size32;
   } buffers[32];
   u32 buffers_n, at_long, at_short, there, numbers, slm;
   /** Registers that come back of whoever stops. */
