@@ -56,7 +56,11 @@ struct ucode {
 };
 
 /** As the card has it: its own registers and its GT's are at the GT's place. */
-static u32 bar(const struct uc *u, u32 at) { return at < 0x40000 ? u->base + at : at; }
+static u32 bar(const struct uc *u, u32 at) {
+  // (VF_SW_FLAG: both have theirs at the main GT's place.)
+  if (at >= 0x190240 && at < 0x190250) return u->sw_flag + at - 0x190240;
+  return at < 0x40000 ? u->base + at : at;
+}
 
 static u32 queue_take(struct ucode *k, u32 i) {
   struct queue *q = &k->from[i];
