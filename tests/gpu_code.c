@@ -11,7 +11,9 @@
 //   gpu_code -v              has spirv-val look at each
 #include "../src/gpu_code.h"
 #include "../src/gpu_device.h"
+#include "../src/eu_float.h"
 #include "eu_encode.h"
+#include <math.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -428,6 +430,27 @@ static void end(struct shader *x) {
 
 static u32 done_of[128], refused_n;
 static u32 furthest[16][THREADS];
+static double log_off;
+/** Sines and cosines, by how large the angle is, as devices go wrong with large ones: units in the last place (of results that aren't small), and by how much. */
+static const float ANGLES[] = {3.1415927f, 128, 32768, 1e38f};
+static struct {
+  u32 units, n;
+  double off;
+} trig[2][COUNT(ANGLES)];
+static void see_trig(const struct inst *i, u32 thread, u32 lane, u32 want, u32 got) {
+  const i32 p = i->src[0].file == IMM || i->src[0].type != F || i->saturate ? -1 : eu_lane(&before[thread], i, &i->src[0], true, lane);
+  if (p < 0) return;
+  const float x = fabsf(*(const float *)(const void *)(before[thread].grf[0] + p)), a = from_bits(want), b = from_bits(got);
+  if (!(x <= ANGLES[COUNT(ANGLES) - 1])) return;
+  u32 k = 0;
+  while (x > ANGLES[k]) k++;
+  const u32 f = i->function == M_COS;
+  const double off = fabs((double)a - (double)b);
+  trig[f][k].n++;
+  // (One that's no number is as wrong as can be.)
+  if (!(off <= trig[f][k].off)) trig[f][k].off = isnan(off) ? INFINITY : off;
+  if (fabsf(a) > 0.1f && apart(want, got) > trig[f][k].units) trig[f][k].units = apart(want, got);
+}
 static void instructions(struct card *c, u32 many, bool functions) {
   static struct shader x;
   const struct gpu_can *const can = gpu_device_can(device);
@@ -506,7 +529,18 @@ static void instructions(struct card *c, u32 many, bool functions) {
         }
         if (functions && r >= 48 && i->dst.type == F && i->cond == C_NONE) {
           const u32 far = apart(a, b);
+          if (i->function == M_SIN || i->function == M_COS) {
+            see_trig(i, t, (at - (i->dst.nr * 64u + i->dst.sub)) / (i->dst.hstride * 4u), a, b);
+            continue;
+          }
           u32 *const f = &furthest[i->function][0];
+          // (A logarithm near 0 is off by as little as others, which is many units there.)
+          const double off = fabs((double)from_bits(a) - (double)from_bits(b));
+          if (i->function == M_LOG && far > 8 && off < 1e-6) {
+            if (off > log_off) log_off = off;
+            continue;
+          }
+          check(far <= 8, "%s: thread %u: a math function's result is %u units in the last place off: %08x, not %08x", name, t, far, b, a);
           if (far > f[0]) f[0] = far, f[1] = a, f[2] = b;
           continue;
         }
@@ -1004,7 +1038,7 @@ static void message(struct writer *w) {
   static const u8 KINDS[] = {2, 2, 2, 2, 3, 4, 5, 6, 0, 1};
   u32 kind = KINDS[any(COUNT(KINDS))];
   static const u8 IN_REGISTERS[8] = {1, 2, 4, 8, 4, 4, 4, 0};
-  const bool shared_one = how < 3, buffer = !shared_one && how < 6, turned = !shared_one && any(6) == 0;
+  const bool shared_one = how < 3 && w->x->slm != 0, buffer = !shared_one && how < 6, turned = !shared_one && any(6) == 0;
   bool store = any(2), atomics = !turned && !buffer && any(5) == 0;
   // (Buffers but the scratch one have what all threads see: it's only read.)
   u32 surface = any(8);
@@ -1085,7 +1119,8 @@ static void programs(struct card *c, u32 many, bool wild, bool memory, bool link
     x.cr0 = 0;
     x.memory = memory;
     x.links = linked;
-    x.slm = memory ? sizeof slm[0][0] : 0;
+    // (Threads with shared memory are a group: one that isn't may be to begin anew.)
+    x.slm = memory && n % 2 == 0 ? sizeof slm[0][0] : 0;
     struct writer w = {.x = &x, .loop_end = ONES};
     w.inner = w.end = label(&w);
     for (u32 f = 0; f < 4; f++) {
@@ -1165,10 +1200,13 @@ static void cost(const char *path, bool looked) {
     const char *const why = listed.form == FORM_SEND ? gc_send_cannot(&g, &listed) : NULL;
     printf("%4x %s%s%s\n", ip, text, why != NULL ? "   <-- stops: " : "", why != NULL ? why : "");
   }
+  u32 number_of_it = 0;
   for (u32 ip = 0; ip < ask.bytes || ip == 0;) {
     // (ip: where it's to begin; then the next message to the sampler's end.)
     ask.from = ip;
-    for (u32 k = 0; k < 2; k++) {
+    const bool wanted = only_one == ONES || only_one == number_of_it;
+    number_of_it++;
+    for (u32 k = 0; k < 2 && wanted; k++) {
       if (form != 0 && form != (k == 0 ? GC_LANES : GC_THREADS)) continue;
       struct gpu_made m;
       const double from = seconds();
@@ -1210,7 +1248,7 @@ static void cost(const char *path, bool looked) {
 }
 int main(int argc, char **args) {
   static struct card card;
-  u32 many = 6;
+  u32 many = 0;
   const char *name = "llvmpipe", *only = NULL;
   int costs = 0;
   for (int k = 1; k < argc; k++) {
@@ -1248,18 +1286,44 @@ int main(int argc, char **args) {
   regions[regions_n++] = (struct region){CODE, 16 * PAGE, aligned_alloc(PAGE, 16 * PAGE)};
   plain = calloc(1, MEMORY_BYTES);
   eu_new(&card);
-  if (only == NULL || strcmp(only, "instructions") == 0) instructions(&card, many, false);
-  if (only == NULL || strcmp(only, "functions") == 0) instructions(&card, only == NULL ? 1 : many, true);
-  if (only == NULL || strcmp(only, "programs") == 0) programs(&card, many, false, false, false);
-  if (only == NULL || strcmp(only, "wild") == 0) programs(&card, many, true, false, false);
-  if (only == NULL || strcmp(only, "memory") == 0) programs(&card, many, false, true, false);
-  if (only == NULL || strcmp(only, "links") == 0) programs(&card, many, false, false, true);
-  if (only == NULL || strcmp(only, "both") == 0) programs(&card, many, false, true, true);
+  if (only == NULL && many == 0) {
+    // (`make test`: a little of everything, in both forms, as llvmpipe takes seconds for some of them.)
+    static const u32 FORMS[] = {GC_LANES, GC_THREADS};
+    length = 6;
+    for (u32 k = 0; k < COUNT(FORMS); k++) {
+      form = FORMS[k];
+      only_width = form == GC_THREADS && gpu_device_can(device)->subgroup_most < 16 ? 8 : 0;
+      instructions(&card, 2, false);
+      instructions(&card, 1, true);
+      programs(&card, 1, false, false, false);
+      programs(&card, form == GC_LANES ? 6 : 3, true, false, false);
+      programs(&card, 2, false, true, false);
+      programs(&card, 2, false, true, true);
+    }
+  }
+#define WANTED(kind) (many != 0 && (only == NULL || strcmp(only, kind) == 0))
+  if (many == 0 && only != NULL) many = 6;
+  if (WANTED("instructions")) instructions(&card, many, false);
+  if (WANTED("functions")) instructions(&card, only == NULL ? 1 : many, true);
+  if (WANTED("programs")) programs(&card, many, false, false, false);
+  if (WANTED("wild")) programs(&card, many, true, false, false);
+  if (WANTED("memory")) programs(&card, many, false, true, false);
+  if (WANTED("links")) programs(&card, many, false, false, true);
+  if (WANTED("both")) programs(&card, many, false, true, true);
+#undef WANTED
   u32 kinds = 0, done = 0;
   for (u32 n = 0; n < COUNT(done_of); n++) kinds += done_of[n] != 0, done += done_of[n];
   static const char *const NAMES[16] = {[M_INV] = "inv", [M_LOG] = "log", [M_EXP] = "exp", [M_SQRT] = "sqrt", [M_RSQ] = "rsq", [M_SIN] = "sin", [M_COS] = "cos"};
   for (u32 f = 0; f < 16; f++)
     if (NAMES[f] != NULL && furthest[f][0] != 0) printf("%s is at most %u units in the last place off (%08x, not %08x)\n", NAMES[f], furthest[f][0], furthest[f][2], furthest[f][1]);
+  if (log_off > 0) printf("log is at most %.2g off where that's more than 8 units, near 0\n", log_off);
+  for (u32 f = 0; f < 2; f++)
+    for (u32 k = 0; k < COUNT(ANGLES); k++) {
+      if (trig[f][k].n == 0) continue;
+      printf("%s up to %g: at most %.2g off, and %u units in the last place where it's more than 0.1 (%u that differ)\n", f ? "cos" : "sin", (double)ANGLES[k], trig[f][k].off,
+             trig[f][k].units, trig[f][k].n);
+      check(k > 1 || trig[f][k].off < 1e-3, "%s is too far off", f ? "cos" : "sin");
+    }
   printf("gpu_code: of threads of whole programs %u ended there, %u stopped by code, %u for a page, %u as it took long, %u for something odd\n", ended_there, stopped_for[0],
          stopped_for[1], stopped_for[2], stopped_for[3]);
   if (links_n != 0) printf("gpu_code: %u times threads went on behind a message to the sampler\n", links_n);
