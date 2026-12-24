@@ -10,9 +10,10 @@
 //
 // c3f4 says why it starts (bit 0: after a reset; bit 1: it woke up; the upper
 // 16 bits of a write are a mask), c008 for which GPU (61), 120014 and 12001c
-// which device and revision. The hardware's table it has from the boot ROM, by
-// calling it (its way there is at 7ff8): so it says there's none, and
-// GET_HWCONFIG is answered by guc_ask.c. The host's
+// which device and revision. The boot ROM has functions for it (rom_call,
+// below), among them the check of HuC's signature. The hardware's table it has
+// from there, too: here there's none, so it says that, and GET_HWCONFIG is
+// answered by guc_ask.c. The host's
 // interrupt is line 12, its cause c590's bit 0; it interrupts the host by
 // 190000: the reasons, its class from bit 16 on, its instance from bit 20 on.
 //
@@ -41,6 +42,23 @@ static const struct {
   u32 count, port;
 } QUEUES[5] = {{0, 0xc5c0, 0xc5b0}, {3, 0xc5c4, 0xc5b4}, {1, 0xc5c8, 0xc5b8}, {2, 0xc5cc, 0xc5bc}, {5, 0xc5e4, 0xc5e0}};
 enum { QUEUED = 128, ENGINES_LINE = 17, ENGINES_CAUSE = 0xc5f0, NO_CONTEXT = 0xffff };
+/**
+ * The boot ROM's functions, which are C's here (rom_call): at 7ff8 is where the table of them is, four addresses, which GuC looks
+ * up each time it calls one. Known of them, from what they're given and what it does with what they give:
+ *
+ *   0  something of the hardware: (2, 0, &where) for its table (GET_HWCONFIG). a5a5 is success, and it reads the table from
+ *      `where` on then. Here there's no such function
+ *   3  how many bytes 1 needs to work in, which are taken from the stack
+ *   1  (a key, HuC's signature, those bytes): the key is a modulus of 96 words, and the exponent, 65537. It has two, and takes
+ *      the one HuC's ukernel_info asks for (15:8: 1 is the production key) as that was when it started. What this gives back
+ *      isn't looked at, nor is what 2 does
+ *   2  (the twelve words from c140 on, those bytes, &good): if good isn't 0 then, it sets HUC_KERNEL_LOAD_INFO's bit 0
+ *
+ * So 1 opens the signature, and 2 says whether it's one of that hash; what's between them is their own affair. Before that it
+ * looks at c0c8 (guc.c's huc_found): 0 there is an error, 30b, and another GPU's HuC is 20. With bit 2 of 9120 set, which isn't
+ * known here and so 0, it asks for none of this, and HuC isn't authenticated.
+ */
+enum { ROM_WAY = 0x7ff8, ROM_TABLE = 0x100, ROM_CODE = 0x200, ROM_SUCCESS = 0xa5a5 };
 struct ucode {
   struct uc *u;
   struct xt *x;
@@ -158,6 +176,8 @@ static void register_write(struct ucode *k, u32 at, u32 v) {
     irq_raise(c, u->source, v & 0xffff);
     return;
   }
+  // HUC_KERNEL_LOAD_INFO: that it's authenticated is GuC's to say.
+  if (at == 0xc1dc && u->gt == 1) u->huc_good = v & 1;
   struct reg *r = reg_find(c, bar(u, at));
   if (r != NULL) reg_of_guc_write(c, r, v);
   else k->others[at / 4] = v;
@@ -169,7 +189,11 @@ static bool load(void *arg, u32 at, u32 n, u32 *v) {
     *v = register_read(k, (at - REGISTERS) & ~3u) >> at % 4 * 8 & (n == 4 ? ONES : BIT(n * 8) - 1);
     return true;
   }
-  if (at < WOPCM_AT) return true; // (0)
+  if (at < WOPCM_AT) {
+    const u32 w = at & ~3u, is = w == ROM_WAY ? ROM_TABLE : w > ROM_TABLE && w < ROM_TABLE + 16 ? ROM_CODE + w - ROM_TABLE : 0;
+    *v = is >> at % 4 * 8 & (n == 4 ? ONES : BIT(n * 8) - 1);
+    return true;
+  }
   const bool ok = ggtt_read(k->u->c, at, v, n, uc_name(k->u));
   seen_mem(k, false, at, n, *v);
   return ok;
@@ -184,6 +208,48 @@ static bool store(void *arg, u32 at, u32 n, u32 v) {
   if (at < WOPCM_AT) return false;
   seen_mem(k, true, at, n, v);
   return ggtt_write(k->u->c, at, &v, n, uc_name(k->u));
+}
+
+/** Its own memory at an address it gives the boot ROM; NULL, and said, if there isn't as much. */
+static void *own_memory(struct ucode *k, u32 at, u32 n) {
+  if (at >= WOPCM_AT && at % 4 == 0 && at - WOPCM_AT <= k->wopcm_bytes - n) return k->wopcm + at - WOPCM_AT;
+  say(k->u->c, UNKNOWN, "%s gives a function of its boot ROM's %x, which isn't in its own memory", uc_name(k->u), at);
+  return NULL;
+}
+static bool rom_call(void *arg, u32 at) {
+  struct ucode *k = arg;
+  struct uc *u = k->u;
+  u32 *const a = k->x->a;
+  switch (at) {
+  case ROM_CODE + 3 * 4: a[2] = KEY_BYTES; return true;
+  case ROM_CODE + 1 * 4: {
+    const u8 *key = own_memory(k, a[2], KEY_BYTES + 4), *signature = own_memory(k, a[3], KEY_BYTES);
+    u8 *to = own_memory(k, a[4], KEY_BYTES), opened[KEY_BYTES];
+    u32 exponent;
+    if (key == NULL || signature == NULL || to == NULL) break;
+    memcpy(&exponent, key + KEY_BYTES, 4);
+    // (If it's none of that key's, that's zeroes, which are no hash's.)
+    rsa_open(key, exponent, signature, opened);
+    memcpy(to, opened, KEY_BYTES);
+    xt_changed(k->x, a[4], KEY_BYTES);
+    break;
+  }
+  case ROM_CODE + 2 * 4: {
+    const u8 *hash = own_memory(k, a[2], 48), *opened = own_memory(k, a[3], KEY_BYTES);
+    u32 *good = own_memory(k, a[4], 4);
+    if (hash == NULL || opened == NULL || good == NULL) break;
+    *good = pss_right(opened, hash);
+    xt_changed(k->x, a[4], 4);
+    if (*good) say(u->c, NOTE, "HuC's signature is right, by the key %s has for it: HuC is authenticated", u->who);
+    else
+      say(u->c, WRONG, "HuC's signature isn't what was moved to WOPCM signed with Intel's key: %s doesn't authenticate it, and "
+          "HUC_KERNEL_LOAD_INFO stays 0. It's the %d bytes after the code in the file (xe_huc.c xe_huc_auth)", u->who, KEY_BYTES);
+    break;
+  }
+  default: return false;
+  }
+  a[2] = ROM_SUCCESS;
+  return true;
 }
 
 /**
@@ -256,7 +322,7 @@ void ucode_new(struct uc *u) {
   if (u->gt == 0) work_add(u->c, turn);
   struct ucode *k = u->ucode = calloc(1, sizeof *k);
   k->u = u;
-  k->x = xt_new(&XT_GUC, (struct xt_bus){load, store, k}, true);
+  k->x = xt_new(&XT_GUC, (struct xt_bus){load, store, k, rom_call}, true);
 }
 void ucode_loaded(struct uc *u, const u8 *image, u32 n) {
   struct ucode *k = u->ucode;

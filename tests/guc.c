@@ -6,7 +6,8 @@
 // The firmware is made up here (a CSS header, code, and a key that follows
 // it, as in the file), which is taken on trust; or it's the real one, if a
 // path to it is given (guc.test.sh unpacks /usr/lib/firmware's): its code's
-// hash and its signature's are known. With --ucode behind it, its own code is run.
+// hash and its signature's are known. With --ucode behind it, its own code is run,
+// and with HuC's file behind that, it's asked to authenticate HuC.
 // (Its parts, for how WOPCM is split, which is locked for everybody else. It has an ask() of its own.)
 #define ask asked_by_guc
 #include "../src/guc.h"
@@ -80,6 +81,8 @@ static bool wait_for(u32 at, u32 mask, u32 v, u32 ms) {
 
 enum { GUC_STATUS = 0xc000, SCRATCH = 0xc180, RSA = 0xc200, DMA = 0xc300, DMA_CTRL = 0xc314, GDRST = 0x941c };
 static u32 firmware, code_bytes, private_bytes;
+/** Whose GuC it is: 0, the main GT's, or MEDIA_GT, whose registers are that much higher. */
+static u32 gt;
 
 /** The real file, if it's given; else one made up: header, code, key. */
 static void make_firmware(const char *path) {
@@ -174,32 +177,32 @@ static struct load right(void) {
 }
 /** Loads it as xe_guc.c does; its status once it's done, or after 200 ms. */
 static u32 load(struct load l) {
-  mmio_write(c, GDRST, 1 << 3);
-  check(wait_for(GDRST, 1 << 3, 0, 5), "GuC's reset doesn't end");
-  check(mmio_read(c, GUC_STATUS) & 1, "GuC isn't in reset after its reset: %x", mmio_read(c, GUC_STATUS));
-  mmio_write(c, SCRATCH, 0);
-  for (u32 i = 0; i < 14; i++) mmio_write(c, SCRATCH + 4 + i * 4, l.params[i]);
-  mmio_write(c, 0xc064, 0x03008602);
+  mmio_write(c, gt + GDRST, 1 << 3);
+  check(wait_for(gt + GDRST, 1 << 3, 0, 5), "GuC's reset doesn't end");
+  check(mmio_read(c, gt + GUC_STATUS) & 1, "GuC isn't in reset after its reset: %x", mmio_read(c, gt + GUC_STATUS));
+  mmio_write(c, gt + SCRATCH, 0);
+  for (u32 i = 0; i < 14; i++) mmio_write(c, gt + SCRATCH + 4 + i * 4, l.params[i]);
+  mmio_write(c, gt + 0xc064, 0x03008602);
   mmio_write(c, 0x13816c, 1);
-  mmio_write(c, 0xa168, mmio_read(c, 0xa168) & ~BIT(9));
-  mmio_write(c, RSA, l.key);
-  mmio_write(c, DMA, firmware);
-  mmio_write(c, DMA + 4, 8 << 16);
-  mmio_write(c, DMA + 8, l.to);
-  mmio_write(c, DMA + 12, 7 << 16);
-  mmio_write(c, DMA + 16, l.size);
-  mmio_write(c, DMA_CTRL, 0x00110011);
-  check(wait_for(DMA_CTRL, 1, 0, 100), "GuC's firmware isn't moved");
-  mmio_write(c, DMA_CTRL, 0x00100000);
+  mmio_write(c, gt + 0xa168, mmio_read(c, gt + 0xa168) & ~BIT(9));
+  mmio_write(c, gt + RSA, l.key);
+  mmio_write(c, gt + DMA, firmware);
+  mmio_write(c, gt + DMA + 4, 8 << 16);
+  mmio_write(c, gt + DMA + 8, l.to);
+  mmio_write(c, gt + DMA + 12, 7 << 16);
+  mmio_write(c, gt + DMA + 16, l.size);
+  mmio_write(c, gt + DMA_CTRL, 0x00110011);
+  check(wait_for(gt + DMA_CTRL, 1, 0, 100), "GuC's firmware isn't moved");
+  mmio_write(c, gt + DMA_CTRL, 0x00100000);
   for (u32 ms = 0; ms < 200; ms++) {
-    const u32 s = mmio_read(c, GUC_STATUS);
+    const u32 s = mmio_read(c, gt + GUC_STATUS);
     // Running, or the boot ROM or the kernel has given up.
     if (FIELD(s, 15, 8) == 0xf0 || (s & BIT(30)) || (s >> 31 && FIELD(s, 15, 8) >= 0x70) || FIELD(s, 7, 1) == 0x13 ||
         FIELD(s, 7, 1) == 0x2b || FIELD(s, 7, 1) == 0x74 || FIELD(s, 7, 1) == 0x75 || FIELD(s, 15, 8) == 0x02)
       return s;
     turns(1);
   }
-  return mmio_read(c, GUC_STATUS);
+  return mmio_read(c, gt + GUC_STATUS);
 }
 
 static void boot_rom(bool real) {
@@ -252,7 +255,9 @@ static void boot_rom(bool real) {
 
 // --------------------------------------------------------- by registers
 
-enum { SW_FLAG = 0x190240, HOST_INTERRUPT = 0x1901f0 };
+/** VF_SW_FLAG(0) and GUC_HOST_INTERRUPT, and the media GT's. */
+#define SW_FLAG (gt == 0 ? 0x190240u : 0x190310u)
+#define HOST_INTERRUPT (gt == 0 ? 0x1901f0u : 0x190304u)
 /** A request by registers: the answer's first word. */
 static u32 ask(u32 w0, u32 w1, u32 w2, u32 w3) {
   const u32 w[4] = {w0, w1, w2, w3};
@@ -602,9 +607,9 @@ static void activity(void) {
 /** Asks by registers; what's answered, or 0. */
 static u32 asks(u32 a, u32 b, u32 d, u32 e) {
   const u32 w[4] = {a, b, d, e};
-  for (u32 i = 0; i < 4; i++) mmio_write(c, 0x190240 + i * 4, w[i]);
-  mmio_write(c, 0x1901f0, 1);
-  return wait_for(0x190240, BIT(31), BIT(31), 200) ? mmio_read(c, 0x190240) : 0;
+  for (u32 i = 0; i < 4; i++) mmio_write(c, SW_FLAG + i * 4, w[i]);
+  mmio_write(c, HOST_INTERRUPT, 1);
+  return wait_for(SW_FLAG, BIT(31), BIT(31), 200) ? mmio_read(c, SW_FLAG) : 0;
 }
 #define answers(want, ...) do { const u32 got = asks(__VA_ARGS__); check(got == (want), "%s: %08x", #__VA_ARGS__, got); } while (0)
 /** As large as the boot ROM takes it: 24 KiB less than WOPCM's part, while its own memory begins 40 KiB in. */
@@ -658,7 +663,7 @@ static void own_code(void) {
     u32 *w = at32(h2g) + i * 2;
     w[0] = (0x64 + i) << 16 | 1, w[1] = 0x7777;
     at32(h2g_desc)[1] = i * 2 + 2;
-    mmio_write(c, 0x1901f0, 1);
+    mmio_write(c, HOST_INTERRUPT, 1);
     check(becomes(g2h_desc + 4, i * 2 + 2), "message %u isn't answered: its tail is %u", i, at32(g2h_desc)[1]);
     const u32 *a = at32(g2h) + i * 2;
     check(a[0] == ((0x64 + i) << 16 | 1) && a[1] == 0xe0000030, "message %u is answered %08x %08x", i, a[0], a[1]);
@@ -676,6 +681,113 @@ static void own_code(void) {
   check(load(right()) == 0x8002f034, "it doesn't start again");
 }
 
+static u32 huc, huc_bytes;
+/** HuC's DMA, as xe_huc.c does it before GuC's. */
+static void move_huc(u32 from) {
+  mmio_write(c, gt + DMA, from);
+  mmio_write(c, gt + DMA + 4, 8 << 16);
+  mmio_write(c, gt + DMA + 8, 0);
+  mmio_write(c, gt + DMA + 12, 7 << 16);
+  mmio_write(c, gt + DMA + 16, huc_bytes);
+  mmio_write(c, gt + DMA_CTRL, 0x02010201);
+  check(wait_for(gt + DMA_CTRL, 1, 0, 100), "HuC isn't moved");
+  mmio_write(c, gt + DMA_CTRL, 0x02000000);
+}
+/** What the media GuC answers when it's to authenticate HuC, from its start on. It looks at the signature after it has answered. */
+static u32 authenticates(u32 signature) {
+  check(load(right()) == 0x8002f034, "the media GuC doesn't start");
+  rings = take(0x22000);
+  const u32 config[][3] = {{0x902, 2, rings + 0x1000}, {0x903, 2, rings},          {0x904, 1, TO_WORDS * 4},
+                           {0x905, 2, rings + 0x2000}, {0x906, 2, rings + 0x800}, {0x907, 1, FROM_WORDS * 4}};
+  for (u32 i = 0; i < COUNT(config); i++) answers(0xf0000001, 0x0508, config[i][0] << 16 | config[i][1], config[i][2], 0);
+  answers(0xf0000000, 0x4509, 1, 0, 0);
+  const u32 answer = REQUEST(0x4000, signature);
+  turns(5);
+  return answer;
+}
+/** Its own code on the media GT, and HuC: a file with a CSS header somewhere in it, the code, the signature (xe_uc_fw.c). */
+static void own_huc(const char *path) {
+  enum { ROOM = 4 * MIB, GOOD = 0xc1dc, GOOD_2 = 0xd3b0 };
+  u32 *file = calloc(1, ROOM + 128), at = 0;
+  FILE *f = fopen(path, "rb");
+  check(f != NULL, "there's no %s", path);
+  if (f == NULL) return;
+  const u32 n = (u32)fread(file, 1, ROOM, f) / 4;
+  fclose(f);
+  while (at + 32 < n && !(file[at] == 6 && file[at + 1] == 225 && file[at + 4] == 0x8086)) at++;
+  huc_bytes = 128 + (file[at + 6] - file[at + 1]) * 4;
+  check(at + 32 < n && at * 4 + huc_bytes + 384 <= n * 4, "%s isn't as it should be", path);
+  if (checks_failed != 0) return;
+  huc = take(huc_bytes + 384);
+  memcpy(at32(huc), file + at, huc_bytes + 384);
+  free(file);
+  const u32 signature = huc + huc_bytes, wrong = take(384);
+  // (An ADS and a log of its own, and no more of either GuC's log among what's said.)
+  gt = MEDIA_GT, ads = 0;
+  c->o.guc_log = false;
+  was_said("");
+#define good() (mmio_read(c, gt + GOOD) == 1 && mmio_read(c, gt + GOOD_2) == BIT(7))
+#define not_good(what) check(mmio_read(c, gt + GOOD) == 0 && mmio_read(c, gt + GOOD_2) == 0, "HuC is authenticated: %s", what)
+
+  // None was moved: that's an error (30b).
+  u32 answer = authenticates(signature);
+  check(answer == 0xe000030b, "with no HuC it says %08x", answer);
+  not_good("none was moved");
+  // Another GPU's (20); a signature where GuC can't reach (70).
+  at32(huc)[31] ^= 1 << 16;
+  move_huc(huc);
+  answer = authenticates(signature);
+  check(answer == 0xe0000020, "of another GPU's HuC it says %08x", answer);
+  not_good("another GPU's");
+  at32(huc)[31] ^= 1 << 16;
+  move_huc(huc);
+  answer = authenticates(0x1000);
+  check(answer == 0xe0000070, "of a signature at 1000 it says %08x", answer);
+  not_good("its signature is at 1000");
+  was_said("");
+  // Of what comes out only when it's checked, the answer says nothing: a signature with one bit that's wrong, one that's all
+  // ones, and then the right one of code that has one bit that's wrong.
+  memcpy(at32(wrong), at32(signature), 384);
+  at32(wrong)[50] ^= 1 << 7;
+  say_forget(c);
+  answer = authenticates(wrong);
+  check(answer == 0xf0000000, "of a wrong signature it says %08x", answer);
+  not_good("its signature is wrong");
+  says("isn't what was moved to WOPCM signed with Intel's key");
+  memset(at32(wrong), 0xff, 384);
+  say_forget(c);
+  authenticates(wrong);
+  not_good("its signature is all ones");
+  says("isn't what was moved to WOPCM signed with Intel's key");
+  at32(huc)[70000] ^= 1;
+  move_huc(huc);
+  say_forget(c);
+  authenticates(signature);
+  not_good("its code isn't what was signed");
+  says("isn't what was moved to WOPCM signed with Intel's key");
+  at32(huc)[70000] ^= 1;
+  // As it should be; and it stays so when GuC is reset.
+  move_huc(huc);
+  answer = authenticates(signature);
+  check(answer == 0xf0000000 && good(), "HuC isn't authenticated: %08x, %x, %x", answer, mmio_read(c, gt + GOOD), mmio_read(c, gt + GOOD_2));
+  nothing_said();
+  answer = authenticates(signature);
+  check(answer == 0xf0000000 && good(), "HuC isn't authenticated after a reset: %08x", answer);
+  gt = 0;
+}
+/** SHA-384 of "abc" and of 112 bytes, FIPS 180's examples; HuC's signature is checked with it. */
+static void hashes(void) {
+  static const struct { const char *of; u8 is[8]; } known[] = {
+      {"abc", {0xcb, 0x00, 0x75, 0x3f, 0x45, 0xa3, 0x5e, 0x8b}},
+      {"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+       {0x09, 0x33, 0x0c, 0x33, 0xf7, 0x11, 0x47, 0xe8}}};
+  u8 d[48];
+  for (u32 i = 0; i < COUNT(known); i++) {
+    sha384(known[i].of, strlen(known[i].of), d);
+    check(memcmp(d, known[i].is, 8) == 0, "SHA-384 of %s begins %02x%02x%02x%02x", known[i].of, d[0], d[1], d[2], d[3]);
+  }
+}
+
 int main(int argc, char **argv) {
   if (freopen(said, "w", stderr) == NULL) return 1;
   setvbuf(stderr, NULL, _IONBF, 0);
@@ -690,8 +802,10 @@ int main(int argc, char **argv) {
   // Engines as Linux has them before GuC: a copy engine's RING_MODE.
   poke(c, 0x2229c, 8);
   make_firmware(argc > 1 ? argv[1] : NULL);
+  hashes();
   if (own) {
     own_code();
+    if (argc > 3 && checks_failed == 0) own_huc(argv[3]);
     if (checks_failed == 0) printf("GuC's own code runs as it should\n");
     return checks_failed != 0;
   }

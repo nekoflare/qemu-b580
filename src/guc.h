@@ -9,7 +9,8 @@
 //   guc_run.c    contexts: registered, scheduled, taken off, reset
 //   guc_slpc.c   SLPC, which sets the GT's clock
 //   guc_log.c    its log and what it captures
-//   guc_sha.c    SHA-256, for the firmware that's known
+//   guc_sha.c    SHA-256, for the firmware that's known, and SHA-384
+//   guc_rsa.c    whether a signature is right, as the boot ROM checks HuC's for GuC
 //   guc_ucode.c  with --ucode: its own code, run by xtensa.c, instead of all but guc.c
 //
 // Linux's xe says how all of it is used (abi/guc_*.h, xe_guc*.c, xe_uc_fw.c,
@@ -20,6 +21,8 @@
 #include "parts.h"
 
 enum { GUCS = 2, MEDIA_GT = 0x380000 };
+/** The boot ROM's keys are of 3072 bits (xe_guc.c guc_xfer_rsa: larger than UOS_RSA_SCRATCH's 256 bytes, so by the GGTT). */
+enum { KEY_WORDS = 96, KEY_BYTES = KEY_WORDS * 4 };
 /** Context IDs it has: GUC_ID_MAX (xe_guc_submit.c), 65535 of them. */
 enum { CONTEXTS = 65535 };
 /** Engines a GuC may have; those of this card are in `slot`. */
@@ -291,3 +294,10 @@ void ucode_rung(struct uc *u);
 
 // guc_sha.c
 void sha256(const void *data, u64 n, u8 out[32]);
+void sha384(const void *data, u64 n, u8 out[48]);
+
+// guc_rsa.c
+/** What a signature is, opened with a public key; false (and zeroes): it can't be one of that key's. All little-endian. */
+bool rsa_open(const u8 modulus[KEY_BYTES], u32 exponent, const u8 signature[KEY_BYTES], u8 opened[KEY_BYTES]);
+/** Whether that's the signature of something with that SHA-384. */
+bool pss_right(const u8 opened[KEY_BYTES], const u8 hash[48]);
