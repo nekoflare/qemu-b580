@@ -238,6 +238,17 @@ const char *written_stale(const struct context *x, const struct surface *s, u32 
                         : "was written back, but the sampler still has what was there before (PIPE_CONTROL's Texture Cache Invalidation has to "
                           "come first)";
 }
+/** Caches are written back (what's in memory only once the pipeline has come to its end, too), or forget. */
+static void caches_do(struct context *x, bool written_back, bool texture_forgets) {
+  u32 n = 0;
+  for (u32 i = 0; i < x->written_n; i++) {
+    struct written *t = &x->written[i];
+    if (written_back) t->unflushed = false;
+    if (texture_forgets && !t->unflushed) continue;
+    x->written[n++] = *t;
+  }
+  x->written_n = n;
+}
 void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1) {
   struct context *x = &c->render->contexts[j->engine];
   const u32 w[2] = {flags0, flags1};
@@ -245,14 +256,19 @@ void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1) {
   if (on(w, PC_InstructionCacheInvalidateEnable)) eu_invalidate(c);
   const bool flushed = on(w, PC_RenderTargetCacheFlushEnable) || on(w, PC_DepthCacheFlushEnable);
   const bool stalls = on(w, PC_CommandStreamerStallEnable) || on(w, PC_DepthStallEnable) || get(w, PC_PostSyncOperation) != 0;
-  u32 n = 0;
-  for (u32 i = 0; i < x->written_n; i++) {
-    struct written *t = &x->written[i];
-    if (flushed && stalls) t->unflushed = false;
-    if (on(w, PC_TextureCacheInvalidationEnable) && !t->unflushed) continue;
-    x->written[n++] = *t;
-  }
-  x->written_n = n;
+  caches_do(x, flushed && stalls, on(w, PC_TextureCacheInvalidationEnable));
+}
+/** RESOURCE_BARRIER, Xe2's own: one stage waits for others, whose caches are written back or forget (anv: emit_resource_barrier()). */
+static void barrier(struct context *x, const u32 *w) {
+  const u32 stages = w[1], whose = w[2];
+  const u32 kind = stages >> 30;
+  if (kind == 1 || kind == 2)
+    say(x->c, UNKNOWN, "%s: RESOURCE_BARRIER in two halves (type %u): each is taken as all of it", x->job.who, kind);
+  if (FIELD(stages, 23, 12) == 0) say(x->c, WRONG, "%s: RESOURCE_BARRIER names no stage that's waited for (Signal Stage)", x->job.who);
+  if ((whose & BIT(27)) && !(FIELD(stages, 23, 12) & 16))
+    say(x->c, NOTE, "%s: RESOURCE_BARRIER has the vertex fetcher's cache forget without waiting for the geometry stage: workaround 18037648410 wants that",
+        x->job.who);
+  caches_do(x, whose & (BIT(22) | BIT(23)), whose & BIT(25));
 }
 
 // ---------------------------------------------------------------- commands
@@ -271,6 +287,10 @@ enum result render_command(struct card *c, const struct job *j, const u32 *words
   // The words it should have: a command that's short is read on into the next one by the card.
   const u32 op = words[0] >> 16;
   const bool walker = (op & 0xfffc) == (OP_CW & 0xfffc), draws = (op & 0xff00) == 0x7b00 || (op & 0xff00) == 0x7c00;
+  if (op == 0xac00) {
+    if (n >= 5) barrier(x, words);
+    return DONE;
+  }
   const int p = place_of(walker ? OP_CW : op);
   if (p < 0) {
     say(c, UNKNOWN, "%s: command %08x of client 3 isn't known: the card may hang by it", j->who, words[0]);
@@ -298,16 +318,15 @@ enum result render_command(struct card *c, const struct job *j, const u32 *words
   x->draws++;
   r->request.n = least(n, COUNT(r->request.words));
   memcpy(r->request.words, w, r->request.n * 4);
-  if (walker) return pool_start(r->pool, x, compute_run, &r->request);
+  if (walker || op == OP_EID) return pool_start(r->pool, x, compute_run, &r->request);
   if (j->engine != RCS0) {
     say(c, WRONG, "%s: %s, which only the render engine carries out", j->who, PACKETS[p].name);
     return DONE;
   }
-  if (op == OP_EID) return pool_start(r->pool, x, compute_run, &r->request);
   if (op != OP_PRIM && op != OP_EDR) {
     say(c, UNKNOWN, "%s: %s: mesh shaders aren't there yet, and nothing is drawn", j->who, PACKETS[p].name);
     return DONE;
   }
-  if (!state_check(x, PACKETS[p].name)) return DONE;
+  if (!state_check(x, PACKETS[p].name, op == OP_PRIM ? on(w, PRIM_VertexAccessType) : get(w, EDR_ArgumentFormat) == 1)) return DONE;
   return pool_start(r->pool, x, draw_run, &r->request);
 }

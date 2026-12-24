@@ -64,14 +64,18 @@ bool typed_message(struct card *c, struct thread *t, const struct message *m) {
   }
   const u32 grfs = (m->width + 15) / 16, wide = size == 3 ? 2 : 1;
   const u32 mask = atomic ? 1 : FIELD(desc, 15, 12);
-  // The payload: so many coordinates, and then what's written.
-  const u32 given = m->from_grfs[0] / grfs;
-  if (given == 0) return false;
+  // The payload: so many coordinates, and then what's written. Usually each has a part of the message for itself, but a load's
+  // coordinates may be in both of them (brw_opt_split_sends()).
   const u32 parts = atomic ? (op == 18 || op == 23 ? 2 : op == 8 || op == 9 || op == 10 ? 0 : 1) : store ? (u32)__builtin_popcount(mask) : 0;
-  if (m->from_grfs[1] < parts * grfs * wide) {
-    say(c, WRONG, "%s: a %s's typed message has %u registers of data, and it needs %u: the card hangs", who, t->kind, m->from_grfs[1], parts * grfs * wide);
+  const u32 all_grfs = m->from_grfs[0] + m->from_grfs[1], data = parts * grfs * wide;
+  if (all_grfs < data + grfs) {
+    say(c, WRONG, "%s: a %s's typed message has %u registers, and it needs %u for its data alone: the card hangs", who, t->kind, all_grfs, data);
     return false;
   }
+  const u32 given = (all_grfs - data) / grfs;
+  const u8 *at_grf[2 * GRFS / 16];
+  for (u32 k = 0; k < given + parts * wide && k < COUNT(at_grf); k++)
+    at_grf[k] = k * grfs < m->from_grfs[0] ? m->from[0] + k * grfs * GRF_BYTES : m->from[1] + (k * grfs - m->from_grfs[0]) * GRF_BYTES;
   if (m->to != NULL && m->to_grfs < (atomic ? grfs * wide : (u32)__builtin_popcount(mask) * grfs)) {
     say(c, WRONG, "%s: a %s's typed message has %u registers for what it reads, which are too few", who, t->kind, m->to_grfs);
     return false;
@@ -88,7 +92,7 @@ bool typed_message(struct card *c, struct thread *t, const struct message *m) {
   for (u32 l = 0; l < m->width; l++) {
     if (!(m->lanes >> l & 1)) continue;
     u32 at[3] = {0};
-    for (u32 k = 0; k < 3 && k < given; k++) memcpy(&at[k], m->from[0] + k * grfs * GRF_BYTES + l * 4, 4);
+    for (u32 k = 0; k < 3 && k < given; k++) memcpy(&at[k], at_grf[k] + l * 4, 4);
     union texel e = {.u = {0, 0, 0, 0}};
     bool in = false;
     u32 z = 0;
@@ -107,8 +111,8 @@ bool typed_message(struct card *c, struct thread *t, const struct message *m) {
       // (A texel's bytes are next to each other in every tiling, but may be over the end of a page in a buffer.)
       if (atomic) {
         u32 a = 0, b = 0;
-        if (parts > 0) memcpy(&a, m->from[1] + l * 4, 4);
-        if (parts > 1) memcpy(&b, m->from[1] + grfs * GRF_BYTES + l * 4, 4);
+        if (parts > 0) memcpy(&a, at_grf[given] + l * 4, 4);
+        if (parts > 1) memcpy(&b, at_grf[given + wide] + l * 4, 4);
         u32 *here = (u32 *)(void *)reach_at(&w->reach, to, true);
         if (here == NULL) return false;
         u32 old = __atomic_load_n(here, __ATOMIC_SEQ_CST);
@@ -119,7 +123,7 @@ bool typed_message(struct card *c, struct thread *t, const struct message *m) {
         u32 n = 0, has = 0;
         for (u32 k = 0; k < 4; k++) {
           if (!(mask >> k & 1)) continue;
-          memcpy(&e.u[k], m->from[1] + n++ * grfs * GRF_BYTES + l * 4, 4);
+          memcpy(&e.u[k], at_grf[given + n++] + l * 4, 4);
           has |= 1u << k;
         }
         if (!all && !reach_read(&w->reach, to, bytes, s->bytes)) return false;

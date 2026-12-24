@@ -144,8 +144,16 @@ bool pixel_state(struct worker *w, struct draw *d) {
   d->computes_depth = d->shades && get(extra, PSX_PixelShaderComputedDepthMode) != 0;
   d->computes_stencil = d->shades && on(extra, PSX_PixelShaderComputesStencil);
   d->fast_clear = d->shades && on(ps, PS_RenderTargetFastClearEnable);
-  if (d->shades && on(extra, PSX_PixelShaderIsPerCoarsePixel)) say(c, UNKNOWN, "%s: coarse pixels aren't there: each is shaded", who);
-  d->alone = d->shades && on(extra, PSX_PixelShaderHasUAV);
+  // A shader may be ready for coarse pixels without there being any: anv's all are. How large they are is in memory (3DSTATE_CPS_POINTERS).
+  d->coarse = d->shades && on(extra, PSX_PixelShaderIsPerCoarsePixel);
+  enum { OP_CPS = 0x7822 };
+  if (d->coarse && was_sent(s, OP_CPS)) {
+    u32 cps;
+    if (!reach_read(&w->reach, dynamic + (packet(s, OP_CPS)[1] & ~31u), &cps, 4)) return false;
+    if (FIELD(cps, 13, 12) != 0) say(c, UNKNOWN, "%s: coarse pixels (CPS_STATE) aren't there: each pixel is shaded for itself", who);
+  }
+  // (What shaders do to memory at once is atomic, so several may write; who comes first is as open as on the card.)
+  d->side_effects = d->shades && on(extra, PSX_PixelShaderHasUAV);
 
   // Blending: a word for all targets, and two for each.
   u32 words[17] = {0};
@@ -174,9 +182,7 @@ bool pixel_state(struct worker *w, struct draw *d) {
   d->depth.test = on(dst, DST_DepthTestEnable) && d->depth.there;
   d->depth.write = on(dst, DST_DepthBufferWriteEnable) && d->depth.there && on(packet(s, OP_DB), DB_DepthWriteEnable);
   d->depth.function = (u32)get(dst, DST_DepthTestFunction);
-  if (on(dst, DST_DepthBufferWriteEnable) && !on(dst, DST_DepthTestEnable))
-    say(c, WRONG, "%s: depth is to be written without a test of it: nothing's written then (ALWAYS is a test, too)", who);
-  if (d->depth.write && !d->depth.test) d->depth.write = false;
+  // (Without a test it's written all the same: blorp clears depth so, blorp_emit_depth_stencil_state().)
   d->stencil.test = on(dst, DST_StencilTestEnable) && d->stencil.there;
   d->stencil.write = on(dst, DST_StencilBufferWriteEnable) && d->stencil.there && on(packet(s, OP_SB), SB_StencilWriteEnable);
   struct stencil *front = &d->stencil.side[0], *back = &d->stencil.side[1];
@@ -192,13 +198,13 @@ bool pixel_state(struct worker *w, struct draw *d) {
   d->bounds = on(dbt, DBT_DepthBoundsTestEnable) && d->depth.there;
   d->bounds_low = real(dbt, DBT_DepthBoundsTestMinValue);
   d->bounds_high = real(dbt, DBT_DepthBoundsTestMaxValue);
-  if (d->depth.test) written_to(d->x, &d->depth.s, d->depth.s.first_layer, d->depth.s.first_level);
+  if (d->depth.write) written_to(d->x, &d->depth.s, d->depth.s.first_layer, d->depth.s.first_level);
 
   // Tests are done before the shader where nothing it does changes them, or where the state has it so.
   d->kills = d->shades && (on(extra, PSX_PixelShaderKillsPixel) || on(extra, PSX_OMaskPresentToRenderTarget) || d->alpha_to_coverage || d->alpha_test ||
                            get(d->wm, WM_ForceKillPixelEnable) == 2);
   d->tests_first = get(d->wm, WM_EarlyDepthStencilControl) == 2 || !d->shades || (!d->kills && !d->computes_depth && !d->computes_stencil);
-  if (d->shades && !d->kills && !d->computes_depth && !d->computes_stencil && !d->alone && get(d->wm, WM_ForceThreadDispatchEnable) != 2 &&
+  if (d->shades && !d->kills && !d->computes_depth && !d->computes_stencil && !d->side_effects && get(d->wm, WM_ForceThreadDispatchEnable) != 2 &&
       !(on(psb, PSB_HasWriteableRT) && d->writes_targets))
     d->shades = false;
   if (on(packet(s, OP_WMC), WMC_ChromaKeyKillEnable)) say(c, UNKNOWN, "%s: a chroma key isn't looked for", who);
@@ -239,9 +245,9 @@ static float held_depth(const struct prim *p, double z) {
 }
 
 u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i32 y, u32 cover, const float *z, const u8 *reference, bool writes) {
-  if (cover == 0 || (!d->depth.test && !d->stencil.test && !d->bounds)) return cover;
+  if (cover == 0 || (!d->depth.test && !d->depth.write && !d->stencil.test && !d->bounds)) return cover;
   const struct surface *ds = &d->depth.s, *ss = &d->stencil.s;
-  const bool has_depth = d->depth.there && (d->depth.test || d->bounds) && (u32)x < minified(ds->width, ds->first_level) &&
+  const bool has_depth = d->depth.there && (d->depth.test || d->depth.write || d->bounds) && (u32)x < minified(ds->width, ds->first_level) &&
                          (u32)y < minified(ds->height, ds->first_level) && p->layer < d->depth.layers;
   const bool has_stencil = d->stencil.test && (u32)x < minified(ss->width, ss->first_level) && (u32)y < minified(ss->height, ss->first_level) &&
                            p->layer < d->stencil.layers;
@@ -607,6 +613,8 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
       r[8] |= (u32)one->sample << i * 4;
       r[10 + i] = ((u32)one->x & 0xffff) | (u32)one->y << 16;
     }
+    // (Where samples' numbers would be, a coarse pixel's size is: one by one.)
+    if (d->coarse && h == 0) r[8] = 0x0101;
     r[9] = info | info << 16;
     r[15] = pixels >> h * 16 & 0xffff;
   }
@@ -701,9 +709,10 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
       }
     }
   }
-  if (at != ps->start && ps->start > 0)
+  // (Registers may be left out: blorp's shaders have barycentrics in mind that its state doesn't ask for, and don't look at them.)
+  if (at > ps->start && ps->start > 0)
     say(d->x->c, WRONG, "%s: 3DSTATE_PS has a pixel shader's constants begin at register %u, and by the state (barycentrics, depth, w, coverage) "
-                        "it's %u that's the first free one: the shader's inputs are something else than it takes them for",
+                        "it's %u that's the first free one: they overwrite the last of what pixels are given",
         d->x->job.who, ps->start, at);
   // Then what attributes are and grow by, once for each polygon a thread may be of: all of them are this one.
   at = ps->start + ps->push_grfs;
@@ -731,7 +740,7 @@ void pixel_shade(struct worker *w, struct draw *d, const struct prim *p, const s
       const i32 x = q.x + (i32)(k & 1), y = q.y + (i32)(k >> 1);
       // (If the shader has a say in it, that's only to see which needn't be shaded at all.)
       if (d->tests_first) q.cover[k] = (u16)pixel_test(w, d, p, x, y, q.cover[k], NULL, NULL, true);
-      else if (!d->computes_depth && !d->computes_stencil && !d->stencil.write && !d->alone)
+      else if (!d->computes_depth && !d->computes_stencil && !d->stencil.write && !d->side_effects)
         q.cover[k] = pixel_test(w, d, p, x, y, q.cover[k], NULL, NULL, false) != 0 ? q.cover[k] : 0;
       any |= q.cover[k];
       if (!d->shades) atomic_fetch_add(&d->passed, (u32)__builtin_popcount(q.cover[k]));

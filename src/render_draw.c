@@ -372,7 +372,8 @@ static bool add(struct worker *w, struct draw *d, const u32 *v, u32 corners, u32
 }
 /** One instance's vertices, in their order, as primitives. */
 static bool assemble(struct worker *w, struct draw *d, u32 instance) {
-  u32 v[4] = {0}, first = 0, n = 0, id = 0;
+  // (Six of them for those with neighbours, and the last four of all others.)
+  u32 v[4] = {0}, six[6] = {0}, first = 0, n = 0, id = 0;
   const u32 t = d->topology;
   const u32 tri = d->provoking, fan = d->provoking_fan, line = d->provoking_line;
   for (u32 i = 0; i <= d->count; i++) {
@@ -415,6 +416,18 @@ static bool assemble(struct worker *w, struct draw *d, u32 instance) {
     case TRIANGLE_STRIP:
     case STRIP_REVERSED:
       if (n >= 3) good = add(w, d, (u32[]){a, b, c}, 3, tri, (n % 2 == 0) != (t == STRIP_REVERSED), id++, instance);
+      break;
+    // Only a geometry shader sees the neighbours: here it's every other vertex.
+    case TRIANGLES_ADJACENT:
+      six[(n - 1) % 6] = x;
+      if (n % 6 == 0) good = add(w, d, (u32[]){six[0], six[2], six[4]}, 3, tri, false, id++, instance);
+      break;
+    case TRIANGLE_STRIP_ADJACENT:
+      if (n % 2 == 1) {
+        memmove(&six[0], &six[1], 8);
+        six[2] = x;
+        if (n >= 5) good = add(w, d, six, 3, tri, n / 2 % 2 == 1, id++, instance);
+      }
       break;
     case FAN:
     case POLYGON:

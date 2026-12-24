@@ -503,6 +503,6 @@ void raster_draw(struct worker *w, struct draw *d) {
   d->tiles[3] = (box[3] + TILE - 1) >> 5;
   atomic_store(&d->next, 0);
   // (For a few pixels it isn't worth it to wake the others.)
-  if (d->alone || area <= 256) tiles(w, d);
+  if (area <= 256) tiles(w, d);
   else pool_all(w, tiles, d);
 }

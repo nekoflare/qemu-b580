@@ -22,7 +22,6 @@ static const struct {
     {OP_SO, "whether anything's rasterized is what the context before said"},
     {OP_PS, "pixels are shaded by what the context before had"},
     {OP_PSX, "whether there's a pixel shader is what the context before said"},
-    {OP_PSB, "blending is what the context before had"},
     {OP_CLIP, "whether triangles are clipped is what the context before said"},
     {OP_RAS, "what's culled is what the context before said"},
     {OP_SF, "whether the viewport is used is what the context before said"},
@@ -37,12 +36,9 @@ static const struct {
     {OP_WMHZ, "a depth clear of the context before may still be on: the card hangs"},
     {OP_DR, "what's drawn may be cut to the drawing rectangle of the context before"},
     {OP_VCC, "depth is clamped to what's at an offset of the context before's"},
-    {OP_VSF, "the viewport is what's at an offset of the context before's"},
-    {OP_BSP, "blending is what's at an offset of the context before's"},
     {OP_CCP, "blending's constants are what's at an offset of the context before's"},
     {OP_VFT, "what primitives vertices make is what the context before said"},
     {OP_VES, "vertices' elements are those of the context before"},
-    {OP_VF, "whether an index cuts strips is what the context before said"},
     {OP_SGVS, "whether vertices are numbered is what the context before said"},
     {OP_SGVS2, "whether vertices are numbered is what the context before said"},
     {OP_PAT, "where samples are in a pixel is what the context before said"},
@@ -96,13 +92,23 @@ static void workarounds(struct context *x, const char *what) {
     say(c, NOTE, "%s: %s tests depth's bounds with a shader that discards: workaround 14018283232 has something to be set for that", who, what);
 }
 
-bool state_check(struct context *x, const char *what) {
+bool state_check(struct context *x, const char *what, bool indexed) {
   struct card *c = x->c;
   const struct state *s = &x->state;
   const char *who = x->job.who;
   for (u32 i = 0; i < COUNT(NEEDED); i++)
     if (!was_sent(s, NEEDED[i].op))
       say(c, WRONG, "%s: %s comes, and this context never had a %s: %s", who, what, packet_name(NEEDED[i].op), NEEDED[i].then);
+  // (Blorp draws without these where they don't matter.)
+  if (!was_sent(s, OP_VSF) && (on(packet(s, OP_SF), SF_ViewportTransformEnable) || on(packet(s, OP_CLIP), CLIP_ClipEnable)))
+    say(c, WRONG, "%s: %s comes, and this context never had a %s: the viewport is what's at an offset of the context before's", who, what, packet_name(OP_VSF));
+  if (!was_sent(s, OP_VF) && indexed)
+    say(c, WRONG, "%s: %s takes indices, and this context never had a %s: which index cuts strips is what the context before said", who, what,
+        packet_name(OP_VF));
+  static const u32 blending[] = {OP_PSB, OP_BSP};
+  for (u32 i = 0; i < COUNT(blending); i++)
+    if (!was_sent(s, blending[i]) && on(packet(s, OP_PSX), PSX_PixelShaderValid))
+      say(c, WRONG, "%s: %s comes, and this context never had a %s: blending is what the context before had", who, what, packet_name(blending[i]));
   for (u32 i = 0; i < COUNT(USUAL); i++)
     if (!was_sent(s, USUAL[i]))
       say(c, NOTE, "%s: %s comes, and this context never had a %s, which Mesa's drivers all send: what the context before said is still so", who, what,

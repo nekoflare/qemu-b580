@@ -352,4 +352,4 @@ struct request {
   u32 n;
 };
 /** Said once a draw begins: what the state lacks, or has that the card doesn't bear (render_say.c). false: nothing can be drawn by it. */
-bool state_check(struct context *x, const char *what);
+bool state_check(struct context *x, const char *what, bool indexed);

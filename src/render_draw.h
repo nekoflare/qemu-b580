@@ -111,7 +111,7 @@ struct draw {
   u8 spots[SAMPLES][2];
   /** Barycentric coordinates threads get: bits as the state has them. */
   u32 barycentrics;
-  bool per_sample, kills, computes_depth, computes_stencil, writes_targets, fast_clear, tests_first, coverage_to_alpha;
+  bool per_sample, coarse, kills, computes_depth, computes_stencil, writes_targets, fast_clear, tests_first, coverage_to_alpha;
   struct {
     bool there, test, write;
     u32 function;
@@ -160,8 +160,8 @@ struct draw {
   // The raster stage's: tiles that are to be drawn yet.
   i32 tiles[4];
   _Atomic u32 next;
-  /** Pixels are worked on by one thread only, in their order: the shader writes to memory. */
-  bool alone;
+  /** The shader writes to memory: it runs also for pixels that nothing else comes of. */
+  bool side_effects;
 };
 enum { TILE = 32 };
 /** Clips and sets up one primitive; adds it to those that are ready, if anything's left of it. */
