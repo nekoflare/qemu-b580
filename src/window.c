@@ -159,9 +159,13 @@ struct window {
   SDL_Texture *texture;
   u32 width, height;
   char title[400];
-  /** When it's drawn next, and when it was opened. */
-  u64 next, opened;
+  /** When it's drawn next, when it's asked for events next, and when it was opened. */
+  u64 next, asks, opened;
   bool calm;
+  /** All of it is to be drawn again, whatever has changed: somebody covered it. */
+  bool again;
+  /** That it's dark is what's there. */
+  bool dark;
   /** The pointer is over the picture; the host's isn't shown. */
   bool over, hidden;
   /** Parts of the wheel's ticks that touchpads give. */
@@ -194,16 +198,35 @@ bool window_open(struct card *c) {
   return true;
 }
 
+/** What has changed goes to the texture: rows, and those between them if they're few. */
+static void upload(struct window *w, const u32 *pixels, const u8 *changed) {
+  enum { FEW = 32 };
+  for (u32 y = 0; y < w->height; y++) {
+    if (!changed[y]) continue;
+    u32 last = y;
+    for (u32 i = y; i < w->height && i - last <= FEW; i++)
+      if (changed[i]) last = i;
+    const SDL_Rect rows = {0, (int)y, (int)w->width, (int)(last - y + 1)};
+    SDL_UpdateTexture(w->texture, &rows, pixels + (size_t)y * w->width, (int)w->width * 4);
+    y = last;
+  }
+}
+/** Nothing is done if nothing has changed. */
 static void draw(struct card *c, struct window *w) {
   u32 width = 0, height = 0;
-  const u32 *pixels = display_picture(c, &width, &height);
+  const u8 *changed;
+  const u32 *pixels = display_look(c, &width, &height, &changed);
   const char *status = display_status(c), *deaf = input_status(c);
   char title[sizeof w->title];
   snprintf(title, sizeof title, "B580: %s%s%s", status, deaf != NULL ? "; " : "", deaf != NULL ? deaf : "");
   if (strcmp(title, w->title) != 0) {
     memcpy(w->title, title, sizeof title);
     SDL_SetWindowTitle(w->window, title);
+    w->again |= pixels == NULL;
   }
+  if (!w->again && (pixels != NULL ? changed == NULL : w->dark)) return;
+  w->again = false;
+  w->dark = pixels == NULL;
   SDL_SetRenderDrawColor(w->renderer, 0, 0, 0, 255);
   SDL_RenderClear(w->renderer);
   if (pixels == NULL) {
@@ -219,10 +242,11 @@ static void draw(struct card *c, struct window *w) {
     w->texture = SDL_CreateTexture(w->renderer, SDL_PIXELFORMAT_XRGB8888, SDL_TEXTUREACCESS_STREAMING, (int)width, (int)height);
     w->width = width;
     w->height = height;
-  }
+    if (w->texture != NULL) SDL_UpdateTexture(w->texture, NULL, pixels, (int)width * 4);
+  } else if (changed != NULL)
+    upload(w, pixels, changed);
   if (w->texture == NULL) return;
   SDL_SetRenderLogicalPresentation(w->renderer, (int)width, (int)height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
-  SDL_UpdateTexture(w->texture, NULL, pixels, (int)width * 4);
   SDL_RenderTexture(w->renderer, w->texture, NULL, NULL);
   SDL_RenderPresent(w->renderer);
 }
@@ -275,22 +299,36 @@ static void event(struct card *c, struct window *w, const SDL_Event *e) {
   }
 }
 
+bool window_waits(struct card *c) {
+  const u64 now = now_ns(c);
+  return now < c->window->asks && now < c->window->next;
+}
 bool window_turn(struct card *c) {
   struct window *w = c->window;
+  const u64 now = now_ns(c);
+  w->asks = now + 4 * MS;
   for (SDL_Event e; SDL_PollEvent(&e);) {
     if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
     if (c->o.input != NULL) event(c, w, &e);
     // U: the monitor's cable, out and in again, unless it's the guest's to know. (SIGUSR2 does it, too.)
     else if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_U && !e.key.repeat) display_plug(c, !display_plugged(c)), w->next = 0;
-    if (e.type == SDL_EVENT_WINDOW_EXPOSED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) w->next = 0;
+    // (The host's GPU forgot what it had: the texture is made anew.)
+    if ((e.type == SDL_EVENT_RENDER_TARGETS_RESET || e.type == SDL_EVENT_RENDER_DEVICE_RESET) && w->texture != NULL)
+      SDL_DestroyTexture(w->texture), w->texture = NULL, w->again = true, w->next = 0;
+    if (e.type == SDL_EVENT_WINDOW_EXPOSED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) w->again = true, w->next = 0;
   }
-  const u64 now = now_ns(c);
   // From here on it's a window as others are, and may be typed to.
   if (!w->calm && now - w->opened > 1000 * MS) {
     w->calm = true;
     SDL_SetWindowFocusable(w->window, true);
   }
   if (now < w->next) return true;
+  // (What nobody sees isn't drawn; it's exposed when it's seen again.)
+  if (SDL_GetWindowFlags(w->window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_OCCLUDED)) {
+    w->again = true;
+    w->next = now + 50 * MS;
+    return true;
+  }
   draw(c, w);
   // Two pointers are one too many, if the guest has one of its own on the screen and moves it.
   const bool hide = w->over && c->o.input != NULL && input_status(c) == NULL && display_pointer(c);
@@ -299,9 +337,9 @@ bool window_turn(struct card *c) {
     if (hide) SDL_HideCursor();
     else SDL_ShowCursor();
   }
-  // At most 60 times a second, and a sixth of the card's time: its one thread has a guest to answer.
+  // Each of the monitor's pictures, as it begins; but no more than a quarter of the card's time, whose one thread has a guest to answer.
   const u64 took = now_ns(c) - now;
-  w->next = now + (took * 6 > 16 * MS ? took * 6 : 16 * MS);
+  w->next = display_next(c, now + (took * 4 > 5 * MS ? took * 4 : 5 * MS));
   return true;
 }
 #else
@@ -310,4 +348,5 @@ bool window_open(struct card *c) {
   return false;
 }
 bool window_turn(struct card *c) { return false; }
+bool window_waits(struct card *c) { return false; }
 #endif

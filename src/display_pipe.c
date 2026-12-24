@@ -89,6 +89,14 @@ static u64 blanks(const struct pipe *p, u64 pixel) {
   return line < p->t.blank ? 0 : (line - p->t.blank) / p->t.vtotal + 1;
 }
 
+u64 display_next(struct card *c, u64 from) {
+  catch_up(c);
+  const struct pipe *p = lit(c);
+  if (p == NULL || from < p->since) return from;
+  const u64 n = blanks(p, (u64)((unsigned __int128)(from - p->since) * p->t.clock / 1000000));
+  return when(p, (n * p->t.vtotal + p->t.blank) * p->t.htotal);
+}
+
 static void blank_timer(struct card *c, void *arg);
 static void blank_later(struct card *c, struct pipe *p) {
   const u64 at = when(p, (p->blanks * p->t.vtotal + p->t.blank) * p->t.htotal);

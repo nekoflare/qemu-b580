@@ -1,5 +1,6 @@
 // The socket: what QEMU sends, what others might, and clients that behave
 // badly or are gone. The card has to be there for the next one each time.
+// "bus speed" says how long an access takes, from end to end, without QEMU.
 #define _GNU_SOURCE
 #include "client.h"
 #include <dirent.h>
@@ -7,9 +8,11 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 enum {
@@ -137,6 +140,54 @@ static void pieces(struct client *k) {
     client_send(k, REGION_READ, 0, &a, 16, NULL, 0);
     still_there(k, "a restart");
   }
+}
+
+/** Many messages at once, in pieces that have nothing to do with where they begin; and files with one that comes right after others. */
+static void glued(struct client *k) {
+  enum { MESSAGES = 300 };
+  struct one {
+    u16 id, command;
+    u32 size, flags, error;
+    u64 offset;
+    u32 region, count;
+    u64 data;
+  } __attribute__((packed));
+  static struct one all[MESSAGES];
+  for (u32 round = 0; round < 20; round++) {
+    for (u32 i = 0; i < MESSAGES; i++) all[i] = (struct one){(u16)i, REGION_WRITE, 40, NO_REPLY, 0, 0x800000 + i % 100 * 8, 0, 8, (u64)(round * MESSAGES + i) << 12};
+    for (u32 at = 0, n; at < sizeof all; at += n) {
+      n = 1 + (at * 7 + round * 1237) % (round < 10 ? 100 : 9000);
+      if (n > sizeof all - at) n = sizeof all - at;
+      if (send(k->socket, (u8 *)all + at, n, MSG_NOSIGNAL) != (ssize_t)n) return check(false, "%u bytes aren't taken", n);
+    }
+    bool ok = true;
+    for (u32 i = 0; i < 100; i++) ok &= rd64(k, 0x800000 + i * 8) == (u64)(round * MESSAGES + 200 + i) << 12;
+    check(ok, "300 writes in one go aren't all there, or not in their order");
+  }
+  // A file is of the message it came with, whatever was read with that.
+  const int f = memfd_create("some", MFD_CLOEXEC);
+  check(ftruncate(f, 1 << 20) == 0, "no memory");
+  const struct {
+    u32 argsz, flags;
+    u64 offset, address, size;
+  } m = {32, 3, 0, 48 * GIB, 1 << 20};
+  for (u32 i = 0; i < 50; i++) {
+    for (u32 j = 0; j < i % 5; j++) client_send(k, REGION_WRITE, NO_REPLY, (u8 *)all + 16, 24, NULL, 0);
+    client_send(k, DMA_MAP, 0, &m, 32, &f, 1);
+    client_send(k, REGION_WRITE, NO_REPLY, (u8 *)all + 16, 24, NULL, 0);
+    check(client_reply(k, NULL, 0, NULL) == 0, "a piece of memory isn't taken, after others");
+    check(client_unshare(k, 48 * GIB, 1 << 20) == 0, "a piece of memory can't be taken away");
+  }
+  // (With bit 2 of its flags, a file has to be there.)
+  const struct {
+    u32 argsz, flags;
+    u64 offset, address, size;
+  } large = {32, 7, 0, 48 * GIB, 1 << 20};
+  client_send(k, REGION_WRITE, NO_REPLY, (u8 *)all + 16, 24, NULL, 0);
+  client_send(k, DMA_MAP, 0, &large, 32, &f, 1);
+  check(client_reply(k, NULL, 0, NULL) == 0, "a file is another message's");
+  client_unshare(k, 48 * GIB, 1 << 20);
+  close(f);
 }
 
 static int map(struct client *k, u64 offset, u64 address, u64 size, u32 flags, int fd) {
@@ -329,11 +380,77 @@ static void noise(struct client *k) {
   still_there(k, "messages by chance");
 }
 
-int main(void) {
+// -------------------------------------------------------------------- speed
+
+static u64 ns(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (u64)t.tv_sec * 1000000000 + (u64)t.tv_nsec;
+}
+static int by_size(const void *a, const void *b) { return *(const u64 *)a < *(const u64 *)b ? -1 : *(const u64 *)a > *(const u64 *)b; }
+/** User's and system's time of the card's process, in ms. */
+static double card_ms(struct client *k) {
+  char path[40], line[1000];
+  snprintf(path, sizeof path, "/proc/%d/stat", (int)k->card);
+  FILE *f = fopen(path, "r");
+  unsigned long user = 0, kernel = 0;
+  if (f != NULL && fgets(line, sizeof line, f) != NULL) sscanf(strrchr(line, ')') + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu", &user, &kernel);
+  if (f != NULL) fclose(f);
+  return (double)(user + kernel) * 1000 / (double)sysconf(_SC_CLK_TCK);
+}
+/** `n` of something, each after a pause of so many us: the middle one, and the one that a hundredth takes longer than. */
+static void time_it(struct client *k, const char *name, void (*f)(struct client *), u32 n, u32 pause) {
+  static u64 took[100000];
+  const double c0 = card_ms(k);
+  const u64 w0 = ns();
+  for (u32 i = 0; i < n; i++) {
+    if (pause > 0) usleep(pause);
+    const u64 t0 = ns();
+    f(k);
+    took[i] = ns() - t0;
+  }
+  const double all = (double)(ns() - w0) / 1e6;
+  qsort(took, n, sizeof *took, by_size);
+  printf("%-46s %7.1f us, 99 of 100 within %7.1f us; the card computes %3.0f %% of the time\n", name, (double)took[n / 2] / 1e3, (double)took[n / 100 * 99] / 1e3,
+         (card_ms(k) - c0) * 100 / all);
+}
+static void one_read(struct client *k) { rd32(k, 0xd8c); }
+static void ten_writes(struct client *k) {
+  // As QEMU sends them: nobody waits, but for the read after them.
+  struct {
+    u64 offset;
+    u32 region, count, data;
+  } __attribute__((packed)) w = {0x8718, 0, 4, 1};
+  for (int i = 0; i < 10; i++) client_send(k, REGION_WRITE, NO_REPLY, &w, sizeof w, NULL, 0);
+  rd32(k, 0xd8c);
+}
+static void one_msi(struct client *k) {
+  const u32 irq[5] = {20, 0x21, 1, 0, 1};
+  client_send(k, SET_IRQS, NO_REPLY, irq, 20, NULL, 0);
+  client_msi(k, 100);
+}
+static void nothing(struct client *k) { usleep(1000000); }
+static void speed(struct client *k) {
+  client_enable(k);
+  time_it(k, "a register is read", one_read, 50000, 0);
+  time_it(k, "a register is read, 20 us after the last", one_read, 5000, 20);
+  time_it(k, "a register is read, 1 ms after the last", one_read, 1000, 1000);
+  time_it(k, "ten writes and a read", ten_writes, 5000, 0);
+  time_it(k, "an MSI", one_msi, 5000, 0);
+  time_it(k, "nothing, for a second", nothing, 3, 0);
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1 && strcmp(argv[1], "speed") == 0) {
+    struct client *k = client_start(argc > 2 ? (const char *[]){argv[2], NULL} : NULL);
+    speed(k);
+    return client_end(k);
+  }
   struct client *k = client_start(NULL);
   const int before = files(k);
   greetings(k);
   pieces(k);
+  glued(k);
   memory(k);
   interrupts(k);
   resets(k);

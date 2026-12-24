@@ -8,3 +8,7 @@ for pair in "$OVMF/ovmf-code-x86_64.fd ovmf-vars-x86_64.fd" "$OVMF/OVMF_CODE.4m.
   [ -r "$CODE" ] && [ -r "$VARS" ] && break
   CODE=
 done
+# AROUND is what QEMU is started by, a way around a mistake in 10.2 to 11.1 at least (docs/running.md, "With UEFI"): after a write to
+# the flash with UEFI's variables QEMU may sleep through whatever it waits for, as a read of the USB stick. Without io_uring it doesn't.
+AROUND=()
+enosys -s io_uring_setup true 2>/dev/null && AROUND=(enosys -s io_uring_setup)
