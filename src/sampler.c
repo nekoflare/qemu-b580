@@ -459,7 +459,7 @@ bool sampler_one_by_one(struct card *c, struct thread *t, const struct message *
       return false;
     }
     if (s->samples > 1 && uses) say(c, WRONG, "%s: a %s samples (%s) from a texture of %u samples, which can only be read as it is", who, t->kind, k->name, s->samples);
-    if (s->type != TYPE_BUFFER) sampler_stale(w, t, s, k->name);
+    if (s->type != TYPE_BUFFER && k->kind != ASK_SIZE && k->kind != ASK_MCS) sampler_stale(w, t, s, k->name);
   }
 
   a.quick = there && uses && s->type == TYPE_2D && a.format->codec == PLAIN && s->samples == 1 && s->floats && (s->bytes & (s->bytes - 1)) == 0 && s->bytes <= 16 &&

@@ -288,6 +288,8 @@ struct written {
   u64 from, to;
   /** It's still in the render cache (or depth's); or written back, and the sampler may still have what was there before. */
   bool unflushed;
+  /** A shader's typed messages wrote it, by the data port, which has caches of its own. */
+  bool by_port;
   /** By which draw (struct context's). */
   u64 draw;
 };
@@ -306,8 +308,8 @@ struct context {
   struct pool *pool;
 };
 /** Notes that a surface is drawn to (the second: only the first time in a draw that this worker does); asks whether what's read from there is what earlier draws drew: NULL, or what's missing. */
-void written_to(struct context *x, const struct surface *s, u32 z, u32 level);
-void written_to_once(struct worker *w, const struct surface *s, u32 z, u32 level);
+void written_to(struct context *x, const struct surface *s, u32 z, u32 level, bool by_port);
+void written_to_once(struct worker *w, const struct surface *s, u32 z, u32 level, bool by_port);
 /** What compression made of a level is undone: whoever reads it afterwards needn't know of that. (Here it's only noted: memory always has the texels themselves.) */
 void surface_resolved(struct worker *w, const struct surface *s, u32 z, u32 level);
 const char *written_stale(const struct context *x, const struct surface *s, u32 z, u32 level);
@@ -400,8 +402,8 @@ struct surfaces {
     /** Its state's address + 1. */
     u64 at;
     bool good;
-    /** What of it was noted or asked already: a layer and level + 1. */
-    u64 noted;
+    /** What of it was asked already, and what was noted as written: a layer and level + 1. */
+    u64 noted, written;
     /** The state's words and its address + 1, also once it was forgotten: most often it's still the same one, and `s` needn't be made anew. */
     u64 last;
     u32 state[16];
@@ -413,12 +415,19 @@ static inline u64 *surface_noted(const struct surface *s) {
   return (u64 *)(void *)((u8 *)(size_t)s - offsetof(struct surfaces, seen[0].s) + offsetof(struct surfaces, seen[0].noted));
 }
 static inline u64 surface_noting(u32 z, u32 level) { return (u64)z << 8 | (level + 1); }
-/** Whether it's the first time in a draw that this worker asks for that surface. (One that isn't among `seen` is always asked for.) */
-static inline bool read_once(struct worker *w, const struct surface *s, u32 z, u32 level) {
+static inline bool surface_once(const struct worker *w, const struct surface *s, u64 *is, u64 now) {
+  // (One that isn't among `seen` is always asked for.)
   if ((const u8 *)s < (const u8 *)w->surfaces || (const u8 *)s >= (const u8 *)(w->surfaces + 1)) return true;
-  if (*surface_noted(s) == surface_noting(z, level)) return false;
-  *surface_noted(s) = surface_noting(z, level);
+  if (*is == now) return false;
+  *is = now;
   return true;
+}
+/** Whether it's the first time in a draw that this worker reads that surface, or writes to it. */
+static inline bool read_once(struct worker *w, const struct surface *s, u32 z, u32 level) {
+  return surface_once(w, s, surface_noted(s), surface_noting(z, level));
+}
+static inline bool written_once(struct worker *w, const struct surface *s, u32 z, u32 level) {
+  return surface_once(w, s, surface_noted(s) + 1, surface_noting(z, level));
 }
 void surfaces_forget(struct worker *w);
 /** The slot that says that a surface is bindless; and where in `seen` one is, by its state's address. */
