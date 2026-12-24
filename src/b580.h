@@ -236,6 +236,8 @@ struct options {
   bool explain;
   /** Each write of an entry of the GGTT is looked at, instead of QEMU mapping the table. */
   bool watch_ggtt;
+  /** GuC's own code is run, instead of what's done here in its place. */
+  bool ucode;
   /** How large BAR 2 is: 16 GiB, or a smaller power of two, as in computers whose firmware leaves it small. */
   u64 bar2;
 };

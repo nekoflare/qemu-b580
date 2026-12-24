@@ -1,5 +1,5 @@
 // GuC: the GT's microcontroller, which schedules its engines. It isn't run
-// here: what's loaded into it is checked as its boot ROM checks it (where it
+// here (unless --ucode says so: guc_ucode.c): what's loaded into it is checked as its boot ROM checks it (where it
 // came from, where it goes, its header, WOPCM's split, its signature as far
 // as one can tell without Intel's key), and then it's done as GuC does it.
 // This file has its registers, its boot ROM, HuC's DMA and resets; the rest
@@ -204,6 +204,7 @@ static void kernel_starts(struct uc *u, u32 unused) {
   uc_status(u, ROM_PROD_KEY, KERNEL_READY, 1u << 31 | 2u << 16);
   log_start(u);
 }
+static void ucode_starts(struct uc *u, u32 unused) { ucode_start(u); }
 /** What it's at, as was seen of it: the boot ROM's steps, which Linux doesn't know the names of (0x39, 0x43). */
 static void rom_at(struct uc *u, u32 status) {
   u->status = status;
@@ -254,6 +255,7 @@ static void guc_moved(struct uc *u) {
     good = there ? signed_right(u, what, header, size, hash, sig, what_follows(u, from + size, after) ? after : NULL) : 0;
     if (!good) rom = ROM_RSA_FAILED;
   }
+  if (rom == 0 && u->ucode != NULL) ucode_loaded(u, image, size);
   free(image);
   memcpy(u->header, header, sizeof header);
   u->loaded_from = from;
@@ -267,6 +269,10 @@ static void guc_moved(struct uc *u) {
     return;
   }
   uc_later(u, uc_scaled(u, 33 * MS), rom_at, 0x00000086);
+  if (u->ucode != NULL) {
+    uc_later(u, uc_scaled(u, 35 * MS), ucode_starts, 0);
+    return;
+  }
   uc_later(u, uc_scaled(u, 35 * MS), kernel_reads_table, 0);
   uc_later(u, uc_scaled(u, 43 * MS), kernel_read_table, 0);
   uc_later(u, uc_scaled(u, 44 * MS), kernel_starts, 0);
@@ -406,7 +412,8 @@ static u32 host_interrupt_write(struct card *c, struct reg *r, u32 now, u32 old)
         r->name);
     return 0;
   }
-  talk_look(u);
+  if (u->ucode != NULL) ucode_rung(u);
+  else talk_look(u);
   return 0;
 }
 static u32 timestamp_read(struct card *c, struct reg *r) {
@@ -504,6 +511,7 @@ void guc_new(struct card *c) {
     talk_reset(u);
     run_reset(u);
     slpc_reset(u);
+    if (c->o.ucode) ucode_new(u);
   }
 }
 
@@ -513,6 +521,7 @@ static void reset(struct uc *u, bool with_gt) {
   u->running = false;
   u->in_reset = true;
   u->dma_busy = false;
+  if (u->ucode != NULL) ucode_reset(u);
   talk_reset(u);
   run_reset(u);
   slpc_reset(u);

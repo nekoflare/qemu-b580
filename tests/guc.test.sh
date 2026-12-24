@@ -6,4 +6,5 @@ F=/usr/lib/firmware/xe/bmg_guc_70.bin.zst
 if [ -r $F ] && command -v zstd > /dev/null; then
   zstd -dcqf $F -o tmp/bmg_guc_70.bin
   $T/guc tmp/bmg_guc_70.bin
+  $T/guc tmp/bmg_guc_70.bin --ucode
 fi

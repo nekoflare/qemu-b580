@@ -6,7 +6,7 @@
 // The firmware is made up here (a CSS header, code, and a key that follows
 // it, as in the file), which is taken on trust; or it's the real one, if a
 // path to it is given (guc.test.sh unpacks /usr/lib/firmware's): its code's
-// hash and its signature's are known.
+// hash and its signature's are known. With --ucode behind it, its own code is run.
 #include "../src/parts.h"
 #include "client.h"
 #include <stdio.h>
@@ -593,10 +593,60 @@ static void activity(void) {
   nothing_said();
 }
 
+// ------------------------------------------------ its own code (--ucode)
+
+/** Asks by registers; what's answered, or 0. */
+static u32 asks(u32 a, u32 b, u32 d, u32 e) {
+  const u32 w[4] = {a, b, d, e};
+  for (u32 i = 0; i < 4; i++) mmio_write(c, 0x190240 + i * 4, w[i]);
+  mmio_write(c, 0x1901f0, 1);
+  return wait_for(0x190240, BIT(31), BIT(31), 200) ? mmio_read(c, 0x190240) : 0;
+}
+#define answers(want, ...) do { const u32 got = asks(__VA_ARGS__); check(got == (want), "%s: %08x", #__VA_ARGS__, got); } while (0)
+/** The real firmware's code, run: what it says is Intel's doing, and as a real card has it. */
+static void own_code(void) {
+  const u32 s = load(right());
+  check(s == 0x8002f034, "it starts with %08x: a real one has 8002f034", s);
+  // The hardware's table, whose size it says first.
+  answers(0xf0000240, 0x4100, 0, 0, 0);
+  // Self-configuration: a key it doesn't know, a length that's wrong; an action there isn't; rings that aren't there.
+  answers(0xe0000105, 0x0508, 0x0fff0001, 1, 0);
+  answers(0xe0000103, 0x0508, 0x09020001, 0x200000, 0);
+  answers(0xe0000030, 0x7777, 0, 0, 0);
+  answers(0xe0000080, 0x4509, 1, 0, 0);
+  const u32 h2g = take(PAGE), h2g_desc = take(PAGE), g2h = take(4 * PAGE), g2h_desc = take(PAGE);
+  answers(0xf0000001, 0x0508, 0x09020002, h2g, 0);
+  answers(0xf0000001, 0x0508, 0x09030002, h2g_desc, 0);
+  answers(0xf0000001, 0x0508, 0x09040001, PAGE, 0);
+  answers(0xf0000001, 0x0508, 0x09050002, g2h, 0);
+  answers(0xf0000001, 0x0508, 0x09060002, g2h_desc, 0);
+  answers(0xf0000001, 0x0508, 0x09070001, 4 * PAGE, 0);
+  answers(0xf0000000, 0x4509, 1, 0, 0);
+  // By the ring: an action there isn't, with its fence.
+  for (u32 i = 0; i < 100; i++) {
+    u32 *w = at32(h2g) + i * 2;
+    w[0] = (0x64 + i) << 16 | 1, w[1] = 0x7777;
+    at32(h2g_desc)[1] = i * 2 + 2;
+    mmio_write(c, 0x1901f0, 1);
+    check(becomes(g2h_desc + 4, i * 2 + 2), "message %u isn't answered: its tail is %u", i, at32(g2h_desc)[1]);
+    const u32 *a = at32(g2h) + i * 2;
+    check(a[0] == ((0x64 + i) << 16 | 1) && a[1] == 0xe0000030, "message %u is answered %08x %08x", i, a[0], a[1]);
+    if (checks_failed != 0) return;
+  }
+  check(at32(h2g_desc)[0] == 200 && at32(h2g_desc)[2] == 0, "its head is %u, its status %x", at32(h2g_desc)[0], at32(h2g_desc)[2]);
+  // Another device's id, which its own code refuses.
+  struct load l = right();
+  l.params[5] = 0x56a00000;
+  printf("  (told it's a 56a0, its own code has %08x)\n", load(l));
+  check(load(right()) == 0x8002f034, "it doesn't start again");
+}
+
 int main(int argc, char **argv) {
   if (freopen(said, "w", stderr) == NULL) return 1;
   setvbuf(stderr, NULL, _IONBF, 0);
   c->o.verbose = true;
+  const bool own = argc > 2 && strcmp(argv[2], "--ucode") == 0;
+  c->o.ucode = own;
   card_new(c);
   // Forcewake: all of it, for the registers GuC has once it runs.
   static const u32 domains[] = {0xa188, 0xa278, 0x38a188};
@@ -605,6 +655,11 @@ int main(int argc, char **argv) {
   // Engines as Linux has them before GuC: a copy engine's RING_MODE.
   poke(c, 0x2229c, 8);
   make_firmware(argc > 1 ? argv[1] : NULL);
+  if (own) {
+    own_code();
+    if (checks_failed == 0) printf("GuC's own code runs as it should\n");
+    return checks_failed != 0;
+  }
   boot_rom(argc > 1 && access(argv[1], R_OK) == 0);
   registers();
   messages();

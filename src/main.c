@@ -48,6 +48,7 @@ static _Noreturn void usage(int e) {
           "  --shaders HOW       which threads of a shader are looked at closely: some (the first ones), all (slow), none\n"
           "  --trace             says every access to a register, the GGTT and configuration space, in words\n"
           "  --watch-ggtt        looks at each write of an entry of the GGTT (that enough is waited for, Wa_22019338487), 80 us each\n"
+          "  --ucode             runs GuC's own code (a beginning: it starts and answers by registers, and schedules nothing)\n"
           "  --verbose           says more\n");
   exit(e);
 }
@@ -71,7 +72,7 @@ int main(int n, char **args) {
       {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
       {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
       {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
-      {"shaders", required_argument, NULL, 's'},
+      {"shaders", required_argument, NULL, 's'}, {"ucode", no_argument, NULL, 'u'},
       {NULL, 0, NULL, 0},
   };
   for (int o; (o = getopt_long(n, args, "vh", options, NULL)) != -1;) switch (o) {
@@ -88,6 +89,7 @@ int main(int n, char **args) {
       else if (strcmp(optarg, "none") == 0) c->o.monitor = MONITOR_NONE;
       else usage(2);
       break;
+    case 'u': c->o.ucode = true; break;
     case 'e': c->o.explain = true; break;
     case 'M': explain_all(); return 0;
     case 's':

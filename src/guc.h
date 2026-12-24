@@ -10,6 +10,7 @@
 //   guc_slpc.c   SLPC, which sets the GT's clock
 //   guc_log.c    its log and what it captures
 //   guc_sha.c    SHA-256, for the firmware that's known
+//   guc_ucode.c  with --ucode: its own code, run by xtensa.c, instead of all but guc.c
 //
 // Linux's xe says how all of it is used (abi/guc_*.h, xe_guc*.c, xe_uc_fw.c,
 // xe_wopcm.c, xe_huc.c); what a B580's GuC 70.72.1 really did is from
@@ -194,6 +195,8 @@ struct uc {
   } slpc;
   /** GuC's own RC6 (0x3004): 0 the host's, 1 GuC's. */
   u32 gucrc;
+  /** With --ucode; else NULL. */
+  struct ucode *ucode;
 };
 
 struct guc {
@@ -273,6 +276,16 @@ void log_start(struct uc *u);
 void log_event(struct uc *u, const char *what);
 /** What GuC captures of an engine it resets for hanging, before it says so (1008). */
 void log_capture(struct uc *u, const struct slot *s, const struct ctx *x);
+
+// guc_ucode.c
+void ucode_new(struct uc *u);
+/** What was moved to WOPCM: the header and the code. */
+void ucode_loaded(struct uc *u, const u8 *image, u32 n);
+/** The boot ROM jumps to it. */
+void ucode_start(struct uc *u);
+void ucode_reset(struct uc *u);
+/** The host has rung. */
+void ucode_rung(struct uc *u);
 
 // guc_sha.c
 void sha256(const void *data, u64 n, u8 out[32]);
