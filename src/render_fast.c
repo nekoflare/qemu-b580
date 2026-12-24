@@ -484,6 +484,8 @@ struct pairs {
   u16 low[TILE / 2];
   /** For each four of them: they're in the same page. */
   bool together[TILE / 8];
+  /** All that are asked for are. */
+  bool one_page;
   u32 first_at;
   u64 first_down;
   /** A row's: which page down, and where in it; and the row, among all of the surface's. */
@@ -507,6 +509,7 @@ static inline void pairs_of(struct pairs *g, const struct view *v, struct reach 
     g->low[k] = v->t->across[at & ((1u << v->t->u) - 1)] % PAGE;
   }
   for (u32 k = from; k < to; k += 4) g->together[k / 4] = g->page[k] == g->page[k + 3];
+  g->one_page = g->page[to - 1] == 0;
   g->first_down = ~0ull;
 }
 static inline void pairs_row(struct pairs *g, u32 y) {
@@ -556,6 +559,58 @@ static inline __attribute__((always_inline)) void pairs_store(u8 *const to[4], u
   }
 }
 
+/** What's usual, in as few steps as can be: a row of floats in one page, against a plane. Gives the lanes that pass; those are written. */
+struct depth_row {
+  const struct pairs *g;
+  const __m256d *across;
+  __m256d down, more;
+  __m256 z_low, z_high;
+  const u8 *from;
+  u8 *to;
+};
+static inline __attribute__((always_inline)) u32 floats_by(const struct depth_row *r, u32 lanes, u32 function) {
+  u32 left = lanes;
+  for (u32 k = (u32)__builtin_ctz(lanes) / 8; k < 4 && lanes >> k * 8 != 0; k++) {
+    const u32 m = lanes >> k * 8 & 255;
+    if (m == 0) continue;
+    const u16 *const low = &r->g->low[k * 4];
+    const __m128 a = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(r->across[k * 2], r->down), r->more));
+    const __m128 b = _mm256_cvtpd_ps(_mm256_add_pd(_mm256_add_pd(r->across[k * 2 + 1], r->down), r->more));
+    const __m256 v = _mm256_min_ps(_mm256_max_ps(_mm256_set_m128(b, a), r->z_low), r->z_high);
+    u32 passes = m;
+    if (function != 0) {
+      const __m128 e = _mm_loadh_pi(_mm_castsi128_ps(_mm_loadl_epi64((const __m128i *)(const void *)(r->from + low[0]))), (const __m64 *)(const void *)(r->from + low[1]));
+      const __m128 f = _mm_loadh_pi(_mm_castsi128_ps(_mm_loadl_epi64((const __m128i *)(const void *)(r->from + low[2]))), (const __m64 *)(const void *)(r->from + low[3]));
+      passes &= holds8(function, v, _mm256_set_m128(f, e));
+      left &= ~((m & ~passes) << k * 8);
+    }
+    if (r->to == NULL || passes == 0) continue;
+    if (passes == 255) {
+      const __m128 e = _mm256_castps256_ps128(v), f = _mm256_extractf128_ps(v, 1);
+      _mm_storel_pi((__m64 *)(void *)(r->to + low[0]), e), _mm_storeh_pi((__m64 *)(void *)(r->to + low[1]), e);
+      _mm_storel_pi((__m64 *)(void *)(r->to + low[2]), f), _mm_storeh_pi((__m64 *)(void *)(r->to + low[3]), f);
+      continue;
+    }
+    _Alignas(32) float now[8];
+    _mm256_store_ps(now, v);
+    u8 *const to[4] = {r->to + low[0], r->to + low[1], r->to + low[2], r->to + low[3]};
+    pairs_store(to, passes, (const u8 *)now, 4);
+  }
+  return left;
+}
+static u32 floats_row(const struct depth_row *r, u32 lanes, u32 function) {
+  switch (function) {
+  case 0: return floats_by(r, lanes, 0);
+  case 2: return floats_by(r, lanes, 2);
+  case 3: return floats_by(r, lanes, 3);
+  case 4: return floats_by(r, lanes, 4);
+  case 5: return floats_by(r, lanes, 5);
+  case 6: return floats_by(r, lanes, 6);
+  case 7: return floats_by(r, lanes, 7);
+  default: return 0;
+  }
+}
+
 bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struct cover *c, bool writes) {
   const struct surface *const ds = &d->depth.s, *const ss = &d->stencil.s;
   const bool has_depth = d->depth.there && (d->depth.test || d->depth.write), has_stencil = d->stencil.test;
@@ -593,6 +648,27 @@ bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struc
       const __m256d by = _mm256_set1_pd(p->z.b * (c->y + (i32)y + spot[1] / 16.0)), more = _mm256_set1_pd(p->z.c);
       if (has_depth) pairs_row(&dp, (u32)c->y + y);
       if (has_stencil) pairs_row(&sp, (u32)c->y + y);
+      if (number == 216 && !has_stencil && dp.one_page) {
+        const u8 *const from = pair_page(&dp, low * 4, false);
+        const bool keeps = writes && d->depth.write;
+        const u32 function = d->depth.test ? d->depth.function : 0;
+        // (A page is only asked for to be written if something is: until then it's looked first, and written after that.)
+        u8 *known = keeps ? dp.at[1][dp.row_page][0] : NULL;
+        if (from != NULL) {
+          struct depth_row r = {&dp, across, by, more, _mm256_set1_ps(p->z_low), _mm256_set1_ps(p->z_high), from + dp.row_low, known == NULL ? NULL : known + dp.row_low};
+          const u32 left = function == 0 && known == NULL ? rows[y] : floats_row(&r, rows[y], function);
+          if (!keeps || known != NULL || left == 0) {
+            rows[y] = left;
+            continue;
+          }
+          known = pair_page(&dp, low * 4, true);
+          if (known != NULL) {
+            r.to = known + dp.row_low;
+            rows[y] = floats_row(&r, left, 0);
+            continue;
+          }
+        }
+      }
       for (u32 k = low; k <= high; k++) {
         const u32 lanes = rows[y] >> k * 8 & 255;
         if (lanes == 0) continue;

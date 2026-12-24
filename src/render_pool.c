@@ -179,9 +179,9 @@ struct pool *pool_new(struct card *c) {
   pthread_condattr_init(&a);
   pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
   pthread_cond_init(&p->came, &a);
-  // A third of the computer's, as the guest and its user want some too.
+  // Three quarters of the computer's, as the guest and its user want some too: they sleep when there's nothing to draw.
   const char *said = getenv("B580_THREADS");
-  long n = said != NULL ? atol(said) : sysconf(_SC_NPROCESSORS_ONLN) / 3;
+  long n = said != NULL ? atol(said) : sysconf(_SC_NPROCESSORS_ONLN) * 3 / 4;
   p->n = n < 1 ? 1 : n > WORKERS ? WORKERS : (int)n;
   const char *how = getenv("B580_DRAW");
   p->slowly = how != NULL && strcmp(how, "slow") == 0;

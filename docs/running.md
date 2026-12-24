@@ -164,6 +164,11 @@ RECORDINGS=FOLDER tests/speed.sh 00012                  # how long it takes
 Recording is slow, and files have some 100 KiB to 100 MiB each. **They have what was in the
 memory a program draws with**: its pictures, and so whatever was on the screen. The form
 is described at the beginning of [tests/render_replay.c](../tests/render_replay.c).
+Drawing and computing have three quarters of the computer's threads, while there's something
+to draw; `B580_THREADS=N` in the environment has N of them instead. Pictures are the same with any
+number. If one is wrong, `B580_DRAW=slow` tells whose fault it is: then triangles, depth and
+colors are done the plain way, a pixel at a time, which has to come to the same.
+
 `tests/speed.sh` times all of `tests/render_replay/`, and compares with an earlier run
 (`-c`).
 

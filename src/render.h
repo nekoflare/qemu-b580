@@ -299,7 +299,7 @@ const char *written_stale(const struct context *x, const struct surface *s, u32 
  * still when it isn't: so nobody else changes what they look at. Whoever works comes by pool_goes_on() every now and then, where it's
  * kept waiting, or told to give up.
  */
-enum { WORKERS = 16 };
+enum { WORKERS = 32 };
 struct worker {
   struct context *x;
   struct pool *pool;
