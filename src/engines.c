@@ -553,6 +553,7 @@ void engines_reset_of(struct card *c, int gt) {
   for (enum engine id = 0; id < ENGINES; id++) {
     struct engine_state *e = state_of(c, id);
     if ((e->info->domain >= MEDIA) != (gt == 1)) continue;
+    if (c->recorder != NULL) record_leave(c, e);
     const struct engine_info *const info = e->info;
     memset(e, 0, sizeof *e);
     e->id = id;
