@@ -9,10 +9,12 @@
 //
 // The shaders are in tests/raster_code.txt.
 #include "../src/render.h"
+#include <linux/perf_event.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -782,25 +784,38 @@ static bool speed_scene(struct scene *s, u32 which) {
   }
   return true;
 }
+/** Counts what this process, and threads it has from now on, need of the CPU: what clocks say depends on who else is at work. */
+static int counter_of(u32 what) {
+  struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE, .size = sizeof a, .config = what};
+  a.inherit = a.exclude_kernel = a.exclude_hv = 1;
+  return (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+}
+static double counted(int counter) {
+  u64 n = 0;
+  return counter >= 0 && read(counter, &n, 8) == 8 ? (double)n : 0;
+}
 static int speed(const char *name) {
+  const int instructions = counter_of(PERF_COUNT_HW_INSTRUCTIONS), cycles = counter_of(PERF_COUNT_HW_CPU_CYCLES);
   struct one_card *const o = card_with("the card", NULL, NULL, SHADERS_NONE);
   load_shaders();
   static struct scene s;
   for (u32 i = 0; i < COUNT(SPEED); i++) {
     if (name != NULL && strcmp(name, SPEED[i]) != 0) continue;
     if (!speed_scene(&s, i)) return 1;
-    double best = 1e9;
+    double best = 1e9, best_i = 1e18, best_c = 1e18;
     const double until = seconds() + 0.7;
     u32 n = 0;
     for (; n < 5 || (seconds() < until && n < 1000); n++) {
       poke(&o->c, 0x2350, 0);
-      const double from = seconds();
+      const double from = seconds(), i0 = counted(instructions), c0 = counted(cycles);
       draw_scene(o, &s);
       best = fmin(best, seconds() - from);
+      best_i = fmin(best_i, counted(instructions) - i0);
+      best_c = fmin(best_c, counted(cycles) - c0);
     }
     const u32 passed = peek(&o->c, 0x2350);
-    printf("%-18s %8.3f ms  %4u draws, %8.2f us each  %8u samples, %6.2f ns each\n", SPEED[i], best * 1e3, s.draws, best * 1e6 / s.draws, passed,
-           passed == 0 ? 0 : best * 1e9 / passed);
+    printf("%-18s %8.3f ms, %8.2f Mcycles, %8.2f Minstr; %4u draws, %8.2f us each; %8u samples, %6.2f ns, %6.1f cycles each\n", SPEED[i], best * 1e3,
+           best_c / 1e6, best_i / 1e6, s.draws, best * 1e6 / s.draws, passed, passed == 0 ? 0 : best * 1e9 / passed, passed == 0 ? 0 : best_c / passed);
   }
   return 0;
 }

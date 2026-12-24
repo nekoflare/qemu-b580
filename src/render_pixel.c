@@ -440,17 +440,30 @@ struct shading {
   u32 tested;
 };
 
+/** Gives all samples of a rectangle one texel. false: a fault. */
+static bool fill_texels(struct worker *w, const struct surface *s, u32 z, u32 level, u32 x0, u32 y0, u32 x1, u32 y1, const u8 *texel) {
+  for (u32 y = y0; y < y1; y++)
+    for (u32 x = x0; x < x1; x++)
+      for (u32 n = 0; n < s->samples; n++)
+        if (!surface_write(&w->reach, s, x, y, z, level, n, texel)) return false;
+  return true;
+}
+static bool fill(struct worker *w, const struct surface *s, u32 z, u32 level, u32 x0, u32 y0, u32 x1, u32 y1, const u8 *texel) {
+  if (pool_slowly(w->pool) || !fast_there()) return fill_texels(w, s, z, level, x0, y0, x1, y1, texel);
+  // (Whole squares are filled at once, and what's beside them alone.)
+  const u32 l = s->interleaved ? least(round_up(x0, 2), x1) : x0, t = s->interleaved ? least(round_up(y0, 2), y1) : y0;
+  const u32 r = s->interleaved ? most(x1 & ~1u, l) : x1, b = s->interleaved ? most(y1 & ~1u, t) : y1;
+  if (!fast_fill(w, s, z, level, l, t, r, b, texel) && !fill_texels(w, s, z, level, l, t, r, b, texel)) return false;
+  return !w->reach.faulted && fill_texels(w, s, z, level, x0, y0, x1, t, texel) && fill_texels(w, s, z, level, x0, b, x1, y1, texel) &&
+         fill_texels(w, s, z, level, x0, t, l, b, texel) && fill_texels(w, s, z, level, r, t, x1, b, texel);
+}
 /** A target that's cleared at once: each pixel stands for a rectangle of them, as get_fast_clear_rect() (blorp_clear.c) has it. */
 static bool clear_block(struct worker *w, const struct surface *t, u32 x, u32 y, u32 z, const union texel *color) {
   const u32 level = t->levels - 1, wide = t->samples == 1 ? 64 / t->bytes : t->samples <= 4 ? 64 : t->samples == 8 ? 16 : 8;
   const u32 width = minified(t->width, level), height = minified(t->height, level);
   u8 bytes[16] = {0};
   texel_encode(t->format, color, bytes, 15);
-  for (u32 py = y * 4; py < y * 4 + 4 && py < height; py++)
-    for (u32 px = x * wide; px < (x + 1) * wide && px < width; px++)
-      for (u32 s = 0; s < t->samples; s++)
-        if (!surface_write(&w->reach, t, px, py, z, level, s, bytes)) return false;
-  return true;
+  return fill(w, t, z, level, least(x * wide, width), least(y * 4, height), least((x + 1) * wide, width), least(y * 4 + 4, height), bytes);
 }
 
 static const u8 *payload_at(const struct message *m, u32 n) {
@@ -520,23 +533,26 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
       const u16 *const cover = &s->cover[first + h];
       u16 *const left = &s->left[first + h];
       const u32 in = m->lanes >> h & 0xffff;
-      _Alignas(32) u16 these[16];
-      for (u32 i = 0; i < 16; i++) these[i] = in >> i & 1 ? cover[i] : 0;
-      if (tested) memcpy(left, these, sizeof these);
+      if (tested) passed += fast_left(cover, in, left);
       else {
         if (has_stencil || first + h >= s->squares_n * 4) continue;
+        u16 these[16];
+        fast_left(cover, in, these);
         const u32 from = (first + h) / 4, n = least(s->squares_n - from, 4);
         struct square four[4];
         memcpy(four, &s->squares[from], n * sizeof four[0]);
         for (u32 q = 0; q < n; q++) memcpy(four[q].cover, &these[q * 4], 8);
         if (!fast_test(w, d, s->p, four, n, has_z ? (const float *)(const void *)payload_at(m, z_at + h / 16) : NULL, true, left)) continue;
+        passed += fast_left(left, 0xffff, left);
       }
-      for (u32 i = 0; i < 16; i++) passed += (u32)__builtin_popcount(left[i]);
       done |= 0xffffu << h;
     }
     for (u32 i = 0; i < lanes && first + i < LANES; i++) {
+      if (i % 16 == 0 && (done >> i & 1)) {
+        i += 15;
+        continue;
+      }
       const u32 lane = first + i;
-      if (done >> i & 1) continue;
       s->left[lane] = 0;
       if (!(m->lanes >> i & 1) || s->cover[lane] == 0) continue;
       const struct square *q = &s->squares[lane / 4];
@@ -595,8 +611,12 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
     if (fast_target(w, d, surface, b, z, &s->squares[(first + h) / 4], &s->left[first + h], m->lanes >> h & 0xffff, color, second)) written |= 0xffffu << h;
   }
   for (u32 i = 0; i < lanes && first + i < LANES; i++) {
+    if (i % 16 == 0 && (written >> i & 1)) {
+      i += 15;
+      continue;
+    }
     const u32 lane = first + i, mask = s->left[lane];
-    if (!(m->lanes >> i & 1) || mask == 0 || (written >> i & 1)) continue;
+    if (!(m->lanes >> i & 1) || mask == 0) continue;
     const struct square *q = &s->squares[lane / 4];
     const u32 x = (u32)q->x + (lane & 1), y = (u32)q->y + (lane >> 1 & 1);
     union texel color, second = {.u = {0}};
@@ -629,14 +649,14 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
   const bool wide = d->ps_wide[kernel];
   const u32 halves = wide ? 2 : 1, polygons = d->polygons[kernel];
   struct shading s = {.user = {w, ps}, .d = d, .p = p, .squares = q, .squares_n = n};
-  u32 pixels = 0, whole_squares = 0;
-  for (u32 i = 0; i < n * 4; i++) {
-    s.cover[i] = q[i / 4].cover[i % 4];
-    if (s.cover[i] != 0) {
-      pixels |= 1u << i;
-      whole_squares |= 15u << (i & ~3u);
+  u32 pixels = 0;
+  if (d->fast) pixels = fast_lanes(q, n, s.cover);
+  else
+    for (u32 i = 0; i < n * 4; i++) {
+      s.cover[i] = q[i / 4].cover[i % 4];
+      if (s.cover[i] != 0) pixels |= 1u << i;
     }
-  }
+  const u32 pairs = pixels | pixels >> 1, whole_squares = ((pairs | pairs >> 2) & 0x11111111) * 15;
   struct thread *t = thread_begin(w, w->thread, ps, (u32)w->n, ps->vector_mask ? whole_squares : pixels);
   t->pixel = pixel_message;
   t->of = &s;
@@ -669,16 +689,12 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
       grf_given(t, at, 2);
       at += 2;
       if (d->fast) {
-        double x[16], y[16];
-        for (u32 k = 0; k < 4; k++) {
-          const struct square *sq = &q[least(h * 4 + k, n - 1)];
-          for (u32 i = 0; i < 4; i++) {
-            const u8 *spot = spot_of(d, mode % 3, sq->cover[i], sq->sample);
-            x[k * 4 + i] = sq->x + (i32)(i & 1) + spot[0] / 16.0;
-            y[k * 4 + i] = sq->y + (i32)(i >> 1) + spot[1] / 16.0;
-          }
-        }
-        fast_shares(p, x, y, mode < 3, one, two);
+        const struct square *four[4];
+        for (u32 k = 0; k < 4; k++) four[k] = &q[least(h * 4 + k, n - 1)];
+        u8 spots_[16][2];
+        const bool middle = mode % 3 == MIDDLE || (mode % 3 == CENTROID && !d->several);
+        for (u32 i = 0; i < 16 && !middle; i++) memcpy(spots_[i], spot_of(d, mode % 3, four[i / 4]->cover[i % 4], four[i / 4]->sample), 2);
+        fast_shares(p, four, middle ? NULL : spots_, mode < 3, one, two);
         continue;
       }
       for (u32 i = 0; i < 16; i++) {
@@ -815,31 +831,49 @@ void pixel_shade(struct worker *w, struct draw *d, const struct prim *p, const s
   }
   if (d->shades) shade_squares(w, d, p, left, m);
 }
-void pixel_shade_all(struct worker *w, struct draw *d, const struct prim *p, struct square *q, u32 n) {
+/** Tests a few squares; those of which something's left are moved to the front: how many. `looks`: it's only to see which needn't be shaded. */
+static u32 test_squares(struct worker *w, struct draw *d, const struct prim *p, struct square *q, u32 n, bool looks) {
+  u32 m = 0;
+  for (u32 i = 0; i < n; i += 4) {
+    const u32 some = least(n - i, 4);
+    u16 left[16];
+    if (!fast_test(w, d, p, &q[i], some, NULL, !looks, left))
+      for (u32 k = 0; k < some * 4; k++) {
+        const struct square *one = &q[i + k / 4];
+        left[k] = (u16)pixel_test(w, d, p, one->x + (i32)(k & 1), one->y + (i32)(k >> 1 & 1), one->cover[k & 3], NULL, NULL, !looks);
+      }
+    for (u32 k = 0; k < some; k++) {
+      u64 any;
+      memcpy(&any, &left[k * 4], 8);
+      if (any == 0) continue;
+      struct square one = q[i + k];
+      for (u32 c = 0; c < 4; c++) one.cover[c] = !looks || d->per_sample ? left[k * 4 + c] : left[k * 4 + c] != 0 ? one.cover[c] : 0;
+      q[m++] = one;
+    }
+  }
+  return m;
+}
+void pixel_shade_all(struct worker *w, struct draw *d, const struct prim *p, struct cover *c) {
   const bool tests = d->depth.test || d->depth.write || d->stencil.test || d->bounds;
   // (If the shader has a say in it, that's only to see which needn't be shaded at all.)
   const bool looks = !d->tests_first && !d->computes_depth && !d->computes_stencil && !d->stencil.write && !d->side_effects;
-  if (tests && (d->tests_first || looks)) {
-    u32 m = 0;
-    for (u32 i = 0; i < n; i += 4) {
-      const u32 some = least(n - i, 4);
-      _Alignas(32) u16 left[16];
-      if (!fast_test(w, d, p, &q[i], some, NULL, d->tests_first, left))
-        for (u32 k = 0; k < some * 4; k++) {
-          const struct square *one = &q[i + k / 4];
-          left[k] = (u16)pixel_test(w, d, p, one->x + (i32)(k & 1), one->y + (i32)(k >> 1 & 1), one->cover[k & 3], NULL, NULL, d->tests_first);
-        }
-      for (u32 k = 0; k < some; k++) {
-        u64 any;
-        memcpy(&any, &left[k * 4], 8);
-        if (any == 0) continue;
-        struct square one = q[i + k];
-        for (u32 c = 0; c < 4; c++) one.cover[c] = d->tests_first || d->per_sample ? left[k * 4 + c] : left[k * 4 + c] != 0 ? one.cover[c] : 0;
-        q[m++] = one;
-      }
+  bool tested = !tests || (!d->tests_first && !looks);
+  // Of a pixel that's shaded all samples are, whichever of them were found to be hidden so early.
+  struct cover before;
+  const bool whole_pixels = !tested && looks && !d->per_sample && d->samples > 1;
+  if (whole_pixels)
+    for (u32 s = 0; s < d->samples; s++) memcpy(&before.rows[s][c->from], &c->rows[s][c->from], (c->end - c->from) * 4);
+  if (!tested && fast_test_all(w, d, p, c, d->tests_first)) {
+    tested = true;
+    for (u32 y = c->from; whole_pixels && y < c->end; y++) {
+      u32 any = 0;
+      for (u32 s = 0; s < d->samples; s++) any |= c->rows[s][y];
+      for (u32 s = 0; s < d->samples; s++) c->rows[s][y] = before.rows[s][y] & any;
     }
-    n = m;
   }
+  struct square q[TILE / 2 * TILE / 2];
+  u32 n = fast_squares(c, d->samples, q);
+  if (!tested) n = test_squares(w, d, p, q, n, looks);
   if (!d->shades) {
     for (u32 i = 0; i < n; i++) {
       u64 all;
@@ -871,6 +905,22 @@ void pixel_shade_all(struct worker *w, struct draw *d, const struct prim *p, str
 
 // ---------------------------------------------------------------- clears
 
+/** A rectangle of depth or stencil, which the workers share out by rows of tiles. */
+struct clearing {
+  const struct surface *s;
+  u32 x0, y0, x1, y1;
+  u8 texel[4];
+  _Atomic u32 next;
+};
+static void clear_rows(struct worker *w, void *arg) {
+  struct clearing *const c = arg;
+  for (;;) {
+    const u32 row = atomic_fetch_add(&c->next, 1), top = (c->y0 / TILE + row) * TILE;
+    if (top >= c->y1 || !pool_goes_on(w)) break;
+    fill(w, c->s, c->s->first_layer, c->s->first_level, c->x0, most(top, c->y0), c->x1, least(top + TILE, c->y1), c->texel);
+  }
+  pool_goes_on(w);
+}
 void clear_run(struct worker *w, void *arg) {
   struct context *x = w->x;
   const u32 *p = packet(&x->state, OP_WMHZ);
@@ -894,16 +944,14 @@ void clear_run(struct worker *w, void *arg) {
       continue;
     }
     const struct surface *s = k == 0 ? &d->depth.s : &d->stencil.s;
-    u8 bytes[4] = {(u8)get(p, WMHZ_StencilClearValue)};
-    if (k == 0) texel_encode(s->format, &(union texel){{real(p, WMHZ_DepthClearValue), 0, 0, 0}}, bytes, 1);
-    const u32 width = minified(s->width, s->first_level), height = minified(s->height, s->first_level);
+    struct clearing c = {.s = s, .x0 = x0, .y0 = y0, .x1 = least(x1, minified(s->width, s->first_level)), .y1 = least(y1, minified(s->height, s->first_level)),
+                         .texel = {(u8)get(p, WMHZ_StencilClearValue)}};
+    if (k == 0) texel_encode(s->format, &(union texel){{real(p, WMHZ_DepthClearValue), 0, 0, 0}}, c.texel, 1);
     written_to(x, s, s->first_layer, s->first_level);
-    for (u32 y = y0; y < y1 && y < height; y++) {
-      if (!pool_goes_on(w)) break;
-      for (u32 px = x0; px < x1 && px < width; px++)
-        for (u32 n = 0; n < s->samples; n++)
-          if (!surface_write(&w->reach, s, px, y, s->first_layer, s->first_level, n, bytes)) break;
-    }
+    if (c.x0 >= c.x1 || c.y0 >= c.y1) continue;
+    // (A few pages aren't worth it to wake the others.)
+    if ((u64)(c.x1 - c.x0) * (c.y1 - c.y0) * s->samples <= 64 * 64) clear_rows(w, &c);
+    else pool_all(w, clear_rows, &c);
   }
   pool_goes_on(w);
   free(d);

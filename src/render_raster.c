@@ -474,10 +474,10 @@ static void tile_of(struct worker *w, struct draw *d, const struct prim *p, i32 
 }
 /** The same at once, if it can be. */
 static void tile_at_once(struct worker *w, struct draw *d, const struct prim *p, i32 tx, i32 ty) {
-  struct square squares[TILE / 2 * TILE / 2];
-  const i32 n = fast_cover(d, p, tx, ty, squares);
-  if (n < 0) tile_of(w, d, p, tx, ty);
-  else if (n > 0) pixel_shade_all(w, d, p, squares, (u32)n);
+  struct cover cover;
+  const i32 some = fast_cover(d, p, tx, ty, &cover);
+  if (some < 0) tile_of(w, d, p, tx, ty);
+  else if (some > 0) pixel_shade_all(w, d, p, &cover);
 }
 /** What a worker counted of the draw goes to the others'. */
 static void add_counts(struct worker *w, struct draw *d) {

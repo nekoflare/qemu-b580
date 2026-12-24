@@ -183,8 +183,9 @@ void raster_set_up(struct draw *d, u32 which);
 void raster_draw(struct worker *w, struct draw *d);
 /** Has the pixels of some squares, 32 at the most, tested, shaded and written. */
 void pixel_shade(struct worker *w, struct draw *d, const struct prim *p, const struct square *s, u32 n);
-/** The same for all that a primitive has of a tile, by render_fast.c's ways as far as they go. The squares are changed. */
-void pixel_shade_all(struct worker *w, struct draw *d, const struct prim *p, struct square *q, u32 n);
+/** The same for all that a primitive has of a tile, by render_fast.c's ways as far as they go. It's changed. */
+struct cover;
+void pixel_shade_all(struct worker *w, struct draw *d, const struct prim *p, struct cover *c);
 /** Tests of depth and stencil for a pixel's samples: which are left of them. z: a shader's own depth, or NULL. `writes`: what comes of it is kept. */
 u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i32 y, u32 cover, const float *z, const u8 *reference, bool writes);
 /** The state of pixels, once for a draw. false: a fault. */
@@ -199,12 +200,29 @@ void depth_state(struct draw *d);
 
 /** The CPU has what these need, and nobody wants to do without (B580_DRAW=slow). */
 bool fast_there(void);
-/** What a tile has of a primitive: which of its samples are covered; how many squares, in the order they're drawn. -1: not by this. */
-i32 fast_cover(const struct draw *d, const struct prim *p, i32 tx, i32 ty, struct square *to);
+/** What a tile has of a primitive: for each sample a bit for each of 32 pixels, a row after the other. */
+struct cover {
+  i32 x, y;
+  /** Columns there may be something in, and rows: only those are filled in, always two together. */
+  u32 x0, x1, from, end;
+  u32 rows[SAMPLES][TILE];
+};
+/** 0: nothing's covered; -1: it can't be told by this. */
+i32 fast_cover(const struct draw *d, const struct prim *p, i32 tx, i32 ty, struct cover *to);
+/** pixel_test() for all of it: what doesn't pass is taken out. */
+bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struct cover *c, bool writes);
+/** Its squares, a row after the other; how many (256 at the most). */
+u32 fast_squares(const struct cover *c, u32 samples, struct square *to);
 /** pixel_test() for up to four squares: what's left of their cover. z: a thread's own depths for them, or NULL. */
 bool fast_test(struct worker *w, const struct draw *d, const struct prim *p, const struct square *q, u32 n, const float *z, bool writes, u16 left[16]);
-/** Barycentric coordinates of sixteen pixels, at places that are given: the second and third corner's, by perspective or not. */
-void fast_shares(const struct prim *p, const double *x, const double *y, bool perspective, float *one, float *two);
+/** Gives all samples of a rectangle of a level one texel. (If a page isn't there, that's in w->reach, as ever.) */
+bool fast_fill(struct worker *w, const struct surface *s, u32 z, u32 level, u32 x0, u32 y0, u32 x1, u32 y1, const u8 *texel);
+/** Barycentric coordinates of sixteen pixels, the second and third corner's, by perspective or not: at their middles, or in 1/16 where. */
+void fast_shares(const struct prim *p, const struct square *const q[4], const u8 (*spots)[2], bool perspective, float *one, float *two);
+/** What a thread's lanes have of samples, by its squares (8 at the most); which lanes have any. */
+u32 fast_lanes(const struct square *q, u32 n, u16 cover[LANES]);
+/** The same for those of sixteen that are in `lanes`; how many samples it is. */
+u32 fast_left(const u16 cover[16], u32 lanes, u16 left[16]);
 /** A message's colors, of four squares, to a target, with blending: for lanes in `lanes`, samples in `left`. */
 bool fast_target(struct worker *w, const struct draw *d, const struct surface *t, const struct blend *b, u32 z, const struct square *q, const u16 *left,
                  u32 lanes, const u8 *const color[4], const u8 *const second[4]);
