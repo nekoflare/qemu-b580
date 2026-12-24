@@ -251,9 +251,8 @@ u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i3
   if (cover == 0 || (!d->depth.test && !d->depth.write && !d->stencil.test && !d->bounds)) return cover;
   const struct surface *ds = &d->depth.s, *ss = &d->stencil.s;
   const bool has_depth = d->depth.there && (d->depth.test || d->depth.write || d->bounds) && (u32)x < minified(ds->width, ds->first_level) &&
-                         (u32)y < minified(ds->height, ds->first_level) && p->layer < d->depth.layers;
-  const bool has_stencil = d->stencil.test && (u32)x < minified(ss->width, ss->first_level) && (u32)y < minified(ss->height, ss->first_level) &&
-                           p->layer < d->stencil.layers;
+                         (u32)y < minified(ds->height, ds->first_level);
+  const bool has_stencil = d->stencil.test && (u32)x < minified(ss->width, ss->first_level) && (u32)y < minified(ss->height, ss->first_level);
   u32 left = 0;
   for (u32 s = 0; s < d->samples; s++) {
     if (!(cover >> s & 1)) continue;
@@ -266,7 +265,7 @@ u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i3
       const u8 *spot = d->spots[d->several ? s : 0];
       is.f[0] = z != NULL ? (*z > p->z_low ? (*z < p->z_high ? *z : p->z_high) : p->z_low)
                           : held_depth(p, at_plane(&p->z, x + spot[0] / 16.0, y + spot[1] / 16.0));
-      if (!surface_read(&w->reach, ds, (u32)x, (u32)y, ds->first_layer + p->layer, ds->first_level, s, now)) return 0;
+      if (!surface_read(&w->reach, ds, (u32)x, (u32)y, ds->first_layer + layer_of(p, d->depth.layers), ds->first_level, s, now)) return 0;
       memcpy(bytes, now, 4);
       if (ds->format->number == 216) memcpy(&was.f[0], now, 4);
       else {
@@ -280,20 +279,20 @@ u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i3
     if (has_stencil) {
       const struct stencil *side = &d->stencil.side[p->back];
       u8 v;
-      if (!surface_read(&w->reach, ss, (u32)x, (u32)y, ss->first_layer + p->layer, ss->first_level, s, &v)) return 0;
+      if (!surface_read(&w->reach, ss, (u32)x, (u32)y, ss->first_layer + layer_of(p, d->stencil.layers), ss->first_level, s, &v)) return 0;
       const u32 r = reference != NULL ? *reference : side->reference;
       const bool passes = compare(side->function, r & side->test_mask, v & side->test_mask);
       const u32 op = !passes ? side->fails : !passes_z ? side->passes_not_z : side->passes;
       const u8 next = (u8)((v & ~side->write_mask) | (stencil_op(op, v, r) & side->write_mask));
       if (writes && d->stencil.write && next != v &&
-          !surface_write(&w->reach, ss, (u32)x, (u32)y, ss->first_layer + p->layer, ss->first_level, s, &next))
+          !surface_write(&w->reach, ss, (u32)x, (u32)y, ss->first_layer + layer_of(p, d->stencil.layers), ss->first_level, s, &next))
         return 0;
       if (!passes) continue;
     }
     if (!passes_z) continue;
     if (writes && has_depth && d->depth.write) {
       if (ds->format->number == 216) memcpy(bytes, &is.f[0], 4);
-      if (!surface_write(&w->reach, ds, (u32)x, (u32)y, ds->first_layer + p->layer, ds->first_level, s, bytes)) return 0;
+      if (!surface_write(&w->reach, ds, (u32)x, (u32)y, ds->first_layer + layer_of(p, d->depth.layers), ds->first_level, s, bytes)) return 0;
     }
     left |= 1u << s;
   }
@@ -581,8 +580,7 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
   }
   const struct blend *b = &d->blend[target];
   const u32 level = surface->levels - 1, width = minified(surface->width, level), height = minified(surface->height, level),
-            z = surface->first_layer + s->p->layer;
-  if (s->p->layer >= (surface->type == TYPE_3D ? minified(surface->depth, level) : surface->layers)) return true;
+            z = surface->first_layer + layer_of(s->p, surface->type == TYPE_3D ? minified(surface->depth, level) : surface->layers);
   if (!d->fast_clear && b->mask == 0) return true;
   if (d->resolves) {
     if (read_once(w, surface, z, level)) surface_resolved(w, surface, z, level);

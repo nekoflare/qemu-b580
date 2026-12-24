@@ -401,8 +401,8 @@ bool fast_test(struct worker *w, const struct draw *d, const struct prim *p, con
   const bool has_depth = d->depth.there && (d->depth.test || d->depth.write), has_stencil = d->stencil.test;
   if (d->bounds || w->reach.faulted) return false;
   struct view depth, stencil;
-  if (has_depth && (p->layer >= d->depth.layers || !view_of(&depth, ds, ds->first_layer + p->layer, ds->first_level))) return false;
-  if (has_stencil && (p->layer >= d->stencil.layers || !view_of(&stencil, ss, ss->first_layer + p->layer, ss->first_level))) return false;
+  if (has_depth && !view_of(&depth, ds, ds->first_layer + layer_of(p, d->depth.layers), ds->first_level)) return false;
+  if (has_stencil && !view_of(&stencil, ss, ss->first_layer + layer_of(p, d->stencil.layers), ss->first_level)) return false;
   // (Pixels that are beyond the edge of these pass.)
   u32 wide = ONES, high = ONES;
   if (has_depth) wide = minified(ds->width, ds->first_level), high = minified(ds->height, ds->first_level);
@@ -638,11 +638,11 @@ bool fast_test_all(struct worker *w, struct draw *d, const struct prim *p, struc
   struct view depth, stencil;
   // (Pixels that are beyond the edge of these pass.)
   const u32 x1 = (u32)c->x + c->x1, y1 = (u32)c->y + c->end;
-  if (has_depth && (p->layer >= d->depth.layers || x1 > minified(ds->width, ds->first_level) || y1 > minified(ds->height, ds->first_level) ||
-                    !view_of(&depth, ds, ds->first_layer + p->layer, ds->first_level)))
+  if (has_depth && (x1 > minified(ds->width, ds->first_level) || y1 > minified(ds->height, ds->first_level) ||
+                    !view_of(&depth, ds, ds->first_layer + layer_of(p, d->depth.layers), ds->first_level)))
     return false;
-  if (has_stencil && (p->layer >= d->stencil.layers || x1 > minified(ss->width, ss->first_level) || y1 > minified(ss->height, ss->first_level) ||
-                      !view_of(&stencil, ss, ss->first_layer + p->layer, ss->first_level)))
+  if (has_stencil && (x1 > minified(ss->width, ss->first_level) || y1 > minified(ss->height, ss->first_level) ||
+                      !view_of(&stencil, ss, ss->first_layer + layer_of(p, d->stencil.layers), ss->first_level)))
     return false;
   const u32 number = has_depth ? ds->format->number : 0;
   const struct stencil *const side = &d->stencil.side[p->back];

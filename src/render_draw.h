@@ -40,6 +40,8 @@ struct prim {
     i64 a, b, c;
   } edge[EDGES];
 };
+/** The layer it's for of a buffer that has so many: the first, if there's none of its number (PRM, "Bounds Checking" of render targets). */
+static inline u32 layer_of(const struct prim *p, u32 layers) { return p->layer < layers ? p->layer : 0; }
 /** Which of the primitives that are ready each tile of the screen may have something of: a bit each, in their order. */
 struct bins {
   /** Tiles from there on, so many across; they're 1 << `size` pixels wide and high: 32, or 16 if there are few. */

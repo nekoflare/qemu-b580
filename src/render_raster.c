@@ -244,8 +244,9 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
   p->back = false;
   p->setup = d->batch.setup[slot];
   p->id = d->batch.one[which].id;
-  p->layer = on(d->clip, CLIP_ForceZeroRTAIndexEnable) ? 0 : v[provoking][HEADER_LAYER] & 0x7ff;
-  p->viewport = v[provoking][HEADER_VIEWPORT];
+  // (By the first vertex, whichever has what's flat: PRM, "VPIndex/RTAIndex Selection".)
+  p->layer = on(d->clip, CLIP_ForceZeroRTAIndexEnable) ? 0 : v[0][HEADER_LAYER] & 0x7ff;
+  p->viewport = v[0][HEADER_VIEWPORT];
   if (p->viewport > get(d->clip, CLIP_MaximumVPIndex)) p->viewport = 0;
   const float *vp = d->viewports[p->viewport];
   p->z_low = d->depths[p->viewport][0];
