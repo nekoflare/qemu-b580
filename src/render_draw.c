@@ -87,8 +87,9 @@ static bool vertex_state(struct worker *w, struct draw *d) {
   const u32 read = d->shades_vertices ? (u32)get(vs, VS_VertexURBEntryReadLength) * 8 : 0;
   if (d->shades_vertices) {
     const u32 skipped = (u32)get(vs, VS_VertexURBEntryReadOffset) * 8;
-    if (skipped > 0) {
-      d->inputs_n = skipped < d->inputs_n ? d->inputs_n - skipped : 0;
+    if (skipped >= d->inputs_n) d->inputs_n = 0;
+    else if (skipped > 0) {
+      d->inputs_n -= skipped;
       memmove(d->inputs, d->inputs + skipped, d->inputs_n);
     }
     if (d->inputs_n > read)

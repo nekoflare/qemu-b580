@@ -50,6 +50,8 @@ struct eu {
   u32 many;
   struct block *blocks;
   size_t kept;
+  /** Those that were thrown away while a thread runs, which may be in the middle of one: they go before the next runs. */
+  struct block *old;
   /** Counted up whenever all steps are thrown away. */
   u64 thrown;
   struct board *board;
@@ -105,10 +107,18 @@ void *eu_keep(size_t n) {
   b->used += n;
   return p;
 }
+static void free_old(struct eu *e) {
+  for (struct block *b = e->old, *more; b != NULL; b = more) {
+    more = b->more;
+    free(b);
+  }
+  e->old = NULL;
+}
 static void throw_away(struct eu *e) {
   for (struct block *b = e->blocks, *more; b != NULL; b = more) {
     more = b->more;
-    free(b);
+    b->more = e->old;
+    e->old = b;
   }
   for (u32 n = 0; n < BUCKETS; n++) {
     for (struct code_page *p = e->pages[n], *more; p != NULL; p = more) {
@@ -766,7 +776,7 @@ static struct step *hurry(struct run *r, struct step *s, u64 end) {
 enum ran eu_run(struct card *c, struct thread *t, u64 most) {
   if (t->ended) return ENDED;
   if (t->job == NULL) bug("a thread without a job");
-  own();
+  free_old(own());
   eu_memory_forget();
   struct run r = {.c = c, .t = t};
   struct step *s;
