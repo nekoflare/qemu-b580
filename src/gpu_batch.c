@@ -10,7 +10,7 @@
 // again, in a loop, or was in want of something, goes through the chain again.
 //
 // What threads leave lies in the GPU's memory. In the end what the CPU wants
-// of it is put together where that has it (src/gpu/pack.comp): of threads at
+// of it is put together there (src/gpu/pack.comp) and copied: of threads at
 // their message to the render target, that's a few registers of dozens. Only
 // if some stopped elsewhere all is copied, by a submission of its own.
 //
@@ -42,12 +42,23 @@ static const u32 PACK[] = {
 };
 struct gpu_pipeline *gpu_pack_new(struct gpu_device *d) { return gpu_pipeline_new(d, PACK, COUNT(PACK), 0, NULL, 0); }
 struct packing {
-  u64 hows, lefts, registers, to_hows, to_lefts, to_registers;
+  u64 starts, hows, lefts, registers, briefs, wanted;
   u32 threads, kept, packed, ip[2], many[2];
   u8 places[2][32];
 };
 
 static u64 aligned(u64 n) { return (n + 63) & ~63ull; }
+/**
+ * What copies begin and end at multiples of. Measured on an Arc B580 by Mesa: 6 GB/s then, and 0.95 with two thirds of all other sizes (4 MiB
+ * and 64 bytes, for one).
+ */
+enum { EVEN = 65536 };
+static u64 evenly(u64 n) { return (n + EVEN - 1) & ~(u64)(EVEN - 1); }
+/** Copies a part of `middle` to the same place in `far`, and what's beside it. */
+static void take(struct gpu *g, u64 at, u64 bytes) {
+  const u64 from = at & ~(u64)(EVEN - 1);
+  if (bytes != 0) gpu_copy(g->d, &g->middle, from, &g->far, from, evenly(at + bytes) - from);
+}
 /** What the buffers have to have, with where everything is in them, if b isn't NULL. */
 static void sizes(const struct gpu *g, const struct gpu_program *p, struct gpu_batch *b, u32 threads, u64 *near, u64 *far) {
   const struct gpu_ask *const a = &p->ask;
@@ -68,11 +79,16 @@ static void sizes(const struct gpu *g, const struct gpu_program *p, struct gpu_b
     }
     n += (u64)v->count * GRF_BYTES * (v->per == GPU_THREAD ? threads : v->per == GPU_PLACE ? group : 1);
   }
+  // What the CPU gets of all batches, and then what only some want. (Both buffers have the same places.)
   if (b != NULL) {
     push->hows = g->middle.at + f;
     b->hows = (const u32 *)(void *)(far_map + f);
   }
   f = aligned(f + threads * 4ull);
+  if (b != NULL) b->briefs = (const struct gpu_brief *)(void *)(far_map + f);
+  f = aligned(f + threads * sizeof(struct gpu_brief));
+  if (b != NULL) b->wanted = far_map + f;
+  f += (u64)threads * p->packed * GRF_BYTES;
   if (b != NULL) {
     push->lefts = g->middle.at + f;
     b->lefts = (const struct gpu_left *)(void *)(far_map + f);
@@ -82,16 +98,15 @@ static void sizes(const struct gpu *g, const struct gpu_program *p, struct gpu_b
     push->registers = g->middle.at + f;
     b->registers = far_map + f;
   }
-  f += (u64)threads * p->kept * GRF_BYTES;
-  if (b != NULL) b->wanted = far_map + f;
-  f += (u64)threads * p->packed * GRF_BYTES;
+  // (It's written there by shaders: no copy may come over it.)
+  f = evenly(f + (u64)threads * p->kept * GRF_BYTES);
   if (b != NULL) {
     push->slm = g->far.at + f;
     b->slm = far_map + f;
   }
   if (a->slm != 0) f += (u64)(threads / group) * a->slm;
   *near = n;
-  *far = f;
+  *far = evenly(f);
 }
 static bool room(struct gpu *g, struct gpu_buffer *b, u64 size, enum gpu_home home) {
   if (b->size >= size) return true;
@@ -144,7 +159,7 @@ static struct progress look(struct gpu *g, const struct gpu_batch *b, struct wor
     now.all += how != GPU_LOST;
     if (how != GPU_AGAIN && how != GPU_STOPPED) continue;
     now.again += how == GPU_AGAIN;
-    const struct gpu_left *const l = &b->lefts[n];
+    const struct gpu_brief *const l = &b->briefs[n];
     struct gpu_link *link = NULL;
     for (u32 i = 0; i < p->links_n && how == GPU_STOPPED && link == NULL; i++)
       if (p->links[i].sampling.ip == l->ip) link = &p->links[i];
@@ -211,12 +226,17 @@ static bool go(struct gpu *g, struct gpu_batch *b, struct worker *w, u32 groups,
       gpu_dispatch(g->d, p->pipeline, push, sizeof *push, groups - push->first < 65535 ? groups - push->first : 65535);
     for (u32 n = 0; n <= p->turns && p->links_n != 0; n++) chain(g, b, groups);
     const u8 *const map = g->far.map;
-    struct packing k = {push->hows, push->lefts, push->registers, g->far.at + (u64)((const u8 *)b->hows - map), g->far.at + (u64)((const u8 *)b->lefts - map),
-                        g->far.at + (u64)(b->wanted - map), b->threads, p->kept, p->packed, {p->finals[0].ip, p->finals[1].ip}, {p->finals[0].many, p->finals[1].many}, {{0}}};
+    struct packing k = {push->starts, push->hows, push->lefts, push->registers, g->middle.at + (u64)((const u8 *)b->briefs - map), g->middle.at + (u64)(b->wanted - map),
+                        b->threads, p->kept, p->packed, {p->finals[0].ip, p->finals[1].ip}, {p->finals[0].many, p->finals[1].many}, {{0}}};
     for (int n = 0; n < 2; n++) memcpy(k.places[n], p->finals[n].places, sizeof k.places[n]);
     gpu_in_turn(g->d);
     gpu_together(g->d);
     gpu_dispatch(g->d, g->pack, &k, sizeof k, (b->threads + 63) / 64);
+    gpu_in_turn(g->d);
+    gpu_together(g->d);
+    take(g, push->hows - g->middle.at, b->threads * 4ull);
+    take(g, k.briefs - g->middle.at, b->threads * sizeof(struct gpu_brief));
+    take(g, k.wanted - g->middle.at, (u64)b->threads * p->packed * GRF_BYTES);
     gpu_in_turn(g->d);
     gpu_table_after(g->table);
     good = gpu_wait(g->d, gpu_submit(g->d), ns);
@@ -234,21 +254,24 @@ static bool go(struct gpu *g, struct gpu_batch *b, struct worker *w, u32 groups,
 /** Which of the places that most threads come back from it's at; NULL: another. */
 static const struct gpu_final *final_of(const struct gpu_batch *b, u32 n) {
   const struct gpu_program *const p = b->program;
-  if (b->hows[n] != GPU_STOPPED) return NULL;
-  return b->lefts[n].ip == p->finals[0].ip ? &p->finals[0] : b->lefts[n].ip == p->finals[1].ip ? &p->finals[1] : NULL;
+  if (b->hows[n] != GPU_STOPPED || b->briefs[n].elsewhere != 0) return NULL;
+  return b->briefs[n].ip == p->finals[0].ip ? &p->finals[0] : b->briefs[n].ip == p->finals[1].ip ? &p->finals[1] : NULL;
 }
-/** All registers of all threads, if some are somewhere else. */
+/** All that threads left, if some are somewhere else. */
 static bool get_others(struct gpu *g, const struct gpu_batch *b) {
   const struct gpu_program *const p = b->program;
   u32 n = 0;
   while (n < b->threads && ((b->hows[n] != GPU_STOPPED && b->hows[n] != GPU_WAITS) || final_of(b, n) != NULL)) n++;
-  if (n == b->threads || p->kept == 0) return true;
+  if (n == b->threads) return true;
   u32 last = b->threads - 1;
   while ((b->hows[last] != GPU_STOPPED && b->hows[last] != GPU_WAITS) || final_of(b, last) != NULL) last--;
-  const u64 each = p->kept * (u64)GRF_BYTES, from = b->push.registers - g->middle.at + n * each;
+  const u64 each = p->kept * (u64)GRF_BYTES, many = last + 1 - n;
+  const u64 lefts = b->push.lefts - g->middle.at + n * sizeof(struct gpu_left), registers = b->push.registers - g->middle.at + n * each;
   u64 ns = 0;
   if (gpu_begin(g->d)) {
-    gpu_copy(g->d, &g->middle, from, &g->far, from, (last + 1 - n) * each);
+    gpu_together(g->d);
+    take(g, lefts, many * sizeof(struct gpu_left));
+    take(g, registers, many * each);
     if (gpu_wait(g->d, gpu_submit(g->d), &ns)) {
       g->ns += ns;
       return true;
@@ -317,7 +340,7 @@ bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
     ended += how == GPU_ENDED;
     if (how != GPU_STOPPED && how != GPU_WAITS) continue;
     stopped++;
-    longs += how == GPU_STOPPED && b->lefts[n].why == GPU_LONG;
+    longs += how == GPU_STOPPED && b->briefs[n].why == GPU_LONG;
   }
   g->ended += ended;
   g->stopped += stopped;
@@ -329,11 +352,21 @@ bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
 
 void gpu_batch_thread(const struct gpu_batch *b, u32 n, struct thread *t) {
   const struct gpu_program *const p = b->program;
-  const struct gpu_left *const l = &b->lefts[n];
   const struct gpu_final *const f = final_of(b, n);
+  if (f != NULL) {
+    const struct gpu_brief *const l = &b->briefs[n];
+    for (u32 i = 0; i < f->many; i++) memcpy(t->grf[f->grfs[i]], b->wanted + ((u64)n * p->packed + i) * GRF_BYTES, GRF_BYTES);
+    t->ip = l->ip;
+    t->left = l->left;
+    t->ran = t->notified = 0;
+    for (u32 i = 0; i < LANES; i++) t->at[i] = l->ip;
+    // (a0 isn't wanted there.)
+    eu_resume(t, l->flags, (const u32[8]){0});
+    return;
+  }
+  const struct gpu_left *const l = &b->lefts[n];
   const u8 *from = b->registers + (u64)n * p->kept * GRF_BYTES;
-  for (u32 i = 0; f != NULL && i < f->many; i++) memcpy(t->grf[f->grfs[i]], b->wanted + ((u64)n * p->packed + i) * GRF_BYTES, GRF_BYTES);
-  for (u32 i = 0; i < 4 && f == NULL; i++)
+  for (u32 i = 0; i < 4; i++)
     for (u64 m = p->made.kept[i]; m != 0; m &= m - 1, from += GRF_BYTES) memcpy(t->grf[i * 64 + (u32)__builtin_ctzll(m)], from, GRF_BYTES);
   t->ip = l->ip;
   t->left = l->left;

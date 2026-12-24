@@ -93,6 +93,13 @@ bool gpu_program_was(struct gpu *g, struct gpu_program *p, u32 threads, u64 ns);
 
 // -------------------------------------------------------------- gpu_batch.c
 
+/** Where a thread is that stopped: gpu_left's first words; which lanes are at `ip`, which have left a loop, and which are elsewhere (0, mostly); flags. */
+struct gpu_brief {
+  u32 ip, why;
+  u64 address;
+  u32 more, here, left, elsewhere, flags[4];
+};
+_Static_assert(sizeof(struct gpu_brief) == 48, "pack.comp counts on it");
 /**
  * Threads of one program that begin together. gpu_batch_new() says where to write what each begins with, which is only written, in order
  * (it's the GPU's memory); gpu_batch_run() has them done, and says how each ended.
@@ -106,10 +113,12 @@ struct gpu_batch {
   struct gpu_start *starts;
   u8 *given[GPU_GIVEN];
   const u32 *hows;
+  const struct gpu_brief *briefs;
+  /** Registers of those at one of the program's `finals`: in that place's order, `packed` for each thread. */
+  const u8 *wanted;
+  /** All that others left, if there are any. */
   const struct gpu_left *lefts;
   const u8 *registers, *slm;
-  /** Registers of those at one of the program's `finals`: in that place's order, `packed` for each thread. `registers` has those of others. */
-  const u8 *wanted;
   struct gpu_push push;
 };
 /** The pipeline that all batches have in the end. */
