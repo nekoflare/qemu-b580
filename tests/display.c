@@ -288,6 +288,60 @@ static void test_by_hand(void) {
   wires(0, 0), wires(1, 0), wires(1, 1);
 }
 
+/** Something passes before each access now and then, as with a guest that hasn't its turn. */
+static u64 pause_at_most;
+static u32 pauses_in_1000, chance = 1;
+static void maybe_wait(void) {
+  chance ^= chance << 13, chance ^= chance >> 17, chance ^= chance << 5;
+  if (chance % 1000 < pauses_in_1000) {
+    const u64 end = now_ns(c) + (chance >> 10) % pause_at_most;
+    while (now_ns(c) < end) {}
+  }
+  card_turn(c);
+}
+static u32 r32_late(u32 at) { return maybe_wait(), r32(at); }
+static void w32_late(u32 at, u32 v) { maybe_wait(), w32(at, v); }
+/** A message to TC3's PHY as Linux and TypeScriptOS send it (__intel_cx0_read_once, __intel_cx0_write_once): its answer, or -1. */
+static int phy(u32 kind, u32 at, u32 v) {
+  enum { M2P = 0x16f640, P2M = 0x16f648, TRIES = 100000 };
+  int left = TRIES;
+  while (r32_late(M2P) >> 31 && --left > 0) {}
+  w32_late(P2M, r32_late(P2M) | 1u << 31 | 1 << 15);
+  w32_late(M2P, 1u << 31 | kind << 27 | v << 16 | at);
+  u32 answer = 0;
+  if (kind == 1) while (r32_late(M2P) >> 31 && --left > 0) {}
+  else while (!((answer = r32_late(P2M)) >> 31) && --left > 0) {}
+  if (left <= 0 || answer >> 15 & 1 || (kind > 1 && FIELD(answer, 30, 27) != (kind == 3 ? 4u : 5u))) return -1;
+  w32_late(P2M, r32_late(P2M) | 1u << 31 | 1 << 15);
+  w32_late(M2P, 1 << 15);
+  while (r32_late(M2P) >> 15 & 1 && --left > 0) {}
+  w32_late(P2M, r32_late(P2M) | 1u << 31 | 1 << 15);
+  return FIELD(answer, 23, 16);
+}
+/** The PLL's words, read as a driver does at its start: the same, however long it takes between two accesses. */
+static void test_phy_late(void) {
+  static const u16 mpllb[11] = {0x409a, 0x7d20, 0xca06, 0xbe40, 0, 0, 0x2200, 1, 0x5800, 0, 1};
+  static const struct {
+    u64 most;
+    u32 in_1000, rounds;
+  } how[] = {{1, 0, 20}, {2 * US, 500, 20}, {20 * US, 300, 10}, {300 * US, 30, 5}, {3 * MS, 5, 5}};
+  for (u32 k = 0; k < COUNT(how); k++) {
+    pause_at_most = how[k].most;
+    pauses_in_1000 = how[k].in_1000;
+    for (u32 n = 0; n < how[k].rounds; n++) {
+      check(phy(3, 0xd00, 0) == 1, "the PHY's context isn't B, with pauses of %u us", (u32)(how[k].most / US));
+      for (u32 i = 0; i < 11; i++) {
+        const u32 at = 0xccb6 - i;
+        phy(1, 0xc07, at >> 8);
+        phy(2, 0xc06, at & 255);
+        const int high = phy(3, 0xc09, 0), low = phy(3, 0xc08, 0);
+        check(high >= 0 && low >= 0 && (high << 8 | low) == mpllb[i], "word %u of the PLL is %x %x, with pauses of %u us", i, high, low, (u32)(how[k].most / US));
+      }
+    }
+  }
+  check(!said("WRONG"), "a driver that's slow is called wrong");
+}
+
 static void test_dsb(void) {
   // Flips plane 1 back to the firmware's picture, at a vblank, and tells it.
   static const u32 list[] = {
@@ -545,6 +599,7 @@ int main(int n, char **args) {
   test_colors();
   test_ddc();
   test_by_hand();
+  test_phy_late();
   test_dsb();
   test_long_lists();
   test_mistakes();

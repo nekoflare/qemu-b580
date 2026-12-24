@@ -359,7 +359,9 @@ static void pipe_new(struct card *c, struct pipe *p) {
   dreg(c, 0x420b0 + (u32)p->i * 4, named("CHICKEN_PIPESL_1_%c", n), 0, ONES, 0);
 
   struct display *d = c->display;
-  d->of_pipe[p->i] = irqs_new(c, 0x44400 + (u32)p->i * 0x10, named("DE_PIPE_%c", n), 1u << (16 + p->i), pipe);
+  char name[] = "DE_PIPE_A";
+  name[8] = n;
+  d->of_pipe[p->i] = irqs_new(c, 0x44400 + (u32)p->i * 0x10, name, 1u << (16 + p->i), pipe);
 }
 
 void pipes_new(struct card *c) {

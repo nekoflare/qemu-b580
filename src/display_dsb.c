@@ -4,7 +4,7 @@
 // written, or waited for; and above it (31:24) what's to be done, and with
 // which register.
 #include "display.h"
-#include <stdlib.h>
+#include <stdio.h>
 
 enum { DSBS = 3, SLICE = 2048 };
 /** Registers, from 0x70b00 + pipe * 0x1000 + number * 0x100 on. */
@@ -201,8 +201,7 @@ void dsb_new(struct card *c, struct pipe *p) {
   for (int i = 0; i < DSBS; i++) {
     struct dsb *d = &all[p->i][i];
     *d = (struct dsb){.p = p, .i = i, .at = 0x70b00 + (u32)p->i * 0x1000 + (u32)i * 0x100};
-    const char *name = named("DSB %d%c", i, p->name);
-    for (u32 k = 0; k < sizeof d->name - 1 && name[k] != 0; k++) d->name[k] = name[k];
+    snprintf(d->name, sizeof d->name, "DSB %d%c", i, p->name);
     for (u32 k = 0; k < COUNT(plain); k++) dreg(c, d->at + plain[k].at, named("DSB_%s_%d%c", plain[k].name, i, p->name), 0, ONES, well);
     does(dreg(c, d->at + TAIL, named("DSB_TAIL_%d%c", i, p->name), 0, ONES, well), NULL, tail_write, d);
     does(dreg(c, d->at + CTRL, named("DSB_CTRL_%d%c", i, p->name), 0, ONES, well), ctrl_read, ctrl_write, d);
