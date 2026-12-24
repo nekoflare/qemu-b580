@@ -304,6 +304,8 @@ struct worker {
   struct context *x;
   struct pool *pool;
   int n;
+  /** How often the main loop had been out when it last looked. */
+  u32 stills;
   /** Memory, by the context's address space. */
   struct reach reach;
   struct thread *thread;
@@ -324,8 +326,10 @@ enum result pool_more(struct pool *p);
 bool pool_busy(struct pool *p);
 /** What's being worked on is given up. */
 void pool_stop(struct pool *p);
-/** For worker 0: has all of them do f, itself too, and waits for them. */
+/** For worker 0: has all of them do f that come, itself too, and waits until they're through. f shares the work out by itself. */
 void pool_all(struct worker *w, work_fn *f, void *arg);
+/** The same, for so many of them at the most. */
+void pool_some(struct worker *w, work_fn *f, void *arg, u32 most);
 int pool_workers(const struct pool *p);
 /** Everything's drawn the plain way, a pixel at a time (B580_DRAW=slow): what's right is what comes of that. */
 bool pool_slowly(const struct pool *p);
