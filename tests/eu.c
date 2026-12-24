@@ -505,6 +505,70 @@ static void shaders(struct card *c, const char *only) {
   if (only == NULL || strstr(s.name, only) != NULL) run_shader(c, &s);
 }
 
+/** What a unit was asked, and how the CPU reckons with floats then. */
+static struct {
+  struct message m;
+  u32 times, floats;
+} met;
+static bool note(struct card *c, struct thread *t, const struct message *m) {
+  met.m = *m;
+  met.times++;
+  met.floats = eu_enter(CR_KEEP_F, false);
+  eu_leave(met.floats);
+  return m->descriptor % 5 != 0;
+}
+/** Messages to other units than memory: the unit is asked the same by eu_send() and by what's quicker, and floats are as they were afterwards. */
+static void messages(struct card *c, u32 many) {
+  static struct thread t;
+  static const struct job job = {.who = "rcs0", .space = {.root = 1}};
+  static const u8 WIDTHS[] = {1, 8, 16, 32};
+  u32 quick = 0;
+  for (u32 n = 0; n < many; n++) {
+    struct step s = {0};
+    struct inst *const i = &s.i;
+    i->op = OP_SEND, i->form = FORM_SEND, i->bytes = 16, i->sources = 2;
+    i->function = (u8)(any(20) == 0 ? any(16) : any(3) ? TO_SAMPLER : any(2) ? TO_RENDER : TO_INTERPOLATOR);
+    if (i->function == TO_UGM || i->function == TO_SLM || i->function == TO_TGM || i->function == TO_URB) continue;
+    i->lanes = WIDTHS[any(4)];
+    i->first = (u8)(any(3) ? 0 : any(32 / i->lanes) * i->lanes);
+    i->ends = any(4) == 0;
+    i->bindless = any(2);
+    i->extra = any(2) ? bits32() : 0;
+    i->descriptor = (bits32() & 0xfffff) | (any(3) ? any(9) : any(32)) << 20 | any(any(3) ? 9 : 16) << 25;
+    i->second_length = (u8)(any(2) ? 0 : any(16));
+    i->extended = bits32() & ~(31u << 6);
+    i->src[0].file = any(50) ? GRF : ARF, i->src[0].nr = (u8)any(256);
+    i->src[1].file = i->second_length != 0 && any(50) ? GRF : ARF, i->src[1].nr = (u8)any(any(3) ? 100 : 256);
+    i->dst.file = any(5) ? GRF : ARF, i->dst.nr = (u8)any(any(3) ? 100 : 256);
+    i->descriptor_in_a0 = any(30) == 0, i->extended_in_a0 = any(30) == 0, i->extended_from = (u8)(any(8) * 4);
+    for (u32 k = 0; k < 8; k++) ((u32 *)(void *)(t.arf + ADDRESS))[k] = bits32();
+    t.job = &job, t.kind = "shader", t.grfs = any(2) ? 128 : 256;
+    t.sampler = any(20) ? note : NULL, t.pixel = any(20) ? note : NULL, t.gateway = t.rays = note;
+    const u32 mask = any(4) ? i->lanes == 32 ? ONES : BIT(i->lanes) - 1 : bits32() & (i->lanes == 32 ? ONES : BIT(i->lanes) - 1);
+
+    s.send = eu_send;
+    eu_unit_ready(&s, t.grfs);
+    if (s.send == eu_send) continue;
+    quick++;
+    const u32 cr0 = any(3) ? 0 : any(4) << CR_ROUND | (any(2) ? CR_KEEP_F : 0), was = eu_enter(cr0, false);
+    memset(&met, 0, sizeof met);
+    const bool good = eu_send(c, &t, &s, mask);
+    const struct message slow = met.m;
+    const u32 times = met.times, floats = met.floats;
+    memset(&met, 0, sizeof met);
+    const bool now = s.send(c, &t, &s, mask);
+    const u32 after = eu_enter(cr0, false), right = eu_enter(cr0, false);
+    eu_leave(was);
+    const struct message *const m = &met.m;
+    check(now == good && met.times == times && (met.floats & ~63u) == (floats & ~63u) && (after & ~63u) == (right & ~63u) && m->sfid == slow.sfid &&
+              m->descriptor == slow.descriptor && m->extended == slow.extended && m->bindless == slow.bindless && m->extra == slow.extra &&
+              m->width == slow.width && m->first == slow.first && m->lanes == slow.lanes && m->ends == slow.ends && m->from[0] == slow.from[0] &&
+              m->from[1] == slow.from[1] && m->from_grfs[0] == slow.from_grfs[0] && m->from_grfs[1] == slow.from_grfs[1] && m->to == slow.to &&
+              m->to_grfs == slow.to_grfs,
+          "a message to unit %u, descriptor %08x, is told otherwise the quick way", i->function, i->descriptor);
+  }
+  check(quick >= many / 3, "only %u of %u messages to units went the quick way", quick, many);
+}
 int main(int n, char **args) {
   static struct card card;
   eu_new(&card);
@@ -520,6 +584,7 @@ int main(int n, char **args) {
     shaders(&card, NULL);
     functions();
     both_ways(many);
+    messages(&card, many);
     wild(&card, many / 10);
   }
   printf("eu: %d checks, %d failed\n", checks, failures);

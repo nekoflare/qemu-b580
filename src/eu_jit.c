@@ -801,7 +801,7 @@ bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct la
     g->waits[n] = g->gone[n] = 0;
     rest &= ~here;
   }
-  for (u32 m = w->active; m != 0; m &= m - 1) t->at[__builtin_ctz(m)] = t->ip;
+  // (Where those are who run is for whoever goes on to say.)
   return true;
 }
 

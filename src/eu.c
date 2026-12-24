@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __SSE2__
+#include <immintrin.h>
+#endif
 
 enum {
   SLOTS = PAGE / 8,
@@ -252,6 +255,7 @@ static struct step *make_step(struct card *c, struct thread *t, struct code_page
     }
   if (i->form == FORM_SEND) {
     s->send = eu_send;
+    eu_unit_ready(s, t->grfs);
     eu_memory_ready(s, t->grfs);
   }
   p->steps[slot] = s;
@@ -378,18 +382,33 @@ static void begin(struct thread *t) {
   mark(t, ARF0 + MASK, ARF_END - MASK);
   for (u32 n = 0; n < LANES; n++) t->at[n] = t->ip;
 }
+typedef u32 four __attribute__((vector_size(16), aligned(4), may_alias));
+/** Lanes whose place is there. */
+static u32 lanes_at(const struct thread *t, u32 ip) {
+  u32 all = 0;
+  for (u32 n = 0; n < LANES; n += 4) {
+    const four here = (four)(*(const four *)(const void *)&t->at[n] == (four){0} + ip) & (four){1, 2, 4, 8};
+    all |= (here[0] | here[1] | here[2] | here[3]) << n;
+  }
+  return all;
+}
+/** Lanes in mask are at a place. */
+static void set_places(struct thread *t, u32 mask, u32 ip) {
+  for (u32 n = 0; n < LANES; n += 4) {
+    const four one = {1, 2, 4, 8}, those = (four)(((four){0} + (mask >> n) & one) == one);
+    four *const at = (four *)(void *)&t->at[n];
+    *at = (*at & ~those) | (ip & those);
+  }
+}
 static void sort_lanes(struct run *r) {
   struct thread *const t = r->t;
   const u32 all = r->active | r->waiting;
-  r->active = r->waiting = 0;
+  r->active = lanes_at(t, t->ip) & all & ~r->left;
+  r->waiting = all & ~r->active;
   r->wake = ONES;
-  for (u32 m = all; m != 0; m &= m - 1) {
-    const u32 n = (u32)__builtin_ctz(m);
-    if (t->at[n] == t->ip && !(r->left >> n & 1)) r->active |= BIT(n);
-    else {
-      r->waiting |= BIT(n);
-      if (t->at[n] >= t->ip && t->at[n] < r->wake) r->wake = t->at[n];
-    }
+  for (u32 m = r->waiting; m != 0; m &= m - 1) {
+    const u32 at = t->at[__builtin_ctz(m)];
+    if (at >= t->ip && at < r->wake) r->wake = at;
   }
 }
 
@@ -688,6 +707,46 @@ bool eu_send(struct card *c, struct thread *t, struct step *s, u32 mask) {
   return good;
 }
 
+/** The same of one to a unit that isn't memory, whose descriptors and registers were looked at when it was read. */
+static bool send_to_unit(struct card *c, struct thread *t, struct step *s, u32 mask) {
+  unit_fn *const unit = *(unit_fn **)(void *)((u8 *)t + s->unit);
+  if (unit == NULL) return eu_send(c, t, s, mask);
+  const struct inst *const i = &s->i;
+  struct message m = *s->message;
+  m.lanes = mask;
+  m.from[0] = t->grf[i->src[0].nr];
+  m.from[1] = m.from_grfs[1] != 0 ? t->grf[i->src[1].nr] : NULL;
+  m.to = m.to_grfs != 0 ? t->grf[i->dst.nr] : NULL;
+#ifdef __SSE2__
+  const u32 was = _mm_getcsr() & ~63u;
+  if (was != 0x1f80) _mm_setcsr(0x1f80);
+  const bool good = unit(c, t, &m);
+  _mm_setcsr(was);
+  return good;
+#else
+  return unit(c, t, &m);
+#endif
+}
+void eu_unit_ready(struct step *s, u32 grfs) {
+  const struct inst *const i = &s->i;
+  const struct operand *const a = &i->src[0], *const b = &i->src[1], *const d = &i->dst;
+  const u32 many = i->descriptor >> 25 & 15, back = i->descriptor >> 20 & 31, more = i->second_length;
+  if (i->descriptor_in_a0 || i->extended_in_a0 || many == 0 || a->file != GRF || a->nr + many > grfs || (more != 0 && (b->file != GRF || b->nr + more > grfs)) ||
+      (back != 0 && d->file == GRF && d->nr + back > grfs))
+    return;
+  switch (i->function) {
+  case TO_SAMPLER: s->unit = offsetof(struct thread, sampler); break;
+  case TO_RENDER:
+  case TO_INTERPOLATOR: s->unit = offsetof(struct thread, pixel); break;
+  default: return;
+  }
+  struct message *const m = eu_keep(sizeof *m);
+  *m = (struct message){.sfid = i->function, .descriptor = i->descriptor, .extended = i->extended, .bindless = i->bindless, .extra = i->extra,
+                        .width = i->lanes, .first = i->first, .ends = i->ends, .from_grfs = {many, more}, .to_grfs = d->file == GRF ? back : 0};
+  s->message = m;
+  s->send = send_to_unit;
+}
+
 // ------------------------------------------------------------------ running
 
 /** One that isn't arithmetic, or of registers that change by themselves. What comes of it: RUNS, if it goes on. */
@@ -805,10 +864,13 @@ static bool translated(struct run *r, struct step **s, u64 end, enum ran *ran, b
   r->active = w.active;
   r->waiting = w.waiting;
   r->left = w.left;
-  sort_lanes(r);
   r->before = NULL;
   *enough = w.spent;
-  if (*ran == RUNS && !w.spent) *s = step_at(r->c, t, t->ip);
+  if (*ran != RUNS || w.spent) return true;
+  // (eu_run() says at its end where those are who run; it's only to be known here if it goes on.)
+  set_places(t, r->active, t->ip);
+  sort_lanes(r);
+  *s = step_at(r->c, t, t->ip);
   return true;
 }
 /** So many instructions of its program were done one by one, by a thread that isn't looked at: once that's often it's translated. */
@@ -942,7 +1004,7 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most) {
   if (!r.close) done_slowly(c, t, t->ran + slowly - (end - most));
   eu_leave(r.floats);
   // Lanes that run are here; the others know where they are.
-  for (u32 m = r.active; m != 0; m &= m - 1) t->at[__builtin_ctz(m)] = t->ip;
+  set_places(t, r.active, t->ip);
   t->left = r.left;
   if (ran == ENDED) t->ended = true;
   return ran;
