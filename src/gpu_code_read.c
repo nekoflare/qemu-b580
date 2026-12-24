@@ -71,6 +71,14 @@ static void begins(struct places *p, u32 ip) {
 }
 /** It waits for others of its group. */
 bool gc_is_bar(const struct gc_step *s) { return s->stops == NULL && s->i.op == OP_SYNC && s->i.function == S_BAR; }
+const struct gc_step *gc_first_of_block(const struct gc *g, const struct gc_step *step) {
+  const u32 k = (u32)(step - g->steps);
+  for (u32 n = 0; n < g->blocks_n; n++) {
+    const struct gc_block *const b = &g->blocks[n];
+    if (k >= b->first && k < b->first + b->count) return g->steps + b->first;
+  }
+  return step;
+}
 /** It goes on with what lies behind it, here or on the CPU. */
 static bool stays(const struct gc_step *s) { return !s->lost_way && s->i.form != FORM_BRANCH && !(s->i.form == FORM_SEND && s->i.ends); }
 /** A jump whose ways are known. */

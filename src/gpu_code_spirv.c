@@ -296,6 +296,10 @@ u32 spv_mul(struct spirv *s, u32 a, u32 b) {
   }
   return two(s, OpIMul, a, b);
 }
+void spv_mul_whole(struct spirv *s, u32 a, u32 b, bool sign, u32 half[2]) {
+  const u32 type = spv_type(s, U32_), both = ONCE(s, OpTypeStruct, 0, type, type), r = MAKE(s, sign ? OpSMulExtended : OpUMulExtended, both, a, b);
+  for (u32 k = 0; k < 2; k++) half[k] = MAKE(s, OpCompositeExtract, type, r, k);
+}
 u32 spv_and(struct spirv *s, u32 a, u32 b) {
   u32 x, y;
   switch (ask(s, a, b, &x, &y)) {

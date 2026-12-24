@@ -11,7 +11,7 @@ enum spv_op {
   OpDecorate = 71, OpMemberDecorate, OpVectorShuffle = 79, OpCompositeConstruct, OpCompositeExtract,
   OpConvertFToU = 109, OpConvertFToS, OpConvertSToF, OpConvertUToF, OpUConvert, OpSConvert, OpFConvert, OpConvertUToPtr = 120,
   OpBitcast = 124, OpIAdd = 128, OpFAdd, OpISub, OpFSub, OpIMul, OpFMul, OpUDiv, OpSDiv, OpFDiv, OpUMod,
-  OpIsNan = 156, OpIsInf, OpLogicalEqual = 164, OpLogicalNotEqual, OpLogicalOr, OpLogicalAnd, OpLogicalNot, OpSelect,
+  OpUMulExtended = 151, OpSMulExtended, OpIsNan = 156, OpIsInf, OpLogicalEqual = 164, OpLogicalNotEqual, OpLogicalOr, OpLogicalAnd, OpLogicalNot, OpSelect,
   OpIEqual, OpINotEqual, OpUGreaterThan, OpSGreaterThan, OpUGreaterThanEqual, OpSGreaterThanEqual, OpULessThan, OpSLessThan,
   OpULessThanEqual, OpSLessThanEqual, OpFOrdEqual, OpFUnordNotEqual = 183, OpFOrdLessThan, OpFOrdGreaterThan = 186,
   OpFOrdLessThanEqual = 188, OpFOrdGreaterThanEqual = 190,
@@ -118,6 +118,8 @@ u32 spv_not(struct spirv *s, u32 a);
 u32 spv_shl(struct spirv *s, u32 a, u32 b);
 u32 spv_shr(struct spirv *s, u32 a, u32 b);
 u32 spv_sar(struct spirv *s, u32 a, u32 b);
+/** All 64 bits of a product, in two halves; sign: of numbers with one. */
+void spv_mul_whole(struct spirv *s, u32 a, u32 b, bool sign, u32 half[2]);
 /** Of any two u32, by one of OpIEqual to OpSLessThanEqual. */
 u32 spv_compare(struct spirv *s, u32 op, u32 a, u32 b);
 u32 spv_both(struct spirv *s, u32 a, u32 b);

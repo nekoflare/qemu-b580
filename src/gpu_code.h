@@ -56,6 +56,8 @@ struct gc_block {
   bool left;
   u32 cr0;
   bool lost, seen;
+  /** A thread that begins where it's to begin may come here (and not only on the CPU). */
+  bool reached;
   /** Which blocks lanes may wait at when it begins: a bit each; and then those who left a loop, by the block of its end. */
   u64 *waits;
   /** Each byte of registers, as it's wanted when it begins: 0: nobody reads it; 1 to 32: only that lane does, for itself; EACH: of flags,
@@ -114,8 +116,10 @@ struct gc {
   u32 dispatch, vector, number;
   /** The push constants, and which thread it is: of all, of its group; which group. */
   u32 push, thread, place, group;
-  /** Which invocation of its workgroup. */
-  u32 nth;
+  /** Which invocation of its workgroup; and the thread's number, or the last one's if there's no such thread: what's read by it is there. */
+  u32 nth, known_thread;
+  /** 0, or a u64 that's 0, but so that nobody can tell it's the same for all invocations: where the device is llvmpipe (gpu_can's `cpu`). */
+  u32 apart;
   /** Where the innermost loop is left for; loops, each from its first block to its last, no two of which lie half over each other. */
   u32 leaving;
   struct gc_loop {
@@ -124,9 +128,12 @@ struct gc {
   u32 loops_n;
   /** gpu_code_mem.c's: the function that finds a page, and what it found last, for reading and for writing; buffers it has to do with, by
    *  what names them; arrays that lanes' addresses and numbers are in while a loop goes through them; shared memory. */
-  u32 where, seen_page[2], seen_far[2], missing;
+  u32 where, seen_page[2], seen_far[2], seen_size, missing;
   struct gc_buffer {
-    u32 name, state, base, size;
+    /** Whether it's a slot's, or a state's; which one, if that's known; variables: which it was last, if not; what's wrong; where, how large. */
+    u32 how, which;
+    bool known;
+    u32 last, bad, base, size;
   } buffers[32];
   u32 buffers_n, at_long, at_short, there, numbers, slm;
   /** Registers that come back of whoever stops. */
@@ -193,6 +200,8 @@ void gl_leave(struct gc *g, const u8 *live);
 /** false: failed. */
 bool gc_read(struct gc *g);
 bool gc_is_bar(const struct gc_step *s);
+/** The first step of the block it's in. */
+const struct gc_step *gc_first_of_block(const struct gc *g, const struct gc_step *step);
 void gc_forget(struct gc *g);
 /** What's still wanted right before step k of a block, for those who run and those who wait: GC_BYTES of them, nobody's but 0. */
 void gc_wanted(struct gc *g, const struct gc_block *b, u32 k, u8 *live);
@@ -217,6 +226,8 @@ bool gc_alu_floats(const struct inst *i);
 
 // ----------------------------------------------------------- gpu_code_mem.c
 
+/** A thread begins: looks for the buffers its program has. */
+void gc_buffers(struct gc *g);
 const char *gc_send_cannot(const struct gc *g, const struct inst *i);
 void gc_send(struct gc *g, const struct gc_step *s, const struct gc_block *b, u32 k);
 /** A pointer to a word of shared memory. */

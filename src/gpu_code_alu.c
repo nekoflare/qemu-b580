@@ -29,6 +29,8 @@ struct making {
   struct gc *g;
   struct spirv *s;
   const struct inst *i;
+  /** Which of the program's it is; NULL: it's only tried. */
+  const struct gc_step *step;
   u32 cr0;
   /** Denormals become 0 by what's written here: of floats, halves, doubles. */
   bool flush, flush_half, flush_twice;
@@ -312,11 +314,20 @@ static struct val sum(struct making *m, struct val *a, struct val *b) {
   if (bits < 64) return integer64(all, S64, bits);
   return integer64(all, 0, 64);
 }
+/** 64 bits of a product: of two numbers of 32 each the device has it at once. */
+static u32 long_product(struct making *m, struct val *a, struct val *b) {
+  struct spirv *const s = m->s;
+  const u32 both = a->fits & b->fits & (S32 | U32);
+  if (both == 0) return wide2(m, OpIMul, wide(m, a), wide(m, b));
+  u32 half[2];
+  spv_mul_whole(s, low(m, a), low(m, b), !(both & U32), half);
+  return MAKE(s, OpBitcast, T(U64_), MAKE(s, OpCompositeConstruct, T(V2_), half[0], half[1]));
+}
 static struct val product(struct making *m, struct val *a, struct val *b) {
   const u32 bits = a->bits + b->bits;
   if (!m->exact && type_size(m->i->dst.type) < 8) return integer(spv_mul(m->s, low(m, a), low(m, b)), 0, bits > 64 ? 64 : bits);
   if (bits <= 31) return integer(spv_mul(m->s, low(m, a), low(m, b)), S32 | S64, bits);
-  const u32 all = wide2(m, OpIMul, wide(m, a), wide(m, b));
+  const u32 all = long_product(m, a, b);
   return integer64(all, bits < 64 ? S64 : 0, bits > 64 ? 64 : bits);
 }
 
@@ -614,6 +625,64 @@ static void accumulate(struct making *m, u32 at, u32 low_part, u32 high, u32 run
   gc_put(m->g, (i32)high_part(at), 4, high, runs);
 }
 
+static bool same_operand(const struct operand *a, const struct operand *b) {
+  return a->file == b->file && a->type == b->type && a->negate == b->negate && a->abs == b->abs && !a->indirect && !b->indirect &&
+         (a->file == IMM ? (u32)a->imm == (u32)b->imm : a->nr == b->nr && a->sub == b->sub && a->vstride == b->vstride && a->width == b->width && a->hstride == b->hstride);
+}
+/** What a step writes, by bytes, if that's known at a glance: no more than registers' and accumulators'. */
+static bool writes_to(const struct making *m, const struct gc_step *step, u16 *at, u32 *many) {
+  const struct inst *const i = &step->i;
+  *many = 0;
+  if (i->form == FORM_NOP) return true;
+  if (step->stops != NULL || i->form == FORM_SEND || i->form == FORM_BRANCH || i->form == FORM_DPAS || i->op == OP_SYNC || i->dst.indirect) return false;
+  if (i->op == OP_ADDC || i->op == OP_SUBB || i->op == OP_MACH || i->op == OP_MACL) return false;
+  *many = eu_bytes(m->g->who, i, &i->dst, false, ONES, at);
+  return true;
+}
+/**
+ * A mach or macl that's the second half of a multiplication of 32 bits: a mul put the product by the second factor's lower half into the
+ * accumulator, and nobody has changed that since, nor the factors.
+ */
+static bool is_second(const struct making *m) {
+  const struct inst *const i = m->i;
+  const struct gc_step *const step = m->step;
+  if (step == NULL || i->predicate != P_NONE || type_size(i->src[0].type) != 4 || i->src[0].type != i->src[1].type || i->src[1].negate || i->src[1].abs || i->lanes > 32) return false;
+  i32 factor[2][LANES], acc[LANES];
+  for (u32 n = 0; n < i->lanes; n++) {
+    for (u32 k = 0; k < 2; k++) factor[k][n] = i->src[k].file == IMM ? -1 : eu_lane(m->g->who, i, &i->src[k], true, n);
+    acc[n] = (i32)(ARF0 + accumulator(i, n, 4));
+  }
+  // (Not beyond where its block begins: somebody may come there another way.)
+  const struct gc_step *const first = gc_first_of_block(m->g, step);
+  for (const struct gc_step *p = step; p > first && step - p < 12;) {
+    const struct inst *const x = &(--p)->i;
+    u16 at[256];
+    u32 many;
+    if (!writes_to(m, p, at, &many)) return false;
+    bool acc_too = false;
+    for (u32 k = 0; k < many; k++) {
+      for (u32 n = 0; n < i->lanes; n++) {
+        for (u32 f = 0; f < 2; f++)
+          if (factor[f][n] >= 0 && at[k] >= factor[f][n] && at[k] < factor[f][n] + 4) return false;
+        acc_too |= at[k] >= acc[n] && at[k] < acc[n] + 4;
+      }
+    }
+    if (!acc_too) continue;
+    if (x->op != OP_MUL || x->lanes != i->lanes || x->first != i->first || x->no_mask != i->no_mask || x->predicate != P_NONE || x->saturate || p->halves != step->halves) return false;
+    if (type_float(x->dst.type) || type_size(x->dst.type) != 4 || !same_operand(&x->src[0], &i->src[0])) return false;
+    for (u32 n = 0; n < i->lanes; n++)
+      if (eu_lane(m->g->who, x, &x->dst, false, n) != acc[n]) return false;
+    const struct operand *const o = &x->src[1];
+    if (same_operand(o, &i->src[1])) return o->file != IMM;
+    if (o->type != UW || o->negate || o->abs || o->indirect || o->file != i->src[1].file) return false;
+    if (o->file == IMM) return (o->imm & 0xffff) == (i->src[1].imm & 0xffff);
+    for (u32 n = 0; n < i->lanes; n++)
+      if (eu_lane(m->g->who, x, o, true, n) != factor[1][n]) return false;
+    return true;
+  }
+  return false;
+}
+
 static struct val math(struct making *m, struct val *a, struct val *b, bool doubles) {
   struct spirv *const s = m->s;
   const enum math f = m->i->function;
@@ -814,7 +883,7 @@ static struct val compute(struct making *m, struct val *x, u32 lane, u32 runs) {
       struct val was = {.type = halves ? HF : F, .is = SINGLE, .raw = raw};
       return of_single(fused(m, single(m, a), single(m, b), single(m, &was)));
     }
-    const u32 r = wide2(m, OpIAdd, accumulated(m, accumulator(i, lane, 4)), wide2(m, OpIMul, wide(m, a), wide(m, b)));
+    const u32 r = wide2(m, OpIAdd, accumulated(m, accumulator(i, lane, 4)), long_product(m, a, b));
     if (m->exact && (m->i->saturate || m->i->cond != C_NONE)) return integer64(cannot(m, "a limited mac of integers", U64_), S64, 64);
     return integer64(r, S64, 64);
   }
@@ -822,9 +891,16 @@ static struct val compute(struct making *m, struct val *x, u32 lane, u32 runs) {
   case OP_MACL: {
     const u32 at = accumulator(i, lane, 4), v = low(m, b);
     struct val upper = integer(type_signed(i->src[1].type) ? spv_sar(s, v, N(16)) : spv_shr(s, v, N(16)), S32 | S64, 17);
-    const u32 p = wide2(m, OpShiftLeftLogical, wide2(m, OpIMul, wide(m, a), wide(m, &upper)), N(16));
-    const u32 all = MAKE(s, OpBitcast, T(V2_), wide2(m, OpIAdd, accumulated(m, at), p));
-    const u32 below = MAKE(s, OpCompositeExtract, T(U32_), all, 0), above = MAKE(s, OpCompositeExtract, T(U32_), all, 1);
+    u32 below, above;
+    if (is_second(m)) {
+      // The accumulator has the product by the lower half: all of it is one multiplication.
+      u32 half[2];
+      spv_mul_whole(s, low(m, a), v, type_signed(i->src[0].type), half);
+      below = half[0], above = half[1];
+    } else {
+      const u32 p = wide2(m, OpShiftLeftLogical, long_product(m, a, &upper), N(16)), all = MAKE(s, OpBitcast, T(V2_), wide2(m, OpIAdd, accumulated(m, at), p));
+      below = MAKE(s, OpCompositeExtract, T(U32_), all, 0), above = MAKE(s, OpCompositeExtract, T(U32_), all, 1);
+    }
     accumulate(m, at, below, above, runs);
     return integer(i->op == OP_MACL ? below : above, type_signed(to) ? S32 | S64 : U32 | S64 | U64, 32);
   }
@@ -915,8 +991,8 @@ static struct done lane_done(struct making *m, u32 n, u32 runs, u32 chosen) {
   if (acc && size < 4 && !compares) d.high = type_signed(i->dst.type) ? spv_sar(s, narrowed(m, d.raw, size, true), N(31)) : N(0);
   return d;
 }
-/** All lanes from one to another, by whoever does them all: one after the other, and written once they're all known. */
-static void lanes_done(struct making *m, u32 from, u32 to) {
+/** All lanes from one to another, by whoever does them all: one after the other, and written once they're all known. runs: which do (0: it does). */
+static void lanes_done(struct making *m, u32 from, u32 to, const u32 *runs) {
   struct gc *const g = m->g;
   struct spirv *const s = m->s;
   const struct inst *const i = m->i;
@@ -925,10 +1001,9 @@ static void lanes_done(struct making *m, u32 from, u32 to) {
   const bool acc = is_acc(&i->dst) && !type_float(i->dst.type);
   const u32 size = type_size(i->dst.type), flag = (ARF0 + FLAGS) / 4 + (i->flag >> 1), shift = (i->flag & 1) * 16 + i->first;
   const u32 flags = i->op == OP_SEL && i->predicate != P_NONE ? gc_get(g, flag) : 0;
-  u32 runs[LANES], holding = N(0), mask = N(0);
+  u32 holding = N(0), mask = N(0);
   struct done d[LANES];
   for (u32 n = from; n < to; n++) {
-    runs[n] = gc_runs(g, i, n, i->op != OP_SEL);
     u32 chosen = 0;
     if (flags != 0) {
       chosen = spv_compare(s, OpINotEqual, spv_and(s, flags, N(shift + n < 32 ? BIT(shift + n) : 0)), N(0));
@@ -988,7 +1063,7 @@ bool gc_alu_floats(const struct inst *i) {
 static const char *make(struct gc *g, const struct gc_step *step, bool really) {
   const struct inst *const i = &step->i;
   const struct gpu_can *const can = g->a->can;
-  struct making made = {.g = g, .s = &g->s, .i = i, .cr0 = step->cr0}, *const m = &made;
+  struct making made = {.g = g, .s = &g->s, .i = i, .step = really ? step : NULL, .cr0 = step->cr0}, *const m = &made;
   if (i->dst.indirect) return "a destination by an address register isn't translated";
   if (i->dst.file == ARF && i->dst.nr >> 4 != A_NULL && i->dst.nr >> 4 != A_ACC && i->dst.nr >> 4 != A_FLAG && i->dst.nr >> 4 != A_ADDRESS)
     return "a special register is written to";
@@ -1026,10 +1101,13 @@ static const char *make(struct gc *g, const struct gc_step *step, bool really) {
   const u32 body = g->s.part[BODY].n, marks = g->s.part[MARKS].n;
   m->own = g->lane && gl_own(g, step);
   if (m->own) own_done(m, step);
-  else if (step->halves) {
-    lanes_done(m, 0, 16);
-    lanes_done(m, 16, 32);
-  } else lanes_done(m, 0, i->lanes);
+  else {
+    // (Who runs is known before anything's written: the first half may write the flag.)
+    u32 runs[LANES];
+    for (u32 n = 0; n < i->lanes; n++) runs[n] = gc_runs(g, i, n, i->op != OP_SEL);
+    lanes_done(m, 0, step->halves ? 16 : i->lanes, runs);
+    if (step->halves) lanes_done(m, 16, 32, runs);
+  }
   if (!really) {
     g->s.part[BODY].n = body;
     g->s.part[MARKS].n = marks;

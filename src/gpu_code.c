@@ -336,12 +336,26 @@ static u32 first_in(const struct set *x, u32 n) {
 }
 static bool is_empty(const struct set *x) { return first_in(x, 0) == GC_NONE; }
 
+static void find_reached(struct gc *g) {
+  g->blocks[g->from].reached = true;
+  for (bool more = true; more;) {
+    more = false;
+    for (u32 n = 0; n < g->blocks_n; n++) {
+      const struct gc_block *const b = &g->blocks[n];
+      struct gc_way ways[3];
+      // (Those who wait at a barrier go on behind it, by a way that ways_of() has nothing of.)
+      const u32 many = !b->reached || b->ends ? 0 : gc_ways(g, b, ways);
+      for (u32 k = 0; k < many; k++)
+        if (!g->blocks[ways[k].to].reached) g->blocks[ways[k].to].reached = more = true;
+    }
+  }
+}
 static bool find_loops(struct gc *g) {
   g->loops = calloc(3 * g->blocks_n + 1, sizeof *g->loops);
   if (g->loops == NULL) bug("no memory for a shader");
   for (u32 n = 0; n < g->blocks_n; n++) {
     struct gc_way ways[3];
-    const u32 many = ways_of(g, n, ways);
+    const u32 many = g->blocks[n].reached ? ways_of(g, n, ways) : 0;
     for (u32 k = 0; k < many; k++)
       if (ways[k].to <= n) g->loops[g->loops_n++] = (struct gc_loop){ways[k].to, n};
   }
@@ -384,7 +398,7 @@ static bool loop(struct gc *g, const struct gc_loop *l, struct set *at) {
   struct set back = {0};
   for (u32 n = l->from; n <= l->to; n++) {
     struct gc_way ways[3];
-    const u32 many = ways_of(g, n, ways);
+    const u32 many = g->blocks[n].reached ? ways_of(g, n, ways) : 0;
     for (u32 k = 0; k < many; k++)
       // (Those to a loop within this one are that one's.)
       if (ways[k].to <= n && ways[k].to >= l->from) put_in(&back, ways[k].to);
@@ -585,7 +599,7 @@ static void start(struct gc *g) {
   for (u32 n = 0; n < GPU_GIVEN; n++) {
     const struct gpu_given *const v = &g->a->given[n];
     if (v->count == 0) continue;
-    const u32 which = v->per == GPU_THREAD ? g->thread : v->per == GPU_PLACE ? g->place : N(0);
+    const u32 which = v->per == GPU_THREAD ? g->known_thread : v->per == GPU_PLACE ? g->place : N(0);
     const u32 from = beyond(g, gc_push(g, offsetof(struct gpu_push, given) + 8 * n, U64_), which, 64 * v->count);
     for (u32 r = v->first; r < v->first + v->count && r < g->a->grfs; r++) {
       done[r] = true;
@@ -601,8 +615,8 @@ static void go_on(struct gc *g) {
   static _Thread_local u8 live[GC_BYTES];
   const struct gc_block *const b = &g->blocks[g->from];
   gc_wanted(g, b, 0, live);
-  const u32 left = beyond(g, gc_push(g, offsetof(struct gpu_push, lefts), U64_), g->thread, sizeof(struct gpu_left));
-  const u32 registers = beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), g->thread, 64 * kept_of(g));
+  const u32 left = beyond(g, gc_push(g, offsetof(struct gpu_push, lefts), U64_), g->known_thread, sizeof(struct gpu_left));
+  const u32 registers = beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), g->known_thread, 64 * kept_of(g));
   u32 k = 0;
   // (An invocation that's a lane finds them by itself: gpu_code_lane.c.)
   for (u32 r = 0; r < g->a->grfs && !g->lane; r++) {
@@ -706,7 +720,7 @@ static void once(struct gc *g) {
   for (u32 n = 0; n < g->blocks_n; n++) {
     const struct gc_block *const b = &g->blocks[n];
     // (And behind each barrier.)
-    if (b->done > 0 && gc_is_bar(&g->steps[b->first + b->done - 1])) put_in(&at, b->next);
+    if (b->reached && b->done > 0 && gc_is_bar(&g->steps[b->first + b->done - 1])) put_in(&at, b->next);
   }
   if (within(g, 0, g->blocks_n, &at, GC_NONE)) {
     gc_fail(g, "its blocks don't come to an end");
@@ -843,10 +857,14 @@ static void find_place(struct gc *g) {
   g->thread = spv_add(s, spv_mul(s, g->group, N(threads)), g->place);
   // (There's one thread at least; nobody knows but we.)
   const u32 many = gc_push(g, offsetof(struct gpu_push, threads), U32_);
+  g->known_thread = spv_glsl2(s, U, GlUMin, g->thread, spv_sub(s, many, N(1)));
+  if (g->a->can->cpu) {
+    const u32 even = MAKE(s, OpUConvert, U, gc_push(g, offsetof(struct gpu_push, registers), U64_));
+    g->apart = MAKE(s, OpUConvert, T(U64_), spv_mul(s, spv_and(s, even, N(1)), g->nth));
+  }
   if (g->lane) {
     gl_begin(g, lane);
-    // What registers are at first is read for whoever there is; if there's no such thread, it's the last one's.
-    const u32 last = spv_sub(s, many, N(1)), thread = spv_glsl2(s, U, GlUMin, g->thread, last);
+    const u32 thread = g->known_thread;
     if (g->a->from != 0) gl_given(g, 0, beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), thread, 64 * kept_of(g)));
     for (u32 n = 0; n < GPU_GIVEN && g->a->from == 0; n++) {
       const struct gpu_given *const v = &g->a->given[n];
@@ -890,7 +908,8 @@ static bool make_form(const struct gpu_ask *a, struct gpu_made *m, bool keep_all
   g->dispatch = spv_local(s, U);
   g->vector = spv_local(s, U);
   g->number = spv_local(s, U);
-  if (gc_read(g)) {
+  bool good = gc_read(g);
+  if (good) {
     g->lane = lanes;
     if (lanes) gl_new(g);
     g->wait = calloc(2 * g->blocks_n, sizeof *g->wait);
@@ -907,18 +926,21 @@ static bool make_form(const struct gpu_ask *a, struct gpu_made *m, bool keep_all
           if (behind != GC_NONE && g->wait[behind] == 0) g->wait[behind] = spv_local_of(s, U, N(0));
         }
     }
+    find_reached(g);
     find_loops(g);
     find_place(g);
     if (lanes) gl_homes(g);
-
+    good = !g->failed;
+  }
+  if (good) {
     // Whoever isn't there has no lanes, and counts as through: others may wait for it.
     const u32 there = spv_if(s, spv_compare(s, OpULessThan, g->thread, gc_push(g, offsetof(struct gpu_push, threads), U32_)));
-    const u32 begins = spv_peek(s, T(V4_), beyond(g, gc_push(g, offsetof(struct gpu_push, starts), U64_), g->thread, sizeof(struct gpu_start)), 4);
+    const u32 begins = spv_peek(s, T(V4_), beyond(g, gc_push(g, offsetof(struct gpu_push, starts), U64_), g->known_thread, sizeof(struct gpu_start)), 4);
     u32 mine = MAKE(s, OpCompositeExtract, U, begins, 0);
     if (a->from != 0) {
       // Only those who stopped right there.
-      const u32 was = spv_peek(s, U, beyond(g, gc_push(g, offsetof(struct gpu_push, hows), U64_), g->thread, 4), 4);
-      const u32 ip = spv_peek(s, U, beyond(g, gc_push(g, offsetof(struct gpu_push, lefts), U64_), g->thread, sizeof(struct gpu_left)), 4);
+      const u32 was = spv_peek(s, U, beyond(g, gc_push(g, offsetof(struct gpu_push, hows), U64_), g->known_thread, 4), 4);
+      const u32 ip = spv_peek(s, U, beyond(g, gc_push(g, offsetof(struct gpu_push, lefts), U64_), g->known_thread, sizeof(struct gpu_left)), 4);
       mine = spv_select(s, U, spv_both(s, spv_compare(s, OpIEqual, was, N(GPU_STOPPED)), spv_compare(s, OpIEqual, ip, N(a->from))), mine, N(0));
     }
     spv_store(s, g->lanes, mine);
@@ -930,6 +952,7 @@ static bool make_form(const struct gpu_ask *a, struct gpu_made *m, bool keep_all
     spv_store(s, g->vector, spv_select(s, U, spv_compare(s, OpIEqual, vector, N(0)), mine, vector));
     spv_store(s, g->number, MAKE(s, OpCompositeExtract, U, begins, 3));
     spv_store(s, g->budget, gc_push(g, offsetof(struct gpu_push, budget), U32_));
+    gc_buffers(g);
     if (a->from != 0) go_on(g);
     else if (!lanes) start(g);
     if (lanes) gl_enter(g);
@@ -967,7 +990,7 @@ static bool make_form(const struct gpu_ask *a, struct gpu_made *m, bool keep_all
     memcpy(m->kept, g->kept, sizeof m->kept);
     if (!g->failed) m->words = spv_whole(s, main, &m->count);
   }
-  const bool good = !g->failed;
+  good = !g->failed;
   if (g->lane) gl_free(g);
   gc_forget(g);
   free(g->wait);
@@ -982,4 +1005,5 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, u32 how) {
   if (how & GC_LANES) return false;
   return make_form(a, m, how & GC_KEEP_ALL, false);
 }
-bool gpu_code(const struct gpu_ask *a, struct gpu_made *m) { return gc_make(a, m, 0); }
+/** GPU_THREADS=1: an invocation is always a thread, to see whether something's wrong with the other form. */
+bool gpu_code(const struct gpu_ask *a, struct gpu_made *m) { return gc_make(a, m, getenv("GPU_THREADS") != NULL ? GC_THREADS : 0); }
