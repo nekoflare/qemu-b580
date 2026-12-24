@@ -280,6 +280,18 @@ static u32 *from_guc(void) { return at32(rings + 0x2000); }
 static u32 *to_desc(void) { return at32(rings); }
 static u32 *from_desc(void) { return at32(rings + 0x800); }
 
+/** New rings, where they are told, and switched on. */
+static void give_rings(void) {
+  rings = take(0x22000);
+  const struct {
+    u32 key, words, value;
+  } config[] = {{0x903, 2, rings},          {0x902, 2, rings + 0x1000}, {0x904, 1, TO_WORDS * 4},
+                {0x906, 2, rings + 0x800},  {0x905, 2, rings + 0x2000}, {0x907, 1, FROM_WORDS * 4}};
+  for (u32 i = 0; i < COUNT(config); i++)
+    check(ask(0x508, config[i].key << 16 | config[i].words, config[i].value, 0) == 0xf0000001, "key %x isn't taken",
+          config[i].key);
+  check(ask(0x4509, 1, 0, 0) == 0xf0000000, "the rings aren't switched on");
+}
 static void registers(void) {
   // The hardware's table: its size, then into memory.
   check(ask(0x4100, 0, 0, 0) == 0xf0000240, "GET_HWCONFIG's size isn't 576 bytes");
@@ -294,17 +306,9 @@ static void registers(void) {
   check((ask(0x1234, 0, 0, 0) & 0xf000ffff) == 0xe0000030, "an unknown action isn't refused as one");
   says("refused as unknown");
 
-  rings = take(0x22000);
-  const struct {
-    u32 key, words, value;
-  } config[] = {{0x903, 2, rings},          {0x902, 2, rings + 0x1000}, {0x904, 1, TO_WORDS * 4},
-                {0x906, 2, rings + 0x800},  {0x905, 2, rings + 0x2000}, {0x907, 1, FROM_WORDS * 4}};
   check(ask(0x508, 0x904 << 16 | 2, 0, 0) >> 28 == 0xe, "a key of the wrong length isn't refused");
   says("it has 1");
-  for (u32 i = 0; i < COUNT(config); i++)
-    check(ask(0x508, config[i].key << 16 | config[i].words, config[i].value, 0) == 0xf0000001, "key %x isn't taken",
-          config[i].key);
-  check(ask(0x4509, 1, 0, 0) == 0xf0000000, "the rings aren't switched on");
+  give_rings();
   nothing_said();
 }
 
@@ -537,6 +541,29 @@ static void page_faults(void) {
   was_said("");
 }
 
+/** CLIENT_SOFT_RESET, by registers, as Linux gives up, and GuC goes on: an engine that hangs is reset, contexts are forgotten, and the rings. */
+static void soft_reset(void) {
+  u32 w[4];
+  struct context x = new_context(20), y = new_context(20);
+  const u32 loop = take(PAGE), out = take(PAGE);
+  at32(loop)[0] = 0x18800001, at32(loop)[1] = loop, at32(loop)[2] = 0;
+  check(REQUEST(0x4502, 1, 20, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 20 isn't registered");
+  PUSH(&x, 0x04000000, 0x18800001, loop, 0);
+  TELL(2, 0x1001, 20, 1);
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 20 && gets(BCS0, x.page, 20), "context 20 doesn't run");
+  // (By the ring it isn't known.)
+  check(REQUEST(0x5507) == 0xe0000030, "a soft reset is taken by the ring");
+  check(ask(0x5507, 0, 0, 0) == 0xf0000000, "the soft reset isn't done");
+  check(gets(BCS0, 0, 0), "bcs0 still has a context after it");
+  check(ask(0x4509, 1, 0, 0) == 0xe0000080, "its rings are still known");
+  give_rings();
+  check(REQUEST(0x4502, 1, 20, 3, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context 20 isn't registered again");
+  PUSH(&y, 0x10400002, out, 0, 20);
+  TELL(2, 0x1001, 20, 1);
+  check(becomes(out, 20), "context 20 doesn't run again");
+  was_said("");
+}
+
 /** Two contexts of the same priority on one engine, one of which never ends: they take turns, a time slice each. */
 static void time_slices(void) {
   u32 w[4];
@@ -719,6 +746,7 @@ int main(int argc, char **argv) {
     contexts();
     hangs();
     time_slices();
+    soft_reset();
     if (checks_failed == 0) printf("GuC's own code runs as it should\n");
     return checks_failed != 0;
   }

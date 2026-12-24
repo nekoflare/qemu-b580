@@ -707,6 +707,13 @@ static void fresh_bare(void) {
   for (u32 i = 0; i < 6; i++) if (asks(0x508, cf[i][0] << 16 | cf[i][1], cf[i][2], 0) != 0xf0000001) printf("key %x\n", cf[i][0]);
   if (asks(0x4509, 1, 0, 0) != 0xf0000000) printf("no rings\n");
 }
+/** The rings again, from their start. */
+static void rings_again(bool told) {
+  memset(at32(rings), 0, 0x1000);
+  const u32 cf[][3] = {{0x903, 2, rings}, {0x902, 2, rings + 0x1000}, {0x904, 1, TO_WORDS * 4}, {0x906, 2, rings + 0x800}, {0x905, 2, rings + 0x2000}, {0x907, 1, FROM_WORDS * 4}};
+  for (u32 i = 0; told && i < 6; i++) { const u32 a = asks(0x508, cf[i][0] << 16 | cf[i][1], cf[i][2], 0); if (a != 0xf0000001) printf("key %x: %x\n", cf[i][0], a); }
+  printf("  rings: %08x\n", asks(0x4509, 1, 0, 0));
+}
 static struct context many[64];
 static u32 out_at;
 static double at_ms(void) { return (double)now_ns(c) / 1e6; }
@@ -760,6 +767,8 @@ static void step(const char *w) {
   else if (sscanf(w, "go:%u", &a) == 1) TELL(2, 0x1000, a);
   else if (sscanf(w, "dereg:%u", &a) == 1) TELL(2, 0x4503, a);
   else if (sscanf(w, "say:%x:%x:%x:%x", &a, &b, &d, &e) >= 1) { const u32 m[4] = {a, b, d, e}; u32 n = 1; for (const char *p = w + 4; *p; p++) n += *p == ':'; tell(0, m, n); }
+  else if (sscanf(w, "rings:%u", &a) == 1) rings_again(a);
+  else if (sscanf(w, "mmio:%x:%x:%x:%x", &a, &b, &d, &e) >= 1) printf("  %9.3f by registers: %08x\n", at_ms(), asks(a, b, d, e));
   else if (sscanf(w, "t:%f", &ms) == 1) spend(ms);
   else if (sscanf(w, "line%u", &l) == 1) { xt_interrupt(K()->x, l, true); spend(0.3); xt_interrupt(K()->x, l, false); }
   else if (sscanf(w, "irq:%u:%x", &a, &b) == 2) { guc_irq_raise(&K()->irq, a, b); for (u32 k = 0; k < 2; k++) xt_interrupt(K()->x, 22 + k, K()->irq.set[k] != 0); }
