@@ -80,8 +80,9 @@ struct engine_state {
   u64 wait_at;
   u32 wait_is, wait_for;
 
-  /** How far a command is that takes several turns (a copy); 0: it's new. */
+  /** How far a command is that takes several turns (a copy); 0: it's new. Any (a draw) is midway once it has said MORE. */
   u64 progress;
+  bool midway;
 
   struct view reads_ring, reads_batch;
   struct done done[REMEMBERED];

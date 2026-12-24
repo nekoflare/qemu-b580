@@ -253,7 +253,7 @@ static enum result one_command(struct card *c, struct engine_state *e) {
     e->stale_from = e->stale_to = 0;
   }
   // (Not once more each time it looks again.)
-  if (e->progress == 0 && e->pause_ns == 0) remember(e, e->command_at, first);
+  if (!e->midway && e->pause_ns == 0) remember(e, e->command_at, first);
 
   // It goes on after it, unless it says otherwise.
   if (in_ring) {
@@ -288,6 +288,8 @@ static enum result one_command(struct card *c, struct engine_state *e) {
     } else r = engine_bad(c, e, "is no command of this engine's");
     if (r == FAULTED && !e->stuck) stands(c, e, 0, false, "a command that failed");
   }
+  // (One that waits hasn't done anything, and may be begun again on its context's next turn on the engine; a draw may not.)
+  e->midway = r == MORE && e->pause == GOES_ON;
   if (r == MORE) {
     e->head = head;
     e->wraps = wraps;
@@ -307,6 +309,7 @@ static void let_go(struct engine_state *e) {
   e->pause = GOES_ON;
   e->depth = 0;
   e->progress = 0;
+  e->midway = false;
   engine_forget_views(e);
 }
 /** It's saved, and the engine is free. */
@@ -404,7 +407,7 @@ static bool turn(struct card *c, struct engine_state *e, u64 until) {
   engine_forget_views(e);
   for (u32 n = 1;; n++) {
     if (e->descriptor == 0 || e->stuck) return false;
-    if (e->leaves && e->arbitrates && (e->point || e->depth == 0)) return leaves_now(c, e, false), false;
+    if (e->leaves && e->arbitrates && !e->midway && (e->point || e->depth == 0)) return leaves_now(c, e, false), false;
     if (e->depth == 0 && e->head == e->tail) return leaves_now(c, e, true), false;
     e->point = false;
     const enum result r = one_command(c, e);

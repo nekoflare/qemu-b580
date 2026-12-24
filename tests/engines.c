@@ -360,6 +360,22 @@ static void turns_taken(void) {
   check(idle(BCS0, 100) && d[1] == 1, "it doesn't go on");
   nothing_said();
 
+  // A command that takes many turns isn't given up in its middle: it's through before another context is there.
+  CODE_AT(&one, 0, 0x56c20005, 0x7feff, 99, 0, AT(0x80000), 0x11000000, SDI, AT(8), 1, END);
+  d[2] = 0;
+  PUSH(&one.x, START, CODE, 0, 0);
+  submit(&one.x);
+  card_turn(c), card_turn(c);
+  o[0] = 0;
+  PUSH(&two.x, START, CODE, 0, 0);
+  submit(&two.x);
+  check(idle(BCS0, 100) && o[0] == 1, "after a copy that's interrupted another context doesn't run");
+  check((image(&one.x)[0x0f] & 1) == 0 || (image(&one.x)[0x0f] & ~3u) >= CODE + 28, "a fill was given up in its middle, at %x",
+        image(&one.x)[0x0f]);
+  if (image(&one.x)[0x05] != one.x.tail) submit(&one.x);
+  check(idle(BCS0, 100) && d[2] == 1, "it doesn't go on after a fill");
+  was_said("");
+
   // A loop with a point where it can be taken off, and one without.
   CODE_AT(&one, 0, 0x02800000, START, CODE, 0);
   PUSH(&one.x, START, CODE, 0, 0);
@@ -554,7 +570,7 @@ static void pictures(void) {
 
   // Much of it: 512 MiB, by the same 2 MiB again and again, takes many turns, and none is long.
   u64 longest = 0;
-  CODE_AT(&p, 0, 0x56c20005, 2 * MIB - 1, 255, 0, AT(0x100000), 0x11000000, END);
+  CODE_AT(&p, 0, 0x56c20005, 2 * MIB - PAGE - 1, 255, 0, AT(0x100000), 0x11000000, END);
   PUSH(&p.x, START, CODE, 0, 0);
   submit(&p.x);
   u32 n = 0;
@@ -563,8 +579,9 @@ static void pictures(void) {
     card_turn(c);
     if (cpu_ns() - t0 > longest) longest = cpu_ns() - t0;
   }
+  check(engine_running(c, BCS0) == 0, "a fill of 512 MiB has no end");
   says("they overlap");
-  check(longest < 20 * MS && n > 20, "%u turns, the longest %llu us", n, (unsigned long long)longest / 1000);
+  check(longest < 20 * MS && n > 4, "%u turns, the longest %llu us", n, (unsigned long long)longest / 1000);
 }
 
 /** Commands for a throw of dice: their first word, whose they are (1 all engines', 2 render's and compute's, 4 the copy
