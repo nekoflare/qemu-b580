@@ -39,8 +39,9 @@ enum spv_mark { MarkBlock = 2, MarkArrayStride = 6, MarkBuiltIn = 11, MarkNonWri
 enum spv_storage { InInput = 1, InWorkgroup = 4, InPrivate = 6, InFunction, InPushConstant = 9, InPhysical = 5349 };
 enum spv_builtin { WorkgroupId = 26, LocalInvocationIndex = 29, SubgroupId = 40, SubgroupLocalInvocationId };
 
-/** Sections, in the order they're written in; types, constants and what's global are one. FUNCTIONS: all but main(); LOCALS: its variables. */
-enum spv_part { CAPABILITIES, EXTENSIONS, IMPORTS, MODEL, ENTRY, MODES, MARKS, GLOBALS, FUNCTIONS, LOCALS, BODY, PARTS };
+/** Sections, in the order they're written in; types, constants and what's global are one. FUNCTIONS: all but main(); LOCALS: its variables;
+ *  START: what it begins with. */
+enum spv_part { CAPABILITIES, EXTENSIONS, IMPORTS, MODEL, ENTRY, MODES, MARKS, GLOBALS, FUNCTIONS, LOCALS, START, BODY, PARTS };
 struct words {
   u32 *at;
   u32 n, room;
@@ -142,6 +143,8 @@ void spv_fork(struct spirv *s, u32 c, u32 yes, u32 no, u32 merge);
  *  numbers come to `given`. */
 u32 spv_function(struct spirv *s, u32 type, const u32 *kinds, u32 *given, u32 n);
 void spv_function_end(struct spirv *s);
+/** What's made from here on is where main() begins, so that all of it may use it (no labels there); and, called again, no more. */
+void spv_at_start(struct spirv *s);
 /** if (c) { ... } : what spv_if() gives is for spv_fi(). */
 u32 spv_if(struct spirv *s, u32 c);
 void spv_fi(struct spirv *s, u32 merge);

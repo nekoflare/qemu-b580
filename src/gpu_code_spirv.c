@@ -114,10 +114,14 @@ u32 *spv_whole(struct spirv *s, u32 main, u32 *count) {
     if (s->part[p].n > 0) memcpy(to + at, s->part[p].at, s->part[p].n * 4);
     at += s->part[p].n;
   }
-  const struct words *const body = &s->part[BODY], *const locals = &s->part[LOCALS];
+  const struct words *const body = &s->part[BODY];
   memcpy(to + at, body->at, head * 4);
-  if (locals->n > 0) memcpy(to + at + head, locals->at, locals->n * 4);
-  memcpy(to + at + head + locals->n, body->at + head, (body->n - head) * 4);
+  at += head;
+  for (u32 p = LOCALS; p < BODY; p++) {
+    if (s->part[p].n > 0) memcpy(to + at, s->part[p].at, s->part[p].n * 4);
+    at += s->part[p].n;
+  }
+  memcpy(to + at, body->at + head, (body->n - head) * 4);
   *count = n;
   return to;
 }
@@ -442,16 +446,17 @@ void spv_rof(struct spirv *s, const struct spv_for *f) {
   spv_goto(s, f->header);
   spv_at(s, f->merge);
 }
-static void change_places(struct spirv *s) {
+static void change_places(struct spirv *s, enum spv_part with) {
   const struct words w = s->part[BODY];
-  s->part[BODY] = s->part[FUNCTIONS];
-  s->part[FUNCTIONS] = w;
+  s->part[BODY] = s->part[with];
+  s->part[with] = w;
 }
+void spv_at_start(struct spirv *s) { change_places(s, START); }
 u32 spv_function(struct spirv *s, u32 type, const u32 *kinds, u32 *given, u32 n) {
   u32 w[8] = {type};
   memcpy(w + 1, kinds, n * 4);
   const u32 kind = spv_once(s, OpTypeFunction, 0, w, 1 + n), id = s->ids++;
-  change_places(s);
+  change_places(s, FUNCTIONS);
   DO(s, OpFunction, type, id, 0, kind);
   for (u32 k = 0; k < n; k++) {
     given[k] = s->ids++;
@@ -462,5 +467,5 @@ u32 spv_function(struct spirv *s, u32 type, const u32 *kinds, u32 *given, u32 n)
 }
 void spv_function_end(struct spirv *s) {
   spv_put(s, BODY, OpFunctionEnd, NULL, 0);
-  change_places(s);
+  change_places(s, FUNCTIONS);
 }
