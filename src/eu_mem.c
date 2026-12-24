@@ -278,6 +278,63 @@ static bool block(struct access *a, bool write) {
 
 // ----------------------------------------------------------------- messages
 
+/** One number for each lane in mask, between memory (from[n] bytes on from at) and registers, where it's room bytes. */
+static inline __attribute__((always_inline)) void row(u8 *at, const u32 *from, u8 *reg, u32 mask, u32 size, u32 room, bool write) {
+  for (u32 m = mask; m != 0; m &= m - 1) {
+    const u32 n = (u32)__builtin_ctz(m);
+    if (write) memcpy(at + from[n], reg + n * room, size);
+    else {
+      u64 x = 0;
+      memcpy(&x, at + from[n], size);
+      memcpy(reg + n * room, &x, room);
+    }
+  }
+}
+/**
+ * What most messages are: numbers for each lane that all lie in one page, so that it's looked for only once. at is where each lane's
+ * begin, which are the numbers of a vector there are (bits of some), and how they lie in registers, a row every step bytes.
+ */
+static bool in_a_page(const struct access *a, const u64 *at, u32 some, u32 size, u32 room, u32 step, bool write) {
+  const u32 mask = a->m->lanes, first = (u32)__builtin_ctz(mask), all = a->m->width == 32 ? ONES : BIT(a->m->width) - 1;
+  u64 low = at[first], high = low;
+  bool next = mask == all && size == 4 && room == 4;
+  for (u32 m = mask; m != 0; m &= m - 1) {
+    const u32 n = (u32)__builtin_ctz(m);
+    low = at[n] < low ? at[n] : low;
+    high = at[n] > high ? at[n] : high;
+    next &= at[n] == at[first] + 4ull * n;
+  }
+  high += (32u - (u32)__builtin_clz(some)) * size;
+  u8 *p;
+  if (high < low || high - low > PAGE) return false;
+  if (a->bytes != NULL) {
+    if (high > a->place.size) return false;
+    p = a->bytes + low;
+  } else {
+    if (!a->flat && (!a->place.there || high > a->place.size)) return false;
+    const u64 va = low + (a->flat ? 0 : a->place.at);
+    if (va / PAGE != (va + (high - low) - 1) / PAGE) return false;
+    p = find(a, va, write);
+    if (p == NULL) return false;
+  }
+  u32 from[LANES];
+  for (u32 m = mask; m != 0; m &= m - 1) from[__builtin_ctz(m)] = (u32)(at[__builtin_ctz(m)] - low);
+  // (An answer may lie where the addresses do: they have been read.)
+  u8 *reg = write ? (u8 *)a->m->from[1] : a->m->to;
+  for (u32 s = some; s != 0; s &= s - 1, reg += step) {
+    u8 *const q = p + (u32)__builtin_ctz(s) * size;
+    if (next && write) memcpy(q, reg, 4 * a->m->width);
+    else if (next) memcpy(reg, q, 4 * a->m->width);
+    else if (size == 4) row(q, from, reg, mask, 4, 4, write);
+    else if (size == 8) row(q, from, reg, mask, 8, 8, write);
+    else if (size == 2 && room == 4) row(q, from, reg, mask, 2, 4, write);
+    else if (size == 1 && room == 4) row(q, from, reg, mask, 1, 4, write);
+    else if (size == 2) row(q, from, reg, mask, 2, 2, write);
+    else row(q, from, reg, mask, 1, 1, write);
+  }
+  return true;
+}
+
 bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct message *m) {
   struct access a = {.c = c, .t = t, .s = s, .m = m};
   const u32 d = m->descriptor, op = d & 63, sfid = m->sfid;
@@ -345,8 +402,8 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
     return true;
   }
   if (turned && size < 4) eu_say(c, t, s, WRONG, "a block is of 32 or 64 bits");
-  if (!turned && many > (sfid == TO_URB ? 8 : 4)) {
-    eu_say(c, t, s, WRONG, "a vector for each lane has 4 numbers at most, 8 for the URB");
+  if (!turned && many > 8) {
+    eu_say(c, t, s, WRONG, "a vector for each lane has 8 numbers at most");
     return true;
   }
   // Registers that a number for each lane takes: as for 16 lanes, or for 32. Mesa counts by the lanes there are if they're
@@ -373,17 +430,27 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
     return false;
   }
 
-  u8 answer[8 * 4 * 64 * 2];
+  u64 places[LANES];
   for (u32 n = 0; n < lanes; n++) {
-    if (!(m->lanes >> n & 1)) continue;
     u64 at = 0;
-    memcpy(&at, m->from[0] + n * address, address);
+    if (address == 8) memcpy(&at, m->from[0] + n * 8, 8);
+    else if (address == 4) memcpy(&at, m->from[0] + n * 4, 4);
+    else memcpy(&at, m->from[0] + n * 2, 2);
     at = a.flat && address < 8 ? (u32)(at + (u64)more) : at + (u64)more;
     if (a.flat) at = (at + a.base) & 0xffffffffffffull;
     else if (address == 4) at = (u32)at;
     // (Intel's compiler sets bit 28 of addresses of shared memory, so that none is 0, and counts on that being left out. What of the
     // bits between isn't known.)
     if (sfid == TO_SLM) at &= 0xffffff;
+    places[n] = at;
+  }
+  if (m->lanes == 0 || (!write && !atomics && m->to == NULL)) return true;
+  if (!atomics && !turned && kind != 6 && in_a_page(&a, places, some ? mask : BIT(many) - 1, size, room, step, write)) return true;
+
+  u8 answer[8 * 4 * 64 * 2];
+  for (u32 n = 0; n < lanes; n++) {
+    if (!(m->lanes >> n & 1)) continue;
+    u64 at = places[n];
     // (Of lanes any address will do: Intel's compiler makes one word of two bytes, wherever they are.)
     if (at % size != 0 && (turned || atomics)) {
       eu_say(c, t, s, WRONG, "address 0x%llx isn't a multiple of %u, as it has to be for %s", (unsigned long long)at, size,

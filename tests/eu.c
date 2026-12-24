@@ -282,6 +282,7 @@ static void functions(void) {
 struct shader {
   char name[80];
   u32 lanes, grfs;
+  bool urb;
   u32 code[1024], code_n;
   struct {
     enum { GIVE, PUT, WANT, FINDS } what;
@@ -366,6 +367,7 @@ static void run_one(struct card *c, const struct shader *s, u64 most, bool close
   t.slm_bytes = sizeof slm;
   t.number = 3;
   t.sampler = t.pixel = t.typed = t.urb = echo;
+  if (s->urb) t.urb_bytes = memory_there + 0x8000, t.urb_size = 0x1000;
   surface(1, 6, SCRATCH, 1024);
   for (u32 n = 0; n < s->data_n; n++) {
     const u32 bytes = s->data[n].n * 4;
@@ -465,7 +467,8 @@ static void shaders(struct card *c, const char *only) {
       if (only == NULL || strstr(s.name, only) != NULL) run_shader(c, &s);
       s = (struct shader){.lanes = 0xff, .grfs = 128, .ends = ENDED};
       snprintf(s.name, sizeof s.name, "%s", more);
-    } else if (strcmp(word, ".lanes") == 0) s.lanes = (u32)strtoul(more, NULL, 16);
+    } else if (strcmp(word, ".urb") == 0) s.urb = true;
+    else if (strcmp(word, ".lanes") == 0) s.lanes = (u32)strtoul(more, NULL, 16);
     else if (strcmp(word, ".grfs") == 0) s.grfs = (u32)atol(more);
     else if (strcmp(word, ".ends") == 0) s.ends = strcmp(more, "stuck") == 0 ? STUCK : strcmp(more, "waits") == 0 ? WAITS : ENDED;
     else if (strcmp(word, ".says") == 0) snprintf(s.says[s.says_n++], sizeof s.says[0], "%s", more);
