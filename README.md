@@ -20,12 +20,17 @@ LLVM's `lld-link` for the option ROM):
 
 ```sh
 make && make rom
-./b580 --window /tmp/b580.sock &
+./b580 --window --input /tmp/qmp.sock /tmp/b580.sock &
 qemu-system-x86_64 -enable-kvm -cpu host -m 4G \
   -machine q35,memory-backend=ram -object memory-backend-memfd,id=ram,size=4G,share=on \
   -device '{"driver":"vfio-user-pci","socket":{"type":"unix","path":"/tmp/b580.sock"}}' \
+  -qmp unix:/tmp/qmp.sock,server=on,wait=off -device qemu-xhci -device usb-kbd -device usb-tablet \
   -cdrom your-system.iso
 ```
+
+The window is the card's monitor. What's typed and clicked there goes to the
+machine (`--input`). `tests/live.sh IMAGE` does all of this with one command, with
+the card as the only screen, and leaves the image as it is.
 
 [docs/running.md](docs/running.md) has the rest: UEFI, where the firmware files
 come from, the options, and how to find a mistake with it.
