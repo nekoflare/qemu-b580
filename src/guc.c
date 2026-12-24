@@ -32,8 +32,6 @@ static const struct known {
 /** The CSS header's (abi/uc_fw_abi.h): module type, header's size, key's, modulus', exponent's, all of it, in words. */
 enum { CSS_TYPE = 0, CSS_HEADER = 1, CSS_VENDOR = 4, CSS_SIZE = 6, CSS_KEY = 7, CSS_MODULUS = 8, CSS_EXPONENT = 9,
        CSS_VERSION = 16, CSS_PRIVATE = 30, CSS_UKERNEL_INFO = 31 };
-/** This boot ROM's key is 3072 bits (xe_guc.c guc_xfer_rsa: larger than UOS_RSA_SCRATCH's 256 bytes, so by the GGTT). */
-enum { KEY_WORDS = 96, KEY_BYTES = KEY_WORDS * 4 };
 /** A B580's in ukernel_info (31:16); a production key (15:8). Lunar Lake's is 0x60, Panther Lake's 0x70, DG2's 0x3052. */
 enum { DEVICE = 0x0061, PRODUCTION = 0x01 };
 /** DMA_CTRL's bits (regs/xe_guc_regs.h). */
@@ -282,6 +280,17 @@ static void guc_moved(struct uc *u) {
   uc_later(u, uc_scaled(u, 44 * MS), kernel_starts, 0);
 }
 
+/**
+ * What GuC finds of HuC in its registers: c0c8, HuC's ukernel_info with bit 0 set, as c014 has GuC's; and from c140 on, twelve
+ * words that its kernel keeps when it starts, and gives the boot ROM with HuC's signature. Seen by running it (guc_ucode.c). That
+ * those are the SHA-384 of what was moved, by the DMA, is a guess, but it is what the signature is of; their order is one, too.
+ */
+static void huc_found(struct uc *u, const u8 *image, u32 size) {
+  u32 hash[12] = {0};
+  if (image != NULL) sha384(image, size, (u8 *)hash);
+  uc_set(u, 0xc0c8, image != NULL ? u->huc_header[CSS_UKERNEL_INFO] | 1 : 0);
+  for (u32 i = 0; i < COUNT(hash); i++) uc_set(u, 0xc140 + i * 4, hash[i]);
+}
 /** HuC's DMA, from the media GuC's registers: START_DMA with HUC_UKERNEL, to 0 in WOPCM (xe_huc.c xe_huc_upload). */
 static void huc_moved(struct uc *u) {
   struct card *c = u->c;
@@ -291,6 +300,7 @@ static void huc_moved(struct uc *u) {
     say(c, WRONG, "HuC is moved by the main GT's DMA: HuC is the media GT's (MEDIA_GT + c314), and nothing happens");
     return;
   }
+  huc_found(u, NULL, 0);
   if (to != 0)
     say(c, WRONG, "HuC is moved to %x in WOPCM: it goes to 0 (xe_huc.c xe_huc_upload), and isn't found there", to);
   if (size + HUC_RESERVED > (u->wopcm_offset & 0xffffc000))
@@ -305,6 +315,7 @@ static void huc_moved(struct uc *u) {
   u->huc_from = from;
   u->huc_bytes = size;
   if (u->huc_moved) sha256(image, size, u->huc_hash);
+  if (to == 0) huc_found(u, image, size);
   free(image);
 }
 
@@ -453,6 +464,11 @@ static void registers(struct uc *u) {
   reg(c, b + 0xc000, "GUC_STATUS", 1, 0);
   reg(c, b + 0xc010, "BOOT_HASH_CHK", 0, 0);
   reg(c, b + 0xc014, "GUC_HEADER_INFO", 0, 0);
+  // (The names are made up here: huc_found.)
+  static const char *const hash[12] = {"HUC_HASH(0)", "HUC_HASH(1)", "HUC_HASH(2)", "HUC_HASH(3)", "HUC_HASH(4)",  "HUC_HASH(5)",
+                                       "HUC_HASH(6)", "HUC_HASH(7)", "HUC_HASH(8)", "HUC_HASH(9)", "HUC_HASH(10)", "HUC_HASH(11)"};
+  reg(c, b + 0xc0c8, "HUC_HEADER_INFO", 0, 0);
+  for (int i = 0; i < 12; i++) reg(c, b + 0xc140 + i * 4, hash[i], 0, 0);
   // Locked as the card's own firmware left them (card-facts: 000d0001 and 00600003). (The media GT's: a guess, the same.)
   r = reg(c, b + 0xc050, "GUC_WOPCM_SIZE", 0x000d0001, ONES);
   r->write = locked_write, r->read = kept_read, r->arg = u;

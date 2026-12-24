@@ -7,8 +7,12 @@
 //   eu_slow.c    arithmetic, a lane at a time: every instruction and type
 //   eu_fast.c    the same for sixteen lanes at once, for what's usual
 //   eu_math.c    the math unit's functions, and the systolic array
+//   eu_jit*.c    programs as the host's own code, for threads nobody looks at
+//   eu_closely.c those threads that are looked at closely: registers nobody
+//                wrote, and all that's asked of each instruction there
 //   eu_waits.c   what has to be waited for, and whether it was
 //   eu_mem.c     messages to memory (images are render.c's)
+//   eu_mem_any.c the same for sixteen lanes at once, for what's usual
 //
 // Where facts are from is said by the names of Mesa's files
 // (src/intel/compiler/gen, brw and jay) or of the PRM, Intel's manual.
@@ -213,9 +217,17 @@ enum { CR_ROUND = 4, CR_KEEP_DF = BIT(6), CR_KEEP_F = BIT(7), CR_KEEP_HF = BIT(1
 // --------------------------------------------------------------- arithmetic
 
 struct step;
+struct sending;
 /** A lane at a time, for lanes in mask. */
 void eu_slow(struct thread *t, const struct step *s, u32 mask);
 typedef void step_fn(struct thread *t, const struct step *s, u32 mask);
+/**
+ * Carries out a send, for lanes in mask: bit 0 is the first of the instruction's, and there's one at least, unless it's the thread's last
+ * message. Whoever calls it has t->ip at the instruction (what's said tells it), all registers where they belong in *t, and goes on to the
+ * next by itself. The CPU's float modes may be any, and are the same afterwards. Nothing changes but the registers that the answer goes to,
+ * and memory. false: it can't be (a fault, or what was said), and the thread is stuck.
+ */
+typedef bool send_fn(struct card *c, struct thread *t, struct step *s, u32 mask);
 /** Makes one ready for sixteen lanes at once: false if eu_slow() has to do it. */
 bool eu_fast(struct step *s, u32 grfs);
 /** The two there are: for any CPU, and for x86-64 ones with AVX2, FMA and halves. */
@@ -246,6 +258,7 @@ struct input {
   /** Where each lane is, if they aren't equally far from each other. */
   const u16 *where;
 };
+struct facts;
 /** One that was read, made ready to be carried out many times. */
 struct step {
   struct inst i;
@@ -265,7 +278,16 @@ struct step {
   u8 said;
   /** Threads that began with it. */
   u32 threads;
-  // eu_fast.c's.
+  /** Of what a program begins with: instructions done one by one since it was last looked at whether to translate it, how many that takes, and
+   * how many of the program were known then. */
+  u32 slow, enough, known;
+  /** Translated code begins here; NULL: it doesn't. */
+  const struct landing *landing;
+  /** Of a send, for threads that aren't looked at closely: eu_send(), or one that's quicker as it knows what the descriptor says. */
+  send_fn *send;
+  /** What that one knows: eu_mem.c's. */
+  struct sending *sending;
+  // eu_fast.c's: NULL if it's nothing for that.
   void (*kernel)(void *to, const void *const *from, u32 rows, u32 pick);
   /** Which lanes' results hold for the condition; NULL: nobody asks. */
   u32 (*condition)(const void *result, u32 rows);
@@ -279,21 +301,178 @@ struct step {
   u8 rows;
   /** kernel can write where the result goes, if all lanes run. */
   bool direct;
+  /** There's no kernel, but it's half of a multiplication of 32 bits by 32: a mul to the accumulator, or the macl (or mach) after it. */
+  bool wide;
+  /** eu_closely.c's, from when a thread that's looked at closely first came here. */
+  struct facts *facts;
 };
+/** What each lane's flag says of an instruction: lanes it's for, counted from its first. */
+u32 eu_predicated(const struct thread *t, const struct step *s);
 
 /** What float arithmetic does with small numbers and halves, as cr0 has it: from here until eu_leave(). */
 u32 eu_enter(u32 cr0, bool doubles);
 void eu_leave(u32 was);
+
+// --------------------------------------------------------------- translation
+
+struct jit;
+/** A host's thread's own; NULL: this one can't. */
+struct jit *eu_jit_new(void);
+/** Steps, and what was kept with them, are thrown away. */
+void eu_jit_forget(struct jit *j);
+/** Translates what's known of a thread's program, from an instruction on, if it ran often enough for that: ran instructions so far. */
+enum built {
+  BUILT,
+  /** There's nothing new, or it's too early. */
+  NOT_YET,
+  /** It's not for this: too large, or too odd. */
+  NEVER,
+  /** All has to be thrown away first. */
+  NO_ROOM,
+} eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 root, u32 ran, u32 *known);
+/** Lanes whose place is the thread's; that wait; and of those, that left a loop. */
+struct whose {
+  u32 active, waiting, left;
+  /** What eu_special() is given. */
+  void *run;
+};
+/** Goes on in translated code, for `most` instructions at most. false: it can't, and nothing's changed. */
+bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct landing *l, struct whose *w, u64 most, enum ran *ran);
+
+// (What that needs of eu.c.)
+struct code_page;
+/** An instruction of the thread's program that has been read, and is still there: with the page it's on, and the next if part of it is there. */
+struct step *eu_known(struct card *c, struct thread *t, u32 ip, struct code_page *page[2]);
+/** Whether pages are as they were read: looked says when that was found last. */
+bool eu_same_pages(struct card *c, struct thread *t, struct code_page *const *pages, u32 n, u64 *looked);
+/** One that isn't arithmetic: gives an enum ran. The thread's ip is at it. */
+u64 eu_special(void *run, struct step *s, u32 active);
+/** Tells that a jump goes over a place where a lane waits. */
+void eu_passes_by(struct card *c, struct thread *t, struct step *s, u32 at, u32 lane);
+/** How shaders are carried out, for tests: arithmetic by eu_slow() alone; and what's translated: as is best, nothing, or all at once. */
+extern struct eu_ways {
+  bool slow;
+  enum { TRANSLATED, NOT_TRANSLATED, TRANSLATED_AT_ONCE } jit;
+} eu_ways;
 
 // ----------------------------------------------------------------- messages
 
 /** Says something of an instruction: whose thread, where, the instruction, and then this. */
 void eu_say(struct card *c, struct thread *t, struct step *s, enum kind kind, const char *fmt, ...)
     __attribute__((format(printf, 5, 6)));
+/** One of any kind: takes it apart, and asks the unit it's for. */
+send_fn eu_send;
 /** One to UGM, SLM or the URB. false: it can't be, and has been said. */
 bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct message *m);
-/** Whatever was found by addresses is to be looked for again: tables and surfaces may have changed. For the host's thread that calls it. */
-void eu_memory_forget(void);
+/** Works out what a send to memory says, once: gives it s->send and s->sending, if it's one of those that there's a quicker way for. */
+void eu_memory_ready(struct step *s, u32 grfs);
+/**
+ * What was found by addresses is kept, by each of the host's threads for itself, from one shader's thread to the next: as long as it's for the
+ * same address space, and eu_look() wasn't called. Whoever has threads run while the card goes on has to have it forgotten besides, before he
+ * goes on himself: tables and surfaces may have changed.
+ */
+void eu_memory_for(struct card *c, const struct space *s, u64 looks);
+
+// ---------------------------------------------------------- looking closely
+
+/** Registers, all in one row, as thread.written has them: general ones, and then the others by 64 bytes each. */
+enum { REGISTERS = GRFS + ARF_BYTES / GRF_BYTES };
+/** Bytes of one of them, a bit each. */
+struct piece {
+  u64 bytes;
+  u32 row;
+};
+struct pieces {
+  const struct piece *p;
+  u32 n;
+};
+/** The most an operand has: 32 lanes, each of which may lie across two registers. */
+enum { PIECES = 2 * LANES };
+
+/** What an operand is of, whichever lanes run. */
+struct where {
+  enum {
+    /** No register. */
+    NOWHERE,
+    /** The same for all lanes, or there's only one. */
+    SAME,
+    /** Lanes are 1, 2, 4 or 8 bytes apart: `at` is where the first is, `size` how much of that each has. */
+    EVENLY,
+    /** Each lane is where `lanes` says; -1: nowhere. */
+    ANYHOW,
+    /** Where a0 says: it's asked each time. */
+    INDIRECT,
+  } how;
+  u16 at;
+  u8 apart, size;
+  const i32 *lanes;
+  /** For all of the instruction's lanes. */
+  struct pieces all;
+};
+/** What's known of an instruction as soon as it's read, of all that's asked when it's looked at. */
+struct facts {
+  struct where src[3], dst;
+  /** Where an indirect source's address is. */
+  struct piece address[3];
+  /** Of its predicate, or its condition. */
+  struct piece flags;
+  bool reads_flags, writes_flags;
+  /** It adds to the accumulator, or writes a part of its result there (mac, mach, macl). */
+  bool sums;
+  u8 pipe;
+  /** Pipes it waits for, if it says how far back; a bit each. */
+  u8 waits;
+  /** It may have more than FEW pieces. */
+  bool large;
+  /** It only moves what's there, whatever that is. */
+  bool copies;
+  /** Nothing comes of what its sources were. */
+  bool blind;
+  /** A source of which it's enough that some of it was written. */
+  bool lenient[3];
+  /** Some lanes of a source are of no register, or it's only known when it runs which. */
+  bool unsure;
+  /** What counts as written besides what its destination is. */
+  struct piece also[2];
+  u32 also_n;
+  /** The one that was before it the last time, and what goes wrong between them. */
+  const struct step *before;
+  const char *quarrel;
+};
+enum {
+  /** Pieces an instruction writes and reads at the most: each operand's, flags', the accumulator's; and how many usually do. */
+  MOST = 4 * PIECES + 4,
+  FEW = 14,
+};
+/** One that was begun: for the lanes that ran. */
+struct begun {
+  /** Its how manieth it is of its pipe. */
+  u32 number;
+  /** What it writes, the first `dst` of which are its destination; and after those what it reads, the first `src` of which are its sources. */
+  u32 writes, dst, reads, src;
+  struct piece *p;
+  struct piece few[FEW];
+};
+/** Registers a message is of, in bytes of all registers: two payloads (how much of them the unit looks at first), and what comes back. */
+struct sent {
+  u32 sfid;
+  u32 from[2], bytes[2], used[2];
+  u32 to, to_bytes;
+};
+
+struct closely;
+struct closely *closely_new(void);
+/** Another thread begins, or one goes on after others ran. */
+void closely_begin(struct closely *l, const struct thread *t);
+/** One's about to be carried out. before: the one that lies right before it, if that ran, too. active: the thread's lanes that are here. */
+void closely_before(struct closely *l, struct card *c, struct thread *t, struct step *s, const struct step *before, u32 mask, u32 active);
+/** The same of one that isn't arithmetic, once it's known what a message is of: whether it waits for what it has to. */
+void closely_waits(struct closely *l, struct card *c, struct thread *t, struct step *s, u32 mask, const struct sent *m);
+/** Arithmetic was carried out. */
+void closely_after(struct closely *l, struct thread *t, struct step *s, u32 mask);
+/** So many registers were to be written by a message that wasn't sent, as it was for no lane. */
+void closely_unsent(struct closely *l, u32 grf, u32 n);
+void closely_jumped(struct closely *l);
 
 // ------------------------------------------------------------------ waiting
 
@@ -301,14 +480,10 @@ struct board;
 struct board *eu_board_new(void);
 /** All that was begun is done. */
 void eu_board_clear(struct board *b);
-/** Registers a message is of, in bytes of all registers: two payloads (how much of them the unit looks at first), and what comes back. */
-struct sent {
-  u32 sfid;
-  u32 from[2], bytes[2], used[2];
-  u32 to, to_bytes;
-};
+/** Where what the next arithmetic touches is to be put, before eu_board_step(). */
+struct begun *eu_board_next(struct board *b, const struct facts *f);
 /** One's about to be carried out: what it doesn't wait for though it should, in words (good until the next call); NULL: all's well. */
-const char *eu_board_step(struct board *b, const struct thread *t, const struct inst *i, u32 mask, const struct sent *m);
+const char *eu_board_step(struct board *b, const struct thread *t, const struct step *s, u32 mask, const struct sent *m);
 /** A jump was taken: that waits for all but messages. */
 void eu_board_jumped(struct board *b);
 /** Where a lane's part of an operand is, among all registers; -1: nowhere. */

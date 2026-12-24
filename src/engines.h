@@ -66,6 +66,10 @@ struct engine_state {
   bool arbitrates, leaves, point;
   /** Something it can't go on from was met: it stands until it's reset. */
   bool stuck;
+  /** It stands at a page fault, and goes on once that's answered. */
+  bool faulted;
+  /** Asked to be ready for its reset (RING_RESET_CTL): it does nothing until that's taken back, or done. */
+  bool halted;
   /** MI_SET_PREDICATE has commands passed over. */
   bool passes;
   /** What's written to a batch ahead of where it's read may not be seen (MI_ARB_CHECK's bit 0 switches that off). */
@@ -144,7 +148,7 @@ void engine_give(struct card *c, struct engine_state *e, u64 descriptor, bool by
 
 void engine_ports_new(struct card *c);
 /** The one that was there has gone, its image is saved: the next. */
-void engine_ports_next(struct card *c, struct engine_state *e);
+void engine_ports_next(struct card *c, struct engine_state *e, u64 away, bool taken_off);
 
 // --------------------------------------------------------- engines_image.c
 
@@ -169,6 +173,16 @@ static inline u32 own(struct card *c, const struct engine_state *e, u32 off) { r
 static inline void own_set(struct card *c, const struct engine_state *e, u32 off, u32 v) {
   poke(c, e->info->base + off, v);
 }
+
+/** Commands that set the context's registers as they are now, those a program's batch may set; how many words. */
+u32 engine_reg_commands(struct card *c, struct engine_state *e, u32 *to, u32 room);
+
+// ---------------------------------------------------------------- record.c
+
+/** With --record, after each command: a batch may have begun, or ended. */
+void record_look(struct card *c, struct engine_state *e);
+/** The context leaves the engine, in the middle of a batch perhaps. */
+void record_leave(struct card *c, struct engine_state *e);
 
 // ------------------------------------------------------------ engines_mi.c
 

@@ -30,11 +30,16 @@ struct xt_config {
 };
 
 struct xt;
-/** Memory that isn't mapped: n is 1, 2 or 4. false: there's nothing, a bus error. */
+/**
+ * Memory that isn't mapped: n is 1, 2 or 4. false: there's nothing, a bus error. And a function at a place without code (call may
+ * be NULL), done by whoever has the bus: what it's given and what it gives are in `a`, and it goes on where a0 says. false:
+ * there's none, a fetch error.
+ */
 struct xt_bus {
   bool (*load)(void *arg, u32 at, u32 n, u32 *v);
   bool (*store)(void *arg, u32 at, u32 n, u32 v);
   void *arg;
+  bool (*call)(void *arg, u32 at);
 };
 
 enum { XT_JUMPS = 1 << 12, XT_MPU = 16 };
