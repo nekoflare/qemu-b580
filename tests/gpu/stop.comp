@@ -14,7 +14,7 @@ void main() {
   l.l[t].left = 0;
   l.l[t].barriers = 0;
   for (uint n = 0; n < 32; n++) l.l[t].at[n] = 0;
-  uint kept = 1 + PLACE + ALL;
+  uint kept = COUNT_0 + COUNT_1 + COUNT_2;
   for (uint r = 0; r < kept; r++)
     for (uint w = 0; w < 16; w++) Words(p.registers).w[(t * kept + r) * 16 + w] = given(t, r, w);
   Words(p.hows).w[t] = STOPPED;

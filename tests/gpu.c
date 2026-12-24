@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #include "../src/gpu_run.h"
 #include "client.h"
+#include "gpu/stand_in.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,12 +18,6 @@
 #include <time.h>
 #include <unistd.h>
 
-static const u32 STOP[] = {
-#include "gpu/stop.spv.h"
-};
-static const u32 ADD[] = {
-#include "gpu/add.spv.h"
-};
 /**
  * The programs, by Mesa's gentool (asm -p bmg). r0.1 is the group's number, r1 each lane's place in it, r2.0 and r2.1 where to read and to
  * write. The first: to[i] = from[i] ^ (i + 7).
@@ -143,30 +138,10 @@ static bool walk(u32 kernel, const u32 groups[3], u32 from, u32 to, bool shares)
   return command(w, 40);
 }
 
-// ------------------------------------------------------- instead of a translator
-
-/** Sets a shader's constants (OpSpecConstant), which OpDecorate SpecId numbers. */
-static bool stand_in(const struct gpu_ask *a, struct gpu_made *m, const u32 *words, u32 n) {
-  const u32 v[3] = {a->group, a->given[1].count, a->given[2].count};
-  m->words = malloc(n * 4);
-  memcpy(m->words, words, n * 4);
-  m->count = n;
-  for (u32 at = 5; at < n; at += words[at] >> 16) {
-    if ((words[at] & 0xffff) != 71 || words[at + 2] != 1) continue;
-    for (u32 k = 5; k < n; k += words[k] >> 16)
-      if ((words[k] & 0xffff) == 50 && words[k + 2] == words[at + 1]) m->words[k + 3] = v[words[at + 3] % 3];
-  }
-  m->invocations = a->group;
-  m->of_thread = 1;
-  m->kept[0] = BIT64(1 + a->given[1].count + a->given[2].count) - 1;
-  return true;
-}
-static bool stops(const struct gpu_ask *a, struct gpu_made *m) {
-  return stand_in(a, m, STOP, COUNT(STOP));
-}
-static bool adds(const struct gpu_ask *a, struct gpu_made *m) {
-  return a->bytes == sizeof PROGRAM_ADD && stand_in(a, m, ADD, COUNT(ADD));
-}
+static const u32 ADD[] = {
+#include "gpu/add.spv.h"
+};
+static bool adds(const struct gpu_ask *a, struct gpu_made *m) { return a->bytes == sizeof PROGRAM_ADD && stand_in(a, m, ADD, COUNT(ADD)); }
 
 // ---------------------------------------------------------------- the tests
 

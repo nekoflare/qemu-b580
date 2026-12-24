@@ -428,18 +428,6 @@ static bool target_write(struct worker *w, const struct draw *d, const struct su
 
 // ---------------------------------------------------------------- threads
 
-struct shading {
-  struct user user;
-  struct draw *d;
-  const struct prim *p;
-  const struct square *squares;
-  u32 squares_n;
-  /** Samples of each lane's pixel; and once they were tested, those that are left. */
-  u16 cover[LANES], left[LANES];
-  /** Which halves of the thread, 16 pixels each, a message came for yet. */
-  u32 tested;
-};
-
 /** A target that's cleared at once: each pixel stands for a rectangle of them, as get_fast_clear_rect() (blorp_clear.c) has it. */
 static bool clear_block(struct worker *w, const struct surface *t, u32 x, u32 y, u32 z, const union texel *color) {
   const u32 level = t->levels - 1, wide = t->samples == 1 ? 64 / t->bytes : t->samples <= 4 ? 64 : t->samples == 8 ? 16 : 8;
@@ -623,25 +611,29 @@ static const u8 *spot_of(const struct draw *d, enum at how, u32 cover, u32 sampl
   return middle;
 }
 
-/** One thread's worth of squares: 4, or 8 of them. */
-static void shade(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel) {
+struct thread *shade_new(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel, struct shading *s) {
   const struct shader *ps = &d->ps[kernel];
-  const bool wide = d->ps_wide[kernel];
-  const u32 halves = wide ? 2 : 1, polygons = d->polygons[kernel];
-  struct shading s = {.user = {w, ps}, .d = d, .p = p, .squares = q, .squares_n = n};
-  u32 pixels = 0, whole_squares = 0;
+  *s = (struct shading){.user = {w, ps}, .d = d, .p = p, .squares = q, .squares_n = n, .kernel = kernel};
   for (u32 i = 0; i < n * 4; i++) {
-    s.cover[i] = q[i / 4].cover[i % 4];
-    if (s.cover[i] != 0) {
-      pixels |= 1u << i;
-      whole_squares |= 15u << (i & ~3u);
+    s->cover[i] = q[i / 4].cover[i % 4];
+    if (s->cover[i] != 0) {
+      s->pixels |= 1u << i;
+      s->whole |= 15u << (i & ~3u);
     }
   }
-  struct thread *t = thread_begin(w, w->thread, ps, (u32)w->n, ps->vector_mask ? whole_squares : pixels);
+  struct thread *t = thread_begin(w, w->thread, ps, (u32)w->n, ps->vector_mask ? s->whole : s->pixels);
   t->pixel = pixel_message;
-  t->of = &s;
-  t->sr0[2] = pixels;
-  t->sr0[3] = whole_squares;
+  t->of = s;
+  t->sr0[2] = s->pixels;
+  t->sr0[3] = s->whole;
+  return t;
+}
+void shade_given(struct worker *w, struct thread *t, struct shading *s) {
+  struct draw *const d = s->d;
+  const struct prim *const p = s->p;
+  const struct square *const q = s->squares;
+  const struct shader *const ps = s->user.shader;
+  const u32 n = s->squares_n, pixels = s->pixels, halves = d->ps_wide[s->kernel] ? 2 : 1, polygons = d->polygons[s->kernel];
   const u32 facing = p->back ? 0x800 : 0;
   const u32 info = (p->layer & 0x7ff) | facing | p->viewport << 12;
   for (u32 h = 0; h < halves; h++) {
@@ -765,6 +757,7 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
     }
   }
   // (Registers may be left out: blorp's shaders have barycentrics in mind that its state doesn't ask for, and don't look at them.)
+  s->given = at;
   if (at > ps->start && ps->start > 0)
     say(d->x->c, WRONG, "%s: 3DSTATE_PS has a pixel shader's constants begin at register %u, and by the state (barycentrics, depth, w, coverage) "
                         "it's %u that's the first free one: they overwrite the last of what pixels are given",
@@ -777,11 +770,24 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
       for (u32 poly = 0; poly < polygons; poly++) memcpy(t->grf[at + i * polygons + poly], p->setup[i], GRF_BYTES);
     grf_given(t, at, grfs * polygons);
   }
-  w->count.shaded += (u32)__builtin_popcount(pixels);
+}
+void shade_run(struct worker *w, struct thread *t, struct shading *s) {
+  w->count.shaded += (u32)__builtin_popcount(s->pixels);
   if (!thread_run(w, t, NULL)) return;
-  if (!s.tested)
-    say(d->x->c, WRONG, "%s: a pixel shader ends without a render target write: the card hangs, as its pixels stay in the scoreboard",
-        d->x->job.who);
+  if (!s->tested)
+    say(w->x->c, WRONG, "%s: a pixel shader ends without a render target write: the card hangs, as its pixels stay in the scoreboard",
+        w->x->job.who);
+}
+/** One thread's worth of squares: 4, or 8 of them. */
+static void shade(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel) {
+  if (d->gathers != NULL) {
+    pixels_add(w, d, p, q, n, kernel);
+    return;
+  }
+  struct shading s;
+  struct thread *const t = shade_new(w, d, p, q, n, kernel, &s);
+  shade_given(w, t, &s);
+  shade_run(w, t, &s);
 }
 
 static void shade_squares(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n) {

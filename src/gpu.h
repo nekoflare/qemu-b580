@@ -228,3 +228,5 @@ struct gpu_made {
  * it's given, and says nothing. The code isn't to be trusted.
  */
 bool gpu_code(const struct gpu_ask *a, struct gpu_made *m);
+/** What the runtime calls: gpu_code(), or what a test has instead. */
+extern bool (*gpu_translate)(const struct gpu_ask *a, struct gpu_made *m);

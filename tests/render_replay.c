@@ -17,6 +17,7 @@
 #include "../src/engines.h"
 #include "../src/gt.h"
 #include "client.h"
+#include "gpu/stand_in.h"
 #include <linux/perf_event.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -378,6 +379,10 @@ static int mistakes(const char *name) {
 
 int main(int argc, char **argv) {
   if (argc < 2) return fprintf(stderr, "%s FILE OUT, or %s FILE...\n", argv[0], argv[0]), 2;
+  // $GPU: shaders run on the host's GPU of that name, too; $GPU_STOPS: each thread only goes there and back, whatever its program (tests/gpu.c).
+  c->o.gpu_name = getenv("GPU");
+  c->o.gpu = c->o.gpu_name != NULL;
+  if (getenv("GPU_STOPS") != NULL) gpu_translate = stops;
   if (argc == 4 && strcmp(argv[1], "-t") == 0) {
     c->o.shaders = strcmp(argv[2], "all") == 0 ? SHADERS_ALL : strcmp(argv[2], "none") == 0 ? SHADERS_NONE : SHADERS_SOME;
     const int counter = count_instructions();

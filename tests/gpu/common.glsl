@@ -18,11 +18,16 @@ layout(push_constant, scalar) uniform Push {
   uint64_t table; uint regions, threads, first, budget;
   uint64_t starts, given[4], hows, lefts, registers, slm, surfaces, bindless, binding_table, general, instructions;
 } p;
-// (The runtime's stand-in for a translator sets these: threads of a group, and registers that are given.)
+// (What stands in for a translator sets these: invocations of a workgroup, and of three runs of registers that are given, one after the
+// other from r0 on, how many each has and whose they are: enum gpu_per.)
 layout(local_size_x_id = 0) in;
 layout(constant_id = 0) const uint GROUP = 1;
-layout(constant_id = 1) const uint PLACE = 0;
-layout(constant_id = 2) const uint ALL = 0;
+layout(constant_id = 1) const uint COUNT_0 = 0;
+layout(constant_id = 2) const uint COUNT_1 = 0;
+layout(constant_id = 3) const uint COUNT_2 = 0;
+layout(constant_id = 4) const uint PER_0 = 0;
+layout(constant_id = 5) const uint PER_1 = 0;
+layout(constant_id = 6) const uint PER_2 = 0;
 
 const uint THERE = 1, WRITES = 2;
 const uint ENDED = 1, STOPPED = 2, AGAIN = 4;
@@ -42,9 +47,14 @@ uint64_t where(uint64_t va, bool write) {
   return 0;
 }
 uint thread() { return (gl_WorkGroupID.x + p.first) * GROUP + gl_LocalInvocationIndex; }
-// Word w of a register it begins with: r0 is its own, then PLACE of its place's, then ALL.
+uint one_of(uint t, uint i, uint count, uint per, uint r, uint w) {
+  uint n = per == 0 ? t : per == 1 ? gl_LocalInvocationIndex : 0;
+  return Words(p.given[i]).w[(n * count + r) * 16 + w];
+}
+// Word w of a register it begins with.
 uint given(uint t, uint r, uint w) {
-  if (r == 0) return Words(p.given[0]).w[t * 16 + w];
-  if (r <= PLACE) return Words(p.given[1]).w[(gl_LocalInvocationIndex * PLACE + r - 1) * 16 + w];
-  return Words(p.given[2]).w[(r - 1 - PLACE) * 16 + w];
+  if (r < COUNT_0) return one_of(t, 0, COUNT_0, PER_0, r, w);
+  r -= COUNT_0;
+  if (r < COUNT_1) return one_of(t, 1, COUNT_1, PER_1, r, w);
+  return one_of(t, 2, COUNT_2, PER_2, r - COUNT_1, w);
 }

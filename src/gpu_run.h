@@ -61,8 +61,6 @@ struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct
 bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 workers);
 /** So many were done there, and took so long, all in all; whether to go on so. */
 bool gpu_program_was(struct gpu *g, struct gpu_program *p, u32 threads, u64 ns);
-/** The translator: gpu_code(); a test may have another. */
-extern bool (*gpu_translate)(const struct gpu_ask *a, struct gpu_made *m);
 
 // -------------------------------------------------------------- gpu_batch.c
 

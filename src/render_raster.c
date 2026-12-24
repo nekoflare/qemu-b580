@@ -479,25 +479,32 @@ static void tile_at_once(struct worker *w, struct draw *d, const struct prim *p,
   if (n < 0) tile_of(w, d, p, tx, ty);
   else if (n > 0) pixel_shade_all(w, d, p, squares, (u32)n);
 }
-/** What a worker counted of the draw goes to the others'. */
-static void add_counts(struct worker *w, struct draw *d) {
+void raster_count(struct worker *w, struct draw *d) {
   if (w->count.passed != 0) atomic_fetch_add(&d->passed, w->count.passed);
   if (w->count.shaded != 0) atomic_fetch_add(&d->shaded, w->count.shaded);
   w->count.passed = w->count.shaded = 0;
 }
+u32 raster_tile(struct worker *w, struct draw *d, u32 n, u32 from) {
+  const u32 across = (u32)(d->tiles[2] - d->tiles[0]);
+  const i32 x = (d->tiles[0] + (i32)(n % across)) * TILE, y = (d->tiles[1] + (i32)(n / across)) * TILE;
+  for (u32 i = from; i < d->batch.ready; i++) {
+    const struct prim *p = &d->batch.prims[i];
+    if (p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) {
+      if (d->gathers != NULL && !pixels_room(w, d)) return i;
+      (d->fast ? tile_at_once : tile_of)(w, d, p, x, y);
+    }
+    if (w->reach.faulted) break;
+  }
+  return d->batch.ready;
+}
 static void tiles(struct worker *w, void *arg) {
   struct draw *d = arg;
-  const u32 across = (u32)(d->tiles[2] - d->tiles[0]), all = across * (u32)(d->tiles[3] - d->tiles[1]);
+  const u32 all = (u32)(d->tiles[2] - d->tiles[0]) * (u32)(d->tiles[3] - d->tiles[1]);
   for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < all;) {
     if (!pool_goes_on(w)) break;
-    const i32 x = (d->tiles[0] + (i32)(n % across)) * TILE, y = (d->tiles[1] + (i32)(n / across)) * TILE;
-    for (u32 i = 0; i < d->batch.ready; i++) {
-      const struct prim *p = &d->batch.prims[i];
-      if (p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) (d->fast ? tile_at_once : tile_of)(w, d, p, x, y);
-      if (w->reach.faulted) break;
-    }
+    raster_tile(w, d, n, 0);
   }
-  add_counts(w, d);
+  raster_count(w, d);
   pool_goes_on(w);
 }
 void raster_draw(struct worker *w, struct draw *d) {
@@ -518,5 +525,9 @@ void raster_draw(struct worker *w, struct draw *d) {
   atomic_store(&d->next, 0);
   // (For a few pixels it isn't worth it to wake the others.)
   if (area <= 256) tiles(w, d);
-  else pool_all(w, tiles, d);
+  else if (!pixels_draw(w, d, area)) {
+    const u64 shaded = atomic_load(&d->shaded), began = now_ns(d->x->c);
+    pool_all(w, tiles, d);
+    pixels_was(w, atomic_load(&d->shaded) - shaded, now_ns(d->x->c) - began);
+  }
 }

@@ -61,7 +61,10 @@ struct blend {
 struct stencil {
   u8 function, fails, passes_not_z, passes, test_mask, write_mask, reference;
 };
+struct pixels;
 struct draw {
+  /** Pixels' threads are gathered for the host's GPU, not run (gpu_pixels.c); NULL: they aren't. */
+  struct pixels *gathers;
   struct context *x;
   const struct state *state;
   /** What render_fast.c has is used. */
@@ -187,6 +190,48 @@ void pixel_shade(struct worker *w, struct draw *d, const struct prim *p, const s
 void pixel_shade_all(struct worker *w, struct draw *d, const struct prim *p, struct square *q, u32 n);
 /** Tests of depth and stencil for a pixel's samples: which are left of them. z: a shader's own depth, or NULL. `writes`: what comes of it is kept. */
 u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i32 y, u32 cover, const float *z, const u8 *reference, bool writes);
+/** One thread's worth of pixels, while it runs. */
+struct shading {
+  struct user user;
+  struct draw *d;
+  const struct prim *p;
+  const struct square *squares;
+  u32 squares_n, kernel;
+  /** Lanes that have a pixel, and all of the squares that have one. */
+  u32 pixels, whole;
+  /** The first register after those that lanes are given; more than constants begin at: they overwrite some. */
+  u32 given;
+  /** Samples of each lane's pixel; and once they were tested, those that are left. */
+  u16 cover[LANES], left[LANES];
+  /** Which halves of the thread, 16 pixels each, a message came for yet. */
+  u32 tested;
+};
+/** Makes the worker's thread the one that shades those squares, 4 or 8 of them, by that kernel: at its start, but for what each lane is given. */
+struct thread *shade_new(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel, struct shading *s);
+/** The registers it begins with. */
+void shade_given(struct worker *w, struct thread *t, struct shading *s);
+/** Runs it to its end from wherever it is, with what it writes. */
+void shade_run(struct worker *w, struct thread *t, struct shading *s);
+/** Tests that a shader has a say in, before it runs: only to see which pixels needn't be shaded at all. */
+static inline bool pixels_looks(const struct draw *d) {
+  return (d->depth.test || d->depth.write || d->stencil.test || d->bounds) && !d->tests_first && !d->computes_depth && !d->computes_stencil &&
+         !d->stencil.write && !d->side_effects;
+}
+/** Some tile of the draw's, from that primitive on: which is the next, if there's no room for its threads (gathers); or batch.ready: it's done. */
+u32 raster_tile(struct worker *w, struct draw *d, u32 n, u32 from);
+/** What a worker counted of the draw goes to the others'. */
+void raster_count(struct worker *w, struct draw *d);
+
+// ------------------------------------------------------------ gpu_pixels.c
+
+/** Draws what's ready, which are `area` pixels at most, with its pixels shaded by the host's GPU. false: that's not worth it, or can't be. */
+bool pixels_draw(struct worker *w, struct draw *d, i64 area);
+/** After pixels_draw() gave false: how many pixels the CPU shaded for that draw, and how long it took. */
+void pixels_was(struct worker *w, u64 pixels, u64 ns);
+/** While they're gathered: whether there's room for all a tile may have of a primitive; and one thread's worth more. */
+bool pixels_room(struct worker *w, struct draw *d);
+void pixels_add(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel);
+
 /** The state of pixels, once for a draw. false: a fault. */
 bool pixel_state(struct worker *w, struct draw *d);
 /** The depth and stencil buffers, by their commands. */
