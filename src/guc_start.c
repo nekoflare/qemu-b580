@@ -413,16 +413,21 @@ u32 start_kernel(struct uc *u) {
   kept(&r, ads);
   goldens(&r, ads);
   workaround_keys(&r, ads);
+  u->capture_global = 0;
+  memset(u->capture_class, 0, sizeof u->capture_class);
+  memset(u->capture_instance, 0, sizeof u->capture_instance);
   if (u->slots_there > 0) {
     for (int o = 0; o < 2; o++) {
       for (int class = 0; class < 6; class++) {
         const u32 a = w[(ADS_CAPTURE_INSTANCE + (o * CLASSES + class) * 4) / 4],
                   b = w[(ADS_CAPTURE_CLASS + (o * CLASSES + class) * 4) / 4];
+        if (o == 0) u->capture_instance[class] = a, u->capture_class[class] = b;
         if ((a != 0 && !mapped(u, a, 4)) || (b != 0 && !mapped(u, b, 4)))
           say(c, WRONG, "%s's capture lists of class %d aren't in the GGTT (%08x, %08x): what a hang would have it dump "
               "can't be read", uc_name(u), class, a, b);
       }
       const u32 g = w[(ADS_CAPTURE_GLOBAL + o * 4) / 4];
+      if (o == 0) u->capture_global = g;
       if (g != 0 && !mapped(u, g, 4))
         say(c, WRONG, "%s's global capture list isn't in the GGTT (%08x)", uc_name(u), g);
     }

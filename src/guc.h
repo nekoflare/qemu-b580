@@ -139,6 +139,8 @@ struct uc {
   u32 features, workarounds;
   u32 ads;
   u32 log_at, log_bytes, log_flags;
+  /** The ADS's capture lists, the PF's: global, by class, by instance (of guc_capture_list_class_type). */
+  u32 capture_global, capture_class[6], capture_instance[6];
   struct slot slots[8];
   int slots_there;
   u32 golden[CLASSES], golden_size[CLASSES];
@@ -269,6 +271,8 @@ void slpc_busy(struct uc *u, bool busy);
 // guc_log.c
 void log_start(struct uc *u);
 void log_event(struct uc *u, const char *what);
+/** What GuC captures of an engine it resets for hanging, before it says so (1008). */
+void log_capture(struct uc *u, const struct slot *s, const struct ctx *x);
 
 // guc_sha.c
 void sha256(const void *data, u64 n, u8 out[32]);

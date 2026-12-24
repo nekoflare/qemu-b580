@@ -302,6 +302,10 @@ void ask(struct uc *u, u16 fence, const u32 *w, u32 n) {
   case 0x550c:
   case 0x550d: return activity(&a);
   case 0x30:
+    // LOG_BUFFER_FILE_FLUSH_COMPLETE: the host has read that part (xe_guc_capture.c __guc_capture_flushlog_complete).
+    if (!asked_words(&a, 2, 2)) return;
+    if (a.w[1] > 2) return asked_no(&a, E_PARAMETER, "word 1 is %u: the log's parts are 0 to 2 (enum guc_log_type)", a.w[1]);
+    return asked_ok(&a, 0);
   case 0x40:
   case 0x302: return asked_ok(&a, 0);
   case 0x501:

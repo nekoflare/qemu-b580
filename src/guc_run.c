@@ -128,6 +128,7 @@ static void slot_free(struct uc *u, struct slot *s) {
   activity(u, s, false);
   s->on = NULL;
   s->leaving = false;
+  s->faulted = false;
 }
 
 /** It's off all its engines: what waited for that is done. It may be gone then (DEREGISTER). */
@@ -208,6 +209,11 @@ static void preemption_over(struct uc *u, u32 id) {
   say(u->c, NOTE, "%s's context %u didn't let go of its engine in %u µs: the engine is reset, and the context reported "
       "(1008)", uc_name(u), id, x->preemption);
   x->banned = true;
+  // What it captures of each of its engines first, then the reset's notice (i915's and xe's order of handling them).
+  for (u32 i = 0; i < x->width; i++) {
+    const struct slot *s = nth(u, first, i);
+    if (s != NULL && s->on == x) log_capture(u, s, x);
+  }
   talk_event(u, 0, 0x1008, &id, 1);
   reset_off(u, x);
   slpc_busy(u, any_busy(u));
@@ -277,10 +283,8 @@ void guc_fault(struct card *c, enum engine e, u64 va, bool write, const char *wh
   space_of(u, x, &sp);
   const u32 d[4] = {(u32)ENGINE[e].irq_instance << 19 | (u32)ENGINE[e].irq_class << 25, sp.asid << 12,
                     (write ? 1u : 0u) | ((u32)va & 0xfffff000u), (u32)(va >> 32)};
-  *s = (struct slot){.e = s->e, .class = s->class, .instance = s->instance, .logical = s->logical, .there = s->there,
-                     .on = s->on, .leaving = s->leaving, .leaving_since = s->leaving_since, .since = s->since,
-                     .faulted = true, .fault_va = va & ~0xfffull, .fault_since = now_ns(c), .fault_asid = sp.asid,
-                     .fault_write = write, .kept = s->kept};
+  s->faulted = true, s->fault_va = va & ~0xfffull, s->fault_since = now_ns(c), s->fault_asid = sp.asid;
+  s->fault_write = write;
   talk_event(u, 0, 0x6002, d, 4);
   if (u->fault_patience != ONES) uc_later(u, (u64)u->fault_patience * US, fault_unanswered, (u32)(s - u->slots));
 }

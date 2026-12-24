@@ -141,6 +141,10 @@ static u32 make_ads(void) {
       w[(4252 + (owner * 16 + class) * 4) / 4] = w[(4380 + (owner * 16 + class) * 4) / 4] = ads + CAPTURE;
     w[(4508 + owner * 4) / 4] = ads + CAPTURE;
   }
+  // The PF's: GUC_STATUS of all; nothing of the copy class; RING_TAIL and RING_HEAD of each of its engines.
+  w[4508 / 4] = ads + CAPTURE + 0x100, w[(CAPTURE + 0x100) / 4] = 1, w[(CAPTURE + 0x104) / 4] = 0xc000;
+  w[(4252 + 3 * 4) / 4] = ads + CAPTURE + 0x200, w[(CAPTURE + 0x200) / 4] = 2;
+  w[(CAPTURE + 0x204) / 4] = 0x30, w[(CAPTURE + 0x214) / 4] = 0x34;
   const u32 queues = take(3 * 65536);
   w[4248 / 4] = ads + FAULTS;
   w[FAULTS / 4] = w[FAULTS / 4 + 1] = ONES;
@@ -158,8 +162,8 @@ struct load {
   u32 size, to, key;
   u32 params[14];
 };
+static u32 ads, log;
 static struct load right(void) {
-  static u32 ads, log;
   if (ads == 0) ads = make_ads(), log = take(0x115000);
   return (struct load){128 + code_bytes, 0x2000, firmware + 128 + code_bytes,
                        {log | 0x3f7, 0x800, 0x14, 0x40, ads / PAGE << 1, 0xe20b0000}};
@@ -464,6 +468,19 @@ static void contexts(void) {
   turns(5);
   PUSH(&z, 0x10400002, out + 4, 0, 7);
   TELL(2, 0x1001, 7, 1);
+  // What it captured of bcs0 comes first: in the capture part of the log (after 4 KiB, 64 KiB of events and 16 of a
+  // crash's dump), as xe_guc_capture.c reads it.
+  const u32 tail = mmio_read(c, 0x22030), status = mmio_read(c, GUC_STATUS);
+  check(hear(0x8002, 0, w, 2, 1000) && w[1] == 0, "there's no capture");
+  const u32 *state = at32(log + 72), *g = at32(log + 0x15000);
+  check(state[2] == 0 && state[3] == 8 + 60 + 48 && state[5] == state[3] && (state[7] & 1), "the capture's state is %x %x %x %x",
+        state[2], state[3], state[5], state[7]);
+  check(g[1] == 3 && g[3] == 0 && g[6] == 1 && g[7] == 0xc000 && g[8] == status, "its global capture is %x %x %x %x %x",
+        g[1], g[3], g[6], g[7], g[8]);
+  check(g[12] == (1 | 3 << 4) && g[15] == 0, "its class' capture is %x %x", g[12], g[15]);
+  check(g[17] == (2 | 3 << 4) && g[18] == (y.descriptor & 0xfffff000) && g[19] == 6 && g[20] == 2, "its instance's is %x %x %x %x",
+        g[17], g[18], g[19], g[20]);
+  check(g[21] == 0x30 && g[22] == tail && g[25] == 0x34, "its registers are %x %x, %x", g[21], g[22], g[25]);
   check(hear(0x1008, 0, w, 2, 1000) && w[1] == 6, "context 6 isn't reset");
   check(becomes(out + 4, 7), "context 7 doesn't run after the reset");
   was_said("");
@@ -477,6 +494,8 @@ static void page_faults(void) {
   x.descriptor |= 0x100;
   at32(x.page + PAGE)[0x33] = top | 0x1b, at32(x.page + PAGE)[0x2f] = 42;
   check(REQUEST(0x4502, 1, 8, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 8 isn't registered");
+  // What the ADS says GuC keeps through resets (RING_MODE, masked) is as it was after the CAT error's.
+  mmio_write(c, 0x2229c, BIT(3) << 16 | BIT(3));
   PUSH(&x, 0x10000002, 0x12345000, 0x7f, 1);
   TELL(2, 0x1001, 8, 1);
   check(hear(0x6002, 0, w, 5, 1000), "the page fault isn't told");
@@ -488,6 +507,7 @@ static void page_faults(void) {
   // As Linux answers for a VM that isn't in fault mode: it failed (bit 1). That's a CAT error then.
   TELL(2, 0x6003, 1 | 2 | 1 << 2 | 1 << 10 | 42 << 12, 3 << 13, 0);
   check(hear(0x6000, 0, w, 2, 1000) && w[1] == 8, "there's no CAT error");
+  check(mmio_read(c, 0x2229c) & BIT(3), "RING_MODE isn't kept through the reset: %x", mmio_read(c, 0x2229c));
   was_said("");
 }
 
