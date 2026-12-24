@@ -238,7 +238,7 @@ RING_HWS_PGA (base + 80) is the GGTT address of a page the engine writes to by
 itself. At 0 that's whatever is mapped first. Linux:
 xe_hw_engine_enable_ring().
 
-**... and compute engines are off ...**
+**... has compute engines switched off ...**
 
 ccs0 and ccs1 share the shader cores with rcs0, and are switched on by
 RCU_MODE (14800) bit 0: write 00010001. Linux:

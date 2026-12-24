@@ -42,7 +42,7 @@ void irq_display(struct card *c, bool pending);
 /** It defines the engines' registers too (RING_...: ENGINE[e].base + offset, gt_ring.c), which whoever runs them reads and sets by peek() and poke(). */
 void gt_new(struct card *c);
 void gt_reset(struct card *c);
-/** For whoever has an engine run: whether all is set up for it that has to be; what isn't is said. Once for each engine, at its first context since a reset, is enough. */
+/** For whoever has an engine run: whether all is set up for it that has to be; what isn't is said, at its first context since a reset. */
 void gt_check_engine(struct card *c, enum engine e);
 /** What RING_TIMESTAMP says: 19.2 MHz, 64 bits. */
 u64 gt_ticks(struct card *c);

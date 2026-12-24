@@ -2,6 +2,7 @@
 // into its memory as a driver would, and given to an engine by its ports. What
 // they do is looked at in memory, in the contexts they save, and in what's said.
 #include "../src/engines.h"
+#include "../src/gt.h"
 #include "client.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -135,6 +136,8 @@ int main(void) {
   setvbuf(stderr, NULL, _IONBF, 0);
   c->o.verbose = false;
   card_new(c);
+  // (That their registers aren't set up is known, and none of this test's.)
+  for (enum engine e = 0; e < ENGINES; e++) gt_first_since_reset(c, e);
   mmio_write(c, 0xa188, 0x00010001);
   mmio_write(c, 0xa278, 0x00010001);
   turns(2);

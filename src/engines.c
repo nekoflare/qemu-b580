@@ -448,6 +448,7 @@ void engine_give(struct card *c, struct engine_state *e, u64 descriptor, bool by
     put_away(c, e);
   }
   e->by_ports = by_ports;
+  gt_check_engine(c, e->id);
   put_on(c, e, descriptor);
   engines_wake(c);
 }

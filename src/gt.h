@@ -16,6 +16,9 @@ const char *domain_name(enum domain d);
 /** Whether a GT's GuC runs (0: the main one's): it steers, and has things sleep, by itself then. */
 bool gt_guc_runs(struct card *c, int gt);
 
+/** True once for each engine since its GT was reset. */
+bool gt_first_since_reset(struct card *c, enum engine e);
+
 /** Where accesses to registers with copies go. */
 struct steered {
   bool all;

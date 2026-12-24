@@ -14,6 +14,8 @@
 enum { NODES = 0x3f, BANKS = 0xf, CORES = 0xfffff, CORES_A_GROUP = 4 };
 
 struct gt {
+  /** Engines whose registers have been looked at (gt_wa.c): a bit each. */
+  u32 looked_at;
   bool held[DOMAINS];
   /** When it was let go of. */
   u64 since[DOMAINS];
@@ -121,12 +123,19 @@ static u32 selector_write(struct card *c, struct reg *r, u32 now, u32 old) {
 
 // ------------------------------------------------------------------ resets
 
+bool gt_first_since_reset(struct card *c, enum engine e) {
+  const bool first = !(c->gt->looked_at >> e & 1);
+  c->gt->looked_at |= BIT(e);
+  return first;
+}
+
 static void reset_ends(struct card *c, void *arg) { poke(c, (u32)(uintptr_t)arg, 0); }
 static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
   const int gt = gt_of(r->at) == 1;
   if (old != 0) say(c, WRONG, "GDRST (%x) is written while a reset is under way (%x): wait until its bits are 0", r->at, old);
   if (now & ~9u) say(c, UNKNOWN, "GDRST (%x) is written %x: bit 0 is the whole GT, bit 3 GuC, others aren't known", r->at, now);
   if (now & 1) {
+    c->gt->looked_at = 0;
     if (gt == 0) {
       engines_reset(c);
       render_reset(c);

@@ -52,6 +52,7 @@ void gt_check_engine(struct card *c, enum engine e) {
   const char *name = ENGINE[e].name;
   const u32 gt = ENGINE[e].domain >= MEDIA ? MEDIA_GT : 0;
 
+  if (!gt_first_since_reset(c, e)) return;
   if (!(peek(c, base + 0x29c) & BIT(3)))
     say(c, WRONG, "%s is given a context, and GFX_MODE's bit 3 (%x) isn't set: it's in the mode of rings without contexts, and takes none",
         name, base + 0x29c);
@@ -59,8 +60,6 @@ void gt_check_engine(struct card *c, enum engine e) {
     say(c, WRONG, "%s has no status page (RING_HWS_PGA, %x, is 0): it writes what goes there to the GGTT's address 0", name, base + 0x80);
   if (ENGINE[e].irq_class == 5) {
     const u32 mode = peek(c, 0x14804);
-    if (!(peek(c, 0x14800) & 1))
-      say(c, WRONG, "%s is given a context, and compute engines are off (RCU_MODE, 14800, bit 0): it stands still", name);
     // Whose slice is whose: three bits each, 7: nobody's.
     bool has = false;
     for (u32 slice = 0; slice < 4; slice++) has |= (mode >> slice * 3 & 7) == ENGINE[e].irq_instance;
