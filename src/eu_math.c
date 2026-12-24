@@ -169,6 +169,8 @@ void eu_dpas(struct thread *t, const struct inst *i) {
   if (at0 + rows * lanes * size0 > end || at1 + bytes1 > end || at2 + bytes2 > end || to + rows * row > end) return;
   memcpy(one, all + at1, bytes1);
   memcpy(two, all + at2, bytes2);
+  // (Of types that aren't for it, less is there than what's added up below: that's 0, and not anything.)
+  memset(was, 0, sizeof was);
   if (!null) memcpy(was, all + at0, rows * lanes * size0);
 
   for (u32 r = 0; r < rows; r++)

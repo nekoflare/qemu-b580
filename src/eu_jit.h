@@ -28,8 +28,8 @@ struct going {
   const struct program *program;
   /** eu.c's struct run. */
   void *run;
-  /** Why it was left: an enum ran. */
-  u32 ran;
+  /** Why it was left: an enum ran; and whether that was as the next block has more instructions than may still be done. */
+  u32 ran, spent;
   /** Lanes that wait at a place; and of those that left a loop, at its end. */
   u32 waits[PLACES], gone[PLACES];
 };
@@ -70,8 +70,7 @@ struct jit {
   u8 *leave;
   struct going going;
   struct building *building;
-  /** For who's curious. */
-  u64 instructions, programs, bytes, ns;
+  struct eu_jit_counts counts;
 
   // What's translated now.
   u32 cr0;
@@ -208,9 +207,13 @@ enum {
   VP_PACK = VEX(1, 2, 0, 0x2b), VP_PACK_SIGN = VEX(1, 1, 0, 0x6b), VP_SHUFFLE = VEX(1, 1, 0, 0x70),
   VP_MUL64 = VEX(1, 1, 0, 0xf4), VP_MUL64_SIGN = VEX(1, 2, 0, 0x28),
   VP_TEST = VEX(1, 2, 0, 0x17),
+  // Doubles, four at a time: out of 16 bytes of floats, and back.
+  VD_FROM_F = VEX(0, 1, 0, 0x5a), VD_TO_F = VEX(1, 1, 0, 0x5a), VD_SQRT = VEX(1, 1, 0, 0x51), VD_DIV = VEX(1, 1, 0, 0x5e),
 };
 /** wide: 256 bits. v: the second register (or 0). */
 static inline void vm(struct jit *j, u32 wide, u32 op, u32 r, u32 v, struct rm m, u32 immediate) {
+  // Where registers are was looked at when the instruction was read. Should that ever be wrong, it's not a guest who gains by it.
+  if (m.is == IN_THREAD && m.n > ARF0 + ARF_BYTES - 32) bug("translated code for byte %u of a thread's registers", m.n);
   const u32 b = high(m), map = op >> 8 & 7, w = op >> 11 & 1, last = (~v & 15) << 3 | wide << 2 | (op >> 12 & 3);
   if (b == 0 && map == 1 && w == 0) b1(j, 0xc5), b1(j, (~r >> 3 & 1) << 7 | last);
   else b1(j, 0xc4), b1(j, (~r >> 3 & 1) << 7 | 0x40 | (b ^ 1) << 5 | map), b1(j, w << 7 | last);
@@ -246,6 +249,8 @@ enum how {
   H_WORDS, H_BYTES, H_DWORDS,
   /** A part of each of 32 bits; 32 bits that are anywhere in the same chunk for all eight. */
   H_PART, H_PICK,
+  /** The same for each eight, wherever those are. */
+  H_EACH,
   /** The only lane's. */
   H_LANE,
   /** Of a result: nowhere. */
