@@ -329,10 +329,125 @@ static void test_mistakes(void) {
   check(strcmp(display_status(c), "1920x1080 at 60 Hz on TC3") == 0, "after a reset it's %s", display_status(c));
 }
 
-int main(void) {
+static void test_plug(void) {
+  // TC3's detector is on, and its interrupt let through.
+  enum { SDE_ISR = 0xc4000, SDE_IMR = 0xc4004, SDE_IIR = 0xc4008, DETECTOR = 0xc4034, TC3_BIT = 1 << 26 };
+  check(r32(SDE_ISR) & TC3_BIT, "the monitor on TC3 isn't seen (SDEISR %08x)", r32(SDE_ISR));
+  w32(DETECTOR, 0x800);
+  w32(SDE_IMR, ~(u32)TC3_BIT);
+  w32(SDE_IIR, ONES);
+  w32(SDE_IIR, ONES);
+  display_plug(c, false);
+  check(r32(SDE_IIR) & TC3_BIT, "a pulled cable isn't told (SDEIIR %08x)", r32(SDE_IIR));
+  check((r32(DETECTOR) & 0xf00) == 0xa00, "a pulled cable is no long pulse (%08x)", r32(DETECTOR));
+  check(!(r32(SDE_ISR) & TC3_BIT) && picture() == NULL, "the monitor's still there: %s", display_status(c));
+  w32(DETECTOR, 0xa00);
+  check((r32(DETECTOR) & 0xf00) == 0x800, "what was detected doesn't go (%08x)", r32(DETECTOR));
+  w32(SDE_IIR, ONES);
+  check(!(r32(SDE_IIR) & TC3_BIT), "its interrupt doesn't go");
+  display_plug(c, true);
+  check(r32(SDE_IIR) & TC3_BIT && r32(SDE_ISR) & TC3_BIT && picture() != NULL, "a cable that's put in again: %s", display_status(c));
+  display_reset(c);
+}
+
+/** A request on TC1's AUX channel, and its answer's length; -1: it timed out. */
+static int aux(const u8 *ask, u32 n, u8 *answer) {
+  enum { AUX = 0x16f210 };
+  for (u32 i = 0; i < n; i += 4) {
+    u32 v = 0;
+    for (u32 k = 0; k < 4; k++) v = v << 8 | (i + k < n ? ask[i + k] : 0);
+    w32(AUX + 4 + i, v);
+  }
+  w32(AUX, 0xd2000000 | 3 << 26 | 1 << 19 | n << 20);
+  if (!until(AUX, 1u << 31, 0, 50)) return -2;
+  const u32 v = r32(AUX), got = v >> 20 & 31;
+  w32(AUX, 0x52000000 | 1 << 19);
+  if (v >> 28 & 1) return -1;
+  for (u32 i = 0; i < got && i < 20; i++) answer[i] = (u8)(r32(AUX + 4 + i / 4 * 4) >> (24 - i % 4 * 8));
+  return (int)got;
+}
+static void dpcd_put(u32 at, u8 v) {
+  u8 a[20];
+  const int n = aux((u8[]){(u8)(0x80 | at >> 16), (u8)(at >> 8), (u8)at, 0, v}, 5, a);
+  check(n == 1 && a[0] == 0, "DPCD %x can't be written (%d)", at, n);
+}
+static u32 dpcd_status(void) {
+  u8 a[20] = {0};
+  const int n = aux((u8[]){0x90, 2, 2, 2}, 4, a);
+  check(n == 4 && a[0] == 0, "the link's status can't be read (%d)", n);
+  return (u32)a[1] | (u32)a[2] << 8 | (u32)a[3] << 16;
+}
+static void test_displayport(void) {
+  check(strncmp(display_status(c), "dark: ", 6) == 0, "a DisplayPort monitor is lit by the firmware: %s", display_status(c));
+  check(r32(0xc4000) & 1 << 24 && !(r32(0xc4000) & 1 << 26), "it isn't on TC1 (SDEISR %08x)", r32(0xc4000));
+  u8 a[20] = {0};
+  // Not without the channel's power; and that's told.
+  w32(0x16f210, 0xd2000000 | 4 << 20);
+  check(r32(0x16f210) >> 28 & 1 && said("without power"), "AUX goes without power");
+  w32(0x16f210, 0x52000000 | 1 << 19);
+  check(r32(0x16f210) >> 18 & 1, "AUX's power doesn't come");
+  int n = aux((u8[]){0x90, 0, 0, 15}, 4, a);
+  check(n == 17 && a[0] == 0 && a[1] == 0x12 && a[2] == 0x14 && (a[3] & 31) == 4, "what it can is %d: %02x %02x %02x %02x", n, a[0], a[1], a[2], a[3]);
+  // Its EDID, sixteen bytes at a time.
+  u8 e[128];
+  n = aux((u8[]){0x40, 0, 0x50, 0, 0}, 5, a);
+  check(n == 1 && a[0] == 0, "nobody's at 50 over AUX (%d, %02x)", n, a[0]);
+  for (u32 i = 0; i < 128; i += 16) {
+    n = aux((u8[]){i < 112 ? 0x50 : 0x10, 0, 0x50, 15}, 4, a);
+    check(n == 17 && a[0] == 0, "the EDID's bytes from %u don't come (%d, %02x)", i, n, a[0]);
+    memcpy(e + i, a + 1, 16);
+  }
+  u8 sum = 0;
+  for (u32 i = 0; i < 128; i++) sum = (u8)(sum + e[i]);
+  check(sum == 0 && e[0] == 0 && e[1] == 255 && e[19] == 4 && e[20] >> 7, "the EDID over AUX isn't one");
+  n = aux((u8[]){0x10, 0, 0x33, 0}, 4, a);
+  check(n == 1 && a[0] >> 4 == 4, "somebody answers at 33 (%d, %02x)", n, a[0]);
+  check(!said("WRONG"), "a right request is called wrong");
+
+  // A link: nothing's recovered without a signal, nor at another rate; then the clock, then all.
+  struct port *q = &c->display->port[TC1];
+  dpcd_put(0x100, 10), dpcd_put(0x101, 0x84), dpcd_put(0x102, 0x21);
+  check(dpcd_status() == 0, "a link is trained without a signal");
+  poke(c, 0x60400, 1u << 31 | q->select << 27 | 2 << 24);
+  poke(c, q->ddi, 1u << 31 | 3 << 1);
+  poke(c, 0x60540, 1u << 31);
+  q->on = true;
+  q->clock = 540000;
+  check(dpcd_status() == 0 && said("can't be trained"), "a link at twice its rate is trained");
+  q->clock = 270000;
+  check(dpcd_status() == 0x1111, "pattern 1 gives %06x", dpcd_status());
+  dpcd_put(0x102, 0x22);
+  check(dpcd_status() == 0, "pattern 2 is found in pattern 1");
+  poke(c, 0x60540, 1u << 31);
+  dpcd_put(0x102, 0x21);
+  poke(c, 0x60540, 1u << 31 | 1 << 8);
+  dpcd_put(0x102, 0x22);
+  check(dpcd_status() == 0x017777, "pattern 2 gives %06x", dpcd_status());
+  dpcd_put(0x100, 20);
+  check(dpcd_status() == 0, "it stays trained at another rate");
+  display_reset(c);
+}
+
+static int finish(void) {
+  if (checks_failed == 0) return 0;
+  fflush(stderr);
+  rewind(said_to);
+  for (char line[1000]; fgets(line, sizeof line, said_to) != NULL;)
+    if (strncmp(line, "tests/", 6) == 0) fputs(line, stdout);
+  printf("%d of the display's checks failed (tmp/display-said.txt has what the card said)\n", checks_failed);
+  return 1;
+}
+
+int main(int n, char **args) {
+  const bool dp = n > 1 && strcmp(args[1], "dp") == 0;
+  card.o.monitor = dp ? MONITOR_DP : MONITOR_HDMI;
   said_to = freopen("tmp/display-said.txt", "w+", stderr);
   card_new(c);
   config_write(c, 4, &(u16){6}, 2);
+  if (dp) {
+    test_displayport();
+    return finish();
+  }
   check(strcmp(display_status(c), "1920x1080 at 60 Hz on TC3") == 0, "it begins with %s", display_status(c));
   check(!said("WRONG"), "the firmware's own state is called wrong");
   test_time();
@@ -344,11 +459,6 @@ int main(void) {
   test_by_hand();
   test_dsb();
   test_mistakes();
-  if (checks_failed == 0) return 0;
-  fflush(stderr);
-  rewind(said_to);
-  for (char line[1000]; fgets(line, sizeof line, said_to) != NULL;)
-    if (strncmp(line, "tests/", 6) == 0) fputs(line, stdout);
-  printf("%d of the display's checks failed (tmp/display-said.txt has what the card said)\n", checks_failed);
-  return 1;
+  test_plug();
+  return finish();
 }
