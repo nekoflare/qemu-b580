@@ -50,7 +50,7 @@ struct irq {
   /** What INTR_IDENTITY_REG says, and what was asked for. */
   u32 identity[2];
   int asked[2];
-  bool display;
+  bool display, csc;
   /** Whether the master had something and was on, when last looked at. */
   bool high;
 };
@@ -63,6 +63,7 @@ static u32 half(struct card *c, struct half h) {
 static u32 master(struct card *c) {
   const struct irq *q = c->irq;
   u32 v = (q->set[0] != 0) | (q->set[1] != 0) << 1;
+  if (q->csc) v |= BIT(10);
   if (q->display) v |= BIT(16);
   if (peek(c, 0x10017c) != 0) v |= BIT(26);
   if (peek(c, 0x100178) != 0) v |= BIT(27);
@@ -87,6 +88,10 @@ void irq_raise(struct card *c, enum source from, u32 reasons) {
 }
 void irq_display(struct card *c, bool pending) {
   c->irq->display = pending;
+  signal_now(c);
+}
+void irq_csc(struct card *c, bool high) {
+  c->irq->csc = high;
   signal_now(c);
 }
 void irq_errors(struct card *c) { signal_now(c); }

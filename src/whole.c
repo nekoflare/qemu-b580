@@ -82,6 +82,7 @@ static u32 pcode_data_write(struct card *c, struct reg *r, u32 now, u32 old) {
 }
 
 void whole_reset(struct card *c) {
+  csc_reset(c);
   never(c, pcode_done, NULL);
   never(c, driver_reset, NULL);
 }
@@ -138,4 +139,5 @@ void whole_new(struct card *c) {
   reg(c, 0x138128, "PCODE_DATA0", 1, ONES)->write = pcode_data_write;
   reg(c, 0x13812c, "PCODE_DATA1", 0, ONES)->write = pcode_data_write;
   soc_new(c);
+  csc_new(c);
 }

@@ -258,6 +258,7 @@ struct card {
   struct said *said;
   struct gt *gt;
   struct irq *irq;
+  struct csc *csc;
   struct guc *guc;
   struct engines *engines;
   struct render *render;
