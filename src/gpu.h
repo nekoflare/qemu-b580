@@ -93,6 +93,7 @@ _Static_assert(sizeof(struct gpu_push) == 136 && offsetof(struct gpu_push, start
  *       u32 page = u32(va >> 12) & 511;
  *       u64 e = r.pages == 0 ? r.to : r.pages[page];     // r.pages: the GPU's address of a u64[512]
  *       if (!(e & GPU_THERE) || (write && !(e & GPU_WRITES))) return 0;
+ *       if (write) u32(r.marks[page]) = 1;               // the GPU's address of a u32[512]: that somebody wrote to that page
  *       return (e & ~4095) + (r.pages == 0 ? va & 0x1fffff : va & 4095);
  *     }
  *     return 0;
@@ -109,8 +110,7 @@ enum { GPU_PROBES = 4, GPU_THERE = 1, GPU_WRITES = 2 };
 struct gpu_region {
   /** Its number + 1; 0: empty. */
   u32 region, unused;
-  u64 pages, to;
-  u64 unused2;
+  u64 pages, to, marks;
 };
 _Static_assert(sizeof(struct gpu_region) == 32, "SPIR-V counts on it");
 
@@ -187,6 +187,8 @@ struct gpu_can {
   bool fma16, fma32, fma64;
   /** Atomics of 64 bits in buffers, and in shared memory; of floats: add, and min and max, of 32 bits in buffers. */
   bool atomics64, shared_atomics64, float_add, float_min_max;
+  /** Shared memory may be a Block with offsets, seen as numbers of several sizes, 8 and 16 bits too (SPV_KHR_workgroup_memory_explicit_layout). */
+  bool shared_bytes;
   /** Subgroup sizes that can be asked for. */
   u32 subgroup_least, subgroup_most;
   /** Invocations of a workgroup, and bytes of shared memory, at the most. */
