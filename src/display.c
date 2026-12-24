@@ -172,6 +172,15 @@ struct pipe *lit(struct card *c) {
   return NULL;
 }
 
+bool display_pointer(struct card *c) {
+  catch_up(c);
+  const struct port *q = monitor_port(c);
+  for (int i = 0; q != NULL && i < PIPES; i++) {
+    const struct pipe *p = &c->display->pipe[i];
+    if (p->runs && p->port == q && p->layer[0].on) return true;
+  }
+  return false;
+}
 const char *display_status(struct card *c) {
   struct display *d = c->display;
   catch_up(c);

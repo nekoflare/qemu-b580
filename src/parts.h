@@ -11,6 +11,7 @@
 //   eu.c       an execution unit's thread: the instructions
 //   display.c  pipes, planes, pointers, ports, the monitor
 //   window.c   what the monitor shows, in a window or a file
+//   input.c    what's typed and clicked there, for the guest
 #pragma once
 #include "b580.h"
 
@@ -229,9 +230,31 @@ const char *display_status(struct card *c);
 /** The monitor's cable is put in, or pulled; whether it's in. */
 void display_plug(struct card *c, bool in);
 bool display_plugged(struct card *c);
+/** The guest has the display draw a pointer of its own there. (One that it draws itself isn't known here.) */
+bool display_pointer(struct card *c);
 /** What keeps a page of the GGTT in use (a plane's name), or NULL. */
 const char *display_uses(struct card *c, u32 page);
 bool window_open(struct card *c);
 /** Shows what's new, and takes the window's events: false once it was closed. */
 bool window_turn(struct card *c);
 bool picture_write(struct card *c, const char *path);
+
+// ----------------------------------------------------------------- input.c
+
+enum button { BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, BUTTON_EXTRA, WHEEL_UP, WHEEL_DOWN, WHEEL_LEFT, WHEEL_RIGHT, BUTTON_KINDS };
+/** The pointer's places go from 0 to this, over all of the picture. */
+enum { INPUT_MOST = 0x7fff };
+/** What's typed and clicked goes to the guest by QEMU's QMP socket, whoever is there and whenever; false: that's too long a path. */
+bool input_open(struct card *c, const char *path);
+/** All of these do nothing without that. A key is numbered as USB numbers it. */
+void input_key(struct card *c, u32 usage, bool down);
+void input_button(struct card *c, enum button b, bool down);
+/** One tick. */
+void input_wheel(struct card *c, enum button b);
+void input_move(struct card *c, u32 x, u32 y);
+/** Lets go of all that's down. */
+void input_release(struct card *c);
+/** Sends and hears what there is, and waits for nothing. To be called some times a second at least, and after what happened. */
+void input_turn(struct card *c);
+/** Why nothing gets to the guest; NULL: it does, or nobody wants that. */
+const char *input_status(struct card *c);

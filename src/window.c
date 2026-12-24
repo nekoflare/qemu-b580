@@ -158,10 +158,14 @@ struct window {
   SDL_Renderer *renderer;
   SDL_Texture *texture;
   u32 width, height;
-  char title[256];
+  char title[400];
   /** When it's drawn next, and when it was opened. */
   u64 next, opened;
   bool calm;
+  /** The pointer is over the picture; the host's isn't shown. */
+  bool over, hidden;
+  /** Parts of the wheel's ticks that touchpads give. */
+  float wheel_x, wheel_y;
 };
 
 bool window_open(struct card *c) {
@@ -193,9 +197,9 @@ bool window_open(struct card *c) {
 static void draw(struct card *c, struct window *w) {
   u32 width = 0, height = 0;
   const u32 *pixels = display_picture(c, &width, &height);
-  const char *status = display_status(c);
+  const char *status = display_status(c), *deaf = input_status(c);
   char title[sizeof w->title];
-  snprintf(title, sizeof title, "B580: %s", status);
+  snprintf(title, sizeof title, "B580: %s%s%s", status, deaf != NULL ? "; " : "", deaf != NULL ? deaf : "");
   if (strcmp(title, w->title) != 0) {
     memcpy(w->title, title, sizeof title);
     SDL_SetWindowTitle(w->window, title);
@@ -203,6 +207,7 @@ static void draw(struct card *c, struct window *w) {
   SDL_SetRenderDrawColor(w->renderer, 0, 0, 0, 255);
   SDL_RenderClear(w->renderer);
   if (pixels == NULL) {
+    w->over = false;
     SDL_SetRenderLogicalPresentation(w->renderer, 0, 0, SDL_LOGICAL_PRESENTATION_DISABLED);
     SDL_SetRenderDrawColor(w->renderer, 150, 150, 150, 255);
     SDL_RenderDebugText(w->renderer, 16, 16, status);
@@ -222,12 +227,61 @@ static void draw(struct card *c, struct window *w) {
   SDL_RenderPresent(w->renderer);
 }
 
+/** Where the pointer is on the picture, for a tablet: beside it, at its edge. */
+static void move(struct card *c, struct window *w, float x, float y) {
+  float px, py;
+  w->over = false;
+  if (w->texture == NULL || !SDL_RenderCoordinatesFromWindow(w->renderer, x, y, &px, &py)) return;
+  w->over = px >= 0 && py >= 0 && px < (float)w->width && py < (float)w->height;
+  const float right = (float)w->width - 1, down = (float)w->height - 1;
+  px = SDL_clamp(SDL_floorf(px), 0, right);
+  py = SDL_clamp(SDL_floorf(py), 0, down);
+  input_move(c, (u32)(px * INPUT_MOST / right + 0.5f), (u32)(py * INPUT_MOST / down + 0.5f));
+}
+/** Whole ticks of it, a few at a time at the most. */
+static void wheel(struct card *c, float *held, float by, enum button up, enum button down) {
+  *held = SDL_clamp(*held + by, -8.0f, 8.0f);
+  for (; *held >= 1; *held -= 1) input_wheel(c, up);
+  for (; *held <= -1; *held += 1) input_wheel(c, down);
+}
+/** For the guest: keys by their place, and the pointer. The host's own shortcuts never get here, as nothing is grabbed. */
+static void event(struct card *c, struct window *w, const SDL_Event *e) {
+  switch (e->type) {
+  case SDL_EVENT_KEY_DOWN:
+  case SDL_EVENT_KEY_UP:
+    // (A guest repeats keys itself.)
+    if (!e->key.repeat) input_key(c, e->key.scancode, e->key.down);
+    break;
+  case SDL_EVENT_MOUSE_MOTION: move(c, w, e->motion.x, e->motion.y); break;
+  case SDL_EVENT_MOUSE_BUTTON_DOWN:
+  case SDL_EVENT_MOUSE_BUTTON_UP: {
+    static const enum button is[] = {[SDL_BUTTON_LEFT] = BUTTON_LEFT, [SDL_BUTTON_MIDDLE] = BUTTON_MIDDLE, [SDL_BUTTON_RIGHT] = BUTTON_RIGHT,
+                                     [SDL_BUTTON_X1] = BUTTON_SIDE, [SDL_BUTTON_X2] = BUTTON_EXTRA};
+    if (e->button.button == 0 || e->button.button >= COUNT(is)) break;
+    move(c, w, e->button.x, e->button.y);
+    // (Beside the picture nothing is clicked, only let go of.)
+    if (w->over || !e->button.down) input_button(c, is[e->button.button], e->button.down);
+    break;
+  }
+  case SDL_EVENT_MOUSE_WHEEL:
+    if (!w->over) break;
+    wheel(c, &w->wheel_y, e->wheel.y, WHEEL_UP, WHEEL_DOWN);
+    wheel(c, &w->wheel_x, e->wheel.x, WHEEL_RIGHT, WHEEL_LEFT);
+    break;
+  case SDL_EVENT_WINDOW_MOUSE_LEAVE: w->over = false; break;
+  // The rest of what's done with those keys is somebody else's to hear.
+  case SDL_EVENT_WINDOW_FOCUS_LOST: input_release(c); break;
+  default: break;
+  }
+}
+
 bool window_turn(struct card *c) {
   struct window *w = c->window;
   for (SDL_Event e; SDL_PollEvent(&e);) {
     if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return false;
-    // U: the monitor's cable, out and in again.
-    if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_U && !e.key.repeat) display_plug(c, !display_plugged(c)), w->next = 0;
+    if (c->o.input != NULL) event(c, w, &e);
+    // U: the monitor's cable, out and in again, unless it's the guest's to know. (SIGUSR2 does it, too.)
+    else if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_U && !e.key.repeat) display_plug(c, !display_plugged(c)), w->next = 0;
     if (e.type == SDL_EVENT_WINDOW_EXPOSED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) w->next = 0;
   }
   const u64 now = now_ns(c);
@@ -238,6 +292,13 @@ bool window_turn(struct card *c) {
   }
   if (now < w->next) return true;
   draw(c, w);
+  // Two pointers are one too many, if the guest has one of its own on the screen and moves it.
+  const bool hide = w->over && c->o.input != NULL && input_status(c) == NULL && display_pointer(c);
+  if (hide != w->hidden) {
+    w->hidden = hide;
+    if (hide) SDL_HideCursor();
+    else SDL_ShowCursor();
+  }
   // At most 60 times a second, and a sixth of the card's time: its one thread has a guest to answer.
   const u64 took = now_ns(c) - now;
   w->next = now + (took * 6 > 16 * MS ? took * 6 : 16 * MS);

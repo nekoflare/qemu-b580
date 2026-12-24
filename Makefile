@@ -11,9 +11,9 @@ else
 O = obj
 B580 = b580
 endif
-# The window is SDL3's, if it's installed: only src/window.c has to do with that.
+# The window is SDL3's, if it's installed: only src/window.c has to do with that, and its test.
 ifeq ($(shell pkg-config --exists sdl3 && echo yes),yes)
-$(O)/window.o: CFLAGS += -DHAVE_SDL3 $(shell pkg-config --cflags sdl3)
+$(O)/window.o $(O)/tests/input.o: CFLAGS += -DHAVE_SDL3 $(shell pkg-config --cflags sdl3)
 LDLIBS += $(shell pkg-config --libs sdl3)
 endif
 OBJ = $(patsubst src/%.c,$(O)/%.o,$(wildcard src/*.c))

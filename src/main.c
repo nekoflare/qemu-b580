@@ -1,6 +1,7 @@
 // b580: an Intel Arc B580 for QEMU, by its vfio-user-pci.
 #define _GNU_SOURCE
 #include "parts.h"
+#include <errno.h>
 #include <getopt.h>
 #include <signal.h>
 #include <stdio.h>
@@ -37,6 +38,7 @@ static _Noreturn void usage(int e) {
           "  -device '{\"driver\":\"vfio-user-pci\",\"socket\":{\"type\":\"unix\",\"path\":\"SOCKET\"}}'\n\n"
           "  --rom FILE          the option ROM (rom/b580.rom beside this program, if make rom has made it; none: without one)\n"
           "  --window            shows the monitor in a window\n"
+          "  --input SOCKET      what's typed and clicked in the window goes to the guest, by QEMU's -qmp unix:SOCKET,server=on,wait=off\n"
           "  --monitor KIND      what's plugged in: hdmi (as it is unless said), dp, none; SIGUSR2 pulls its cable, or puts it in again\n"
           "  --picture FILE      writes what the monitor shows there in the end, and at SIGUSR1\n"
           "  --fatal KIND        stops the card at the first that's said of a kind: wrong, danger, unknown\n"
@@ -66,13 +68,14 @@ int main(int n, char **args) {
       {"bar2", required_argument, NULL, 'b'},    {"vram", required_argument, NULL, 'm'},
       {"explain", no_argument, NULL, 'e'},       {"messages", no_argument, NULL, 'M'},
       {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
-      {"verbose", no_argument, NULL, 'v'},
+      {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
       {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
       {NULL, 0, NULL, 0},
   };
   for (int o; (o = getopt_long(n, args, "vh", options, NULL)) != -1;) switch (o) {
     case 'r': c->o.rom = optarg; break;
     case 'w': c->o.window = true; break;
+    case 'i': c->o.input = optarg; break;
     case 'p': c->o.picture = optarg; break;
     case 'v': c->o.verbose = true; break;
     case 't': c->o.trace = c->o.watch_ggtt = true; break;
@@ -102,7 +105,7 @@ int main(int n, char **args) {
     case 'h': usage(0);
     default: usage(2);
     }
-  if (optind != n - 1) usage(2);
+  if (optind != n - 1 || (c->o.input != NULL && !c->o.window)) usage(2);
   c->o.socket = args[optind];
   if (c->o.rom == NULL) c->o.rom = own_rom();
   else if (strcmp(c->o.rom, "none") == 0) c->o.rom = NULL;
@@ -127,6 +130,10 @@ int main(int n, char **args) {
   sigaddset(&signals, SIGUSR2);
   sigaddset(&signals, SIGUSR2);
   sigprocmask(SIG_BLOCK, &signals, NULL);
+  if (c->o.input != NULL && !input_open(c, c->o.input)) {
+    fprintf(stderr, "b580: %s: %s\n", c->o.input, strerror(ENAMETOOLONG));
+    return 1;
+  }
   if (c->o.window && !window_open(c)) {
     fprintf(stderr, "b580: there's no window to be had\n");
     return 1;
@@ -140,6 +147,7 @@ int main(int n, char **args) {
         why = "its window was closed";
         break;
       }
+      input_turn(c);
       if (next < 0 || next > TURN) next = TURN;
     }
     if (asked && c->o.picture != NULL) picture_write(c, c->o.picture);
@@ -148,6 +156,9 @@ int main(int n, char **args) {
     plugs = 0;
     vfu_serve(c, next);
   }
+  // (Alt and F4 may have closed the window: the guest isn't to go on with them down.)
+  input_release(c);
+  input_turn(c);
   if (c->o.picture != NULL) picture_write(c, c->o.picture);
   fprintf(stderr, "the card ends: %s\n", why);
   vfu_end(c);

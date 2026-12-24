@@ -222,6 +222,8 @@ struct options {
   u32 fatal;
   /** A window for the monitor. */
   bool window;
+  /** QEMU's QMP socket, for what's typed and clicked in the window; NULL: that goes nowhere. */
+  const char *input;
   /** What's plugged in: a monitor on HDMI, one on DisplayPort, or none. */
   enum { MONITOR_HDMI, MONITOR_DP, MONITOR_NONE } monitor;
   /** Where a picture of the monitor is written at the end, and at SIGUSR1; NULL: nowhere. */
@@ -280,6 +282,7 @@ struct card {
   struct render *render;
   struct display *display;
   struct window *window;
+  struct input *input;
   /** Work that goes on whenever there's nothing else: each gives whether it has more. */
   bool (*work[8])(struct card *c);
   int works;
