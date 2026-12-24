@@ -104,13 +104,14 @@ void regs_reset(struct card *c) {
   for (u32 i = 0; i < c->regs->n; i++) poke(c, c->regs->all[i]->at, c->regs->all[i]->reset);
 }
 
-static bool reachable(struct card *c, struct reg *r, const char *how) {
-  if (gt_held(c, r->domain)) return true;
-  const bool there_ = awake(c, r->domain);
-  say(c, WRONG, "%s (%x) is %s without its forcewake domain (%s): it may sleep, and then reads as 0 and takes no writes%s", r->name,
-      r->at, how, domain_name(r->domain), there_ ? "" : ", as now");
+bool reg_reached(struct card *c, const struct reg *r, enum domain d, enum kind kind, const char *how) {
+  if (gt_held(c, d)) return true;
+  const bool there_ = awake(c, d);
+  say(c, kind, "%s (%x) is %s without its forcewake domain (%s): it may sleep, and then reads as 0 and takes no writes%s", r->name, r->at,
+      how, domain_name(d), there_ ? "" : ", as now");
   return there_;
 }
+static bool reachable(struct card *c, const struct reg *r, const char *how) { return reg_reached(c, r, r->domain, WRONG, how); }
 
 /** Copies of a steered register, for once they differ. */
 enum { COPIES = 32 * 16 };

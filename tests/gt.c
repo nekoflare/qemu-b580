@@ -20,6 +20,20 @@ int main(void) {
   struct client *k = client_start(NULL);
   client_enable(k);
 
+  // Performance counters are switched off without forcewake, as xe does it when it starts (__xe_oa_init_oa_units): no mistake. On, it's one.
+  static const u32 units[4] = {0xdaf4, 0x393194, 0x394194, 0x394994};
+  for (u32 i = 0; i < COUNT(units); i++) {
+    wr32(k, units[i], 0);
+    wr32(k, units[i] + 4, 0x40004000);
+  }
+  check(!client_said(k, "WRONG"), "xe's way of switching the counters off is called wrong");
+  check(client_said(k, "OAG_OACONTROL (daf4) is written without its forcewake domain (GT)"), "there isn't even a note of it");
+  // (The first WRONG there is, so it's this one's.)
+  wr32(k, 0xdaf4, 1);
+  check(client_said(k, "WRONG"), "counters are switched on without forcewake, and nobody minds");
+  wr32(k, 0xdb00, 0x40);
+  check(client_said(k, "OAG_OAHEADPTR (db00) is written without its forcewake domain (GT)"), "what's only written in use needs it");
+
   // Asleep it may be, and is said; then it's woken, each domain by itself.
   rd32(k, 0x9120);
   check(client_said(k, "FUSE2 (9120) is read without its forcewake domain (GT)"), "nothing's said of a GT that may sleep");

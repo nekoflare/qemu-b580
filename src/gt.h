@@ -13,6 +13,8 @@ static inline int gt_of(u32 at) {
 /** Whether the driver has the domain awake: if not, what it does there may go wrong, even if the domain happens not to sleep (awake()). */
 bool gt_held(struct card *c, enum domain d);
 const char *domain_name(enum domain d);
+/** Whether an access gets to a register of that domain; it's said, as `kind`, if the driver doesn't hold it. */
+bool reg_reached(struct card *c, const struct reg *r, enum domain d, enum kind kind, const char *how);
 /** Whether a GT's GuC runs (0: the main one's): it steers, and has things sleep, by itself then. */
 bool gt_guc_runs(struct card *c, int gt);
 
