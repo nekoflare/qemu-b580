@@ -84,6 +84,21 @@ can see what the firmware left.
 OVMF is in the package `edk2-ovmf` or `ovmf` of most distributions, somewhere in
 `/usr/share`.
 
+**The disk can't be read, now and then** (`BdsDxe: failed to load Boot0002 ... Not
+Found`, or a boot loader that can't open its files): that's not the card, and
+happens without it. QEMU 10.2 to 11.1 at least, where they use io_uring, can sleep
+through the end of a read of the disk after UEFI has written one of its variables.
+Start QEMU without io_uring, then it doesn't:
+
+```sh
+enosys -s io_uring_setup qemu-system-x86_64 ...      # enosys is util-linux's
+```
+
+`tests/uefi.sh` and `tests/live.sh` do that where there's `enosys`. (What's started
+so gets no more rights by set-user-ID programs, as `-nic bridge` needs.)
+[qemu-wakeup.md](qemu-wakeup.md) has what's wrong there, and `PLAIN=1
+tests/stick.sh` tells whether your QEMU still has it.
+
 ### Keyboard and mouse
 
 With `-vga none` QEMU has no window to type in; the card's has to do. Give both the
