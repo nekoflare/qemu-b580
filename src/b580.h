@@ -11,6 +11,7 @@
 //
 //   vfu.c      the socket: regions, interrupts, the guest's memory
 //   pci.c      configuration space
+//   flash.c    the flash, as registers read it: the option ROM
 //   regs.c     the table of registers, forcewake, steering
 //   mem.c      video memory, the guest's memory
 //   gt_tables.c  the GGTT, address spaces, their TLBs
@@ -197,6 +198,10 @@ bool bus_master(struct card *c);
 bool pci_decodes(struct card *c, const char *what);
 /** Whether an MSI may go out now. One that's masked is kept until it isn't. */
 bool msi_goes(struct card *c);
+
+// ----------------------------------------------------------------- flash.c
+
+void flash_new(struct card *c);
 
 // ------------------------------------------------------------------- vfu.c
 

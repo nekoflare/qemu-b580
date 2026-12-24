@@ -13,6 +13,7 @@ void card_new(struct card *c) {
   mem_new(c);
   regs_new(c);
   pci_new(c);
+  flash_new(c);
   whole_new(c);
   gt_new(c);
   irq_new(c);

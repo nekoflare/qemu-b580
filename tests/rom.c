@@ -332,6 +332,17 @@ int main(void) {
     check(v == u32_at(rom, at), "the flash has %08x at %x, not %08x", v, at, u32_at(rom, at));
   }
 
+  // The descriptor says that there's an option ROM, which may be read and not written (mtd_intel_dg.c).
+  const struct {
+    u32 at, is;
+  } words[] = {{0x10, 0x0ff0a55a}, {0x18, 0x08}, {0x8c, 0x00080100}, {0x6c, 0x05ff0400}, {0x48, 0x7fff}};
+  wr32(k, 0x102084, 0);
+  for (u32 i = 0; i < COUNT(words); i++) {
+    wr32(k, 0x102080, words[i].at);
+    const u32 v = rd32(k, 0x102040);
+    check(v == words[i].is, "the flash's descriptor has %08x at %x, not %08x", v, words[i].at, words[i].is);
+  }
+
   driver();
   check(!client_said(k, "WRONG") && !client_said(k, "DANGER"), "the card complains");
   wr32(k, 0x102040, 0);
