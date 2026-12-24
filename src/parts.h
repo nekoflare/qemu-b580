@@ -101,35 +101,106 @@ void render_load(struct card *c, enum engine e, const void *from);
 // --------------------------------------------------------------------- eu.c
 
 /** Registers of 512 bits, as Xe2 has them. */
-enum { GRF_BYTES = 64, GRFS = 256 };
+enum { GRF_BYTES = 64, GRFS = 256, LANES = 32 };
+
+/** What a send says to a unit that isn't memory. Registers are checked: all of from and to is there. */
+struct message {
+  /** The unit (SFID), and both descriptors as they are in the end, whether they're from the instruction or a0. */
+  u32 sfid, descriptor, extended;
+  /** The extended descriptor is all of a bindless surface's offset (ExBSO); the instruction's own bits of it are here then. */
+  bool bindless;
+  u32 extra;
+  /** For how many lanes it's made (1 to 32), which of the thread's is the first of them, and which of them run: bit 0 is the first. */
+  u32 width, first, lanes;
+  /** It's the thread's last. */
+  bool ends;
+  /** The payload: two runs of registers, the second after the first; and where the answer goes, all of which counts as written then. */
+  const u8 *from[2];
+  u32 from_grfs[2];
+  u8 *to;
+  u32 to_grfs;
+};
+struct thread;
+/** false: it can't be, and has been said; the thread is stuck then. */
+typedef bool unit_fn(struct card *c, struct thread *t, const struct message *m);
+
+/** Registers that aren't general ones, one after the other in arf: eu.h says where which is. */
+enum { ARF_BYTES = 1408 };
+/**
+ * A thread: eu_begin() it, fill in the rest, put what it begins with into its registers by eu_give(), and eu_run() it. All it has is in
+ * here, so that there may be many who wait for each other at a barrier. Registers nobody gave it have what was in them before.
+ */
 struct thread {
   u8 grf[GRFS][GRF_BYTES];
-  /** Which registers were ever written: reading another is said. */
-  u8 written[GRFS];
-  /** Where its instructions are, by the GPU's addresses, and the address space. */
+  u8 arf[ARF_BYTES];
+  /** Which bytes were ever written, a bit each: reading others is said. */
+  u64 written[GRFS + ARF_BYTES / 64];
+
+  // Who it is. Whoever runs it fills these in, or leaves them 0.
   const struct job *job;
+  /** "pixel shader", for what's said. */
+  const char *kind;
+  /** Instruction Base Address and the kernel's start pointer: where its instruction 0 is. */
   u64 instructions;
-  u32 ip;
-  /** Lanes that run. */
-  u32 dispatched;
-  /** For the units a thread's messages go to. */
+  /** Registers it has: 128 or 256. 0: 128. */
+  u32 grfs;
+  /** Lanes that run from the start: the dispatch mask, or the vector mask where the state says so. */
+  u32 lanes;
+  /** sr0: where it runs and what it is, its priority, the dispatch mask (0: as lanes), the vector mask (0: as lanes). */
+  u32 sr0[4];
+  /** cr0.0 at the start: rounding (5:4), which denormals are kept (6: doubles, 7: floats, 10: halves), alternative floats (0). */
+  u32 cr0;
+  /** Its number among those that share a scratch surface: the one in r0.5. */
+  u32 number;
+  /** Surface State Base Address, Bindless Surface State Base Address, and where its binding table is (all of the address). */
+  u64 surfaces, bindless, binding_table;
+  /** Shared local memory of its group. */
+  u8 *slm;
+  u32 slm_bytes;
+  /** The URB, if its messages are to be carried out here: handles are places in it, in bytes. NULL: urb is asked. */
+  u8 *urb_bytes;
+  u32 urb_size;
+  /** For the units its messages go to. A unit that's NULL isn't there, and what's sent to it is said. */
   void *of;
-  /** false: it can't go on (a fault, said already). */
-  bool (*urb)(struct card *c, struct thread *t, const u32 *message);
-  bool (*pixel)(struct card *c, struct thread *t, const u32 *message);
-  bool (*sampler)(struct card *c, struct thread *t, const u32 *message);
+  unit_fn *urb;
+  /** The render cache, and the pixel interpolator. */
+  unit_fn *pixel;
+  unit_fn *sampler;
+  /** The gateway: a barrier (descriptor 2:0 is 4). Once all have come to it each one's `notified` is to be counted up. */
+  unit_fn *gateway;
+  /** Bindless dispatch (7) and ray tracing (8). */
+  unit_fn *rays;
+  u32 notified;
+
+  // How far it is.
+  u32 ip;
+  bool begun, ended;
+  /** Instructions it has carried out. */
+  u64 ran;
+  /** Where each lane goes on: eu.c's. */
+  u32 at[LANES];
 };
-/** What a send says: what those three are given, as u32s. */
-struct message {
-  u32 sfid, descriptor, extended, lanes;
-  bool ends;
-  u8 *to;
-  const u8 *from[2];
-  u32 to_grfs, from_grfs[2];
+enum ran {
+  /** Its last message was sent. */
+  ENDED,
+  /** It isn't through yet: it's to be run again. */
+  RUNS,
+  /** It waits at a barrier (sync.bar): to be run again once `notified` was counted up. */
+  WAITS,
+  /** It can't go on: that was said, with the instruction. */
+  STUCK,
 };
 void eu_new(struct card *c);
-/** Runs it until its end; false: it can't (said, with the instruction), or it doesn't end within `most` instructions. */
-bool eu_run(struct card *c, struct thread *t, u64 most);
+/** All as at the start, but what's in the registers. */
+void eu_begin(struct thread *t);
+/** Puts n bytes where register `grf` begins, `at` bytes on. */
+void eu_give(struct thread *t, u32 grf, u32 at, const void *from, u32 n);
+/** Goes on with it, for at most so many instructions. */
+enum ran eu_run(struct card *c, struct thread *t, u64 most);
+/** To be called before each draw and each dispatch: instructions in memory may be others than the last time. */
+void eu_look(struct card *c);
+/** A command invalidated the instruction cache. What was changed without that is said. */
+void eu_invalidate(struct card *c);
 
 // ------------------------------------------------------ display.c, window.c
 
