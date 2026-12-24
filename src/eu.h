@@ -7,6 +7,7 @@
 //   eu_slow.c    arithmetic, a lane at a time: every instruction and type
 //   eu_fast.c    the same for sixteen lanes at once, for what's usual
 //   eu_math.c    the math unit's functions, and the systolic array
+//   eu_jit*.c    programs as the host's own code, for threads nobody looks at
 //   eu_closely.c those threads that are looked at closely: registers nobody
 //                wrote, and all that's asked of each instruction there
 //   eu_waits.c   what has to be waited for, and whether it was
@@ -277,11 +278,16 @@ struct step {
   u8 said;
   /** Threads that began with it. */
   u32 threads;
+  /** Of what a program begins with: instructions done one by one since it was last looked at whether to translate it, how many that takes, and
+   * how many of the program were known then. */
+  u32 slow, enough, known;
+  /** Translated code begins here; NULL: it doesn't. */
+  const struct landing *landing;
   /** Of a send, for threads that aren't looked at closely: eu_send(), or one that's quicker as it knows what the descriptor says. */
   send_fn *send;
   /** What that one knows: eu_mem.c's. */
   struct sending *sending;
-  // eu_fast.c's.
+  // eu_fast.c's: NULL if it's nothing for that.
   void (*kernel)(void *to, const void *const *from, u32 rows, u32 pick);
   /** Which lanes' results hold for the condition; NULL: nobody asks. */
   u32 (*condition)(const void *result, u32 rows);
@@ -295,6 +301,8 @@ struct step {
   u8 rows;
   /** kernel can write where the result goes, if all lanes run. */
   bool direct;
+  /** There's no kernel, but it's half of a multiplication of 32 bits by 32: a mul to the accumulator, or the macl (or mach) after it. */
+  bool wide;
   /** eu_closely.c's, from when a thread that's looked at closely first came here. */
   struct facts *facts;
 };
@@ -304,6 +312,48 @@ u32 eu_predicated(const struct thread *t, const struct step *s);
 /** What float arithmetic does with small numbers and halves, as cr0 has it: from here until eu_leave(). */
 u32 eu_enter(u32 cr0, bool doubles);
 void eu_leave(u32 was);
+
+// --------------------------------------------------------------- translation
+
+struct jit;
+/** A host's thread's own; NULL: this one can't. */
+struct jit *eu_jit_new(void);
+/** Steps, and what was kept with them, are thrown away. */
+void eu_jit_forget(struct jit *j);
+/** Translates what's known of a thread's program, from an instruction on, if it ran often enough for that: ran instructions so far. */
+enum built {
+  BUILT,
+  /** There's nothing new, or it's too early. */
+  NOT_YET,
+  /** It's not for this: too large, or too odd. */
+  NEVER,
+  /** All has to be thrown away first. */
+  NO_ROOM,
+} eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 root, u32 ran, u32 *known);
+/** Lanes whose place is the thread's; that wait; and of those, that left a loop. */
+struct whose {
+  u32 active, waiting, left;
+  /** What eu_special() is given. */
+  void *run;
+};
+/** Goes on in translated code, for `most` instructions at most. false: it can't, and nothing's changed. */
+bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct landing *l, struct whose *w, u64 most, enum ran *ran);
+
+// (What that needs of eu.c.)
+struct code_page;
+/** An instruction of the thread's program that has been read, and is still there: with the page it's on, and the next if part of it is there. */
+struct step *eu_known(struct card *c, struct thread *t, u32 ip, struct code_page *page[2]);
+/** Whether pages are as they were read: looked says when that was found last. */
+bool eu_same_pages(struct card *c, struct thread *t, struct code_page *const *pages, u32 n, u64 *looked);
+/** One that isn't arithmetic: gives an enum ran. The thread's ip is at it. */
+u64 eu_special(void *run, struct step *s, u32 active);
+/** Tells that a jump goes over a place where a lane waits. */
+void eu_passes_by(struct card *c, struct thread *t, struct step *s, u32 at, u32 lane);
+/** How shaders are carried out, for tests: arithmetic by eu_slow() alone; and what's translated: as is best, nothing, or all at once. */
+extern struct eu_ways {
+  bool slow;
+  enum { TRANSLATED, NOT_TRANSLATED, TRANSLATED_AT_ONCE } jit;
+} eu_ways;
 
 // ----------------------------------------------------------------- messages
 
