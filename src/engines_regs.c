@@ -11,7 +11,8 @@
 u32 engine_offset(const struct engine_state *e, u32 at, bool of_engine) {
   at &= 0x7ffffc;
   if (!of_engine) return at;
-  // Images have whole addresses with bit 19, one engine's for all of its class: so it's no sum. xe_lrc.c, set_offsets().
+  // Images have whole addresses with bit 19, one engine's for all of its class: so it's no sum. xe_lrc.c,
+  // set_offsets().
   if (is_media(e)) return e->info->base + (at & (at >= 0x1c0000 ? 0x3fff : 0xffff));
   return e->info->base + (at & 0x1fff);
 }
@@ -40,8 +41,8 @@ static const struct range PROGRAMS[] = {
 };
 /** The same of render's that aren't at its base. */
 static const struct range RENDERS[] = {
-    {0x4400, 0x4414, true}, {0x5200, 0x528c, true}, {0x6204, 0x6208, true}, {0x6604, 0x6604, true}, {0x7000, 0x7018, true},
-    {0x7300, 0x7304, true}, {0x731c, 0x731c, true},
+    {0x4400, 0x4414, true}, {0x5200, 0x528c, true}, {0x6204, 0x6208, true}, {0x6604, 0x6604, true},
+    {0x7000, 0x7018, true}, {0x7300, 0x7304, true}, {0x731c, 0x731c, true},
 };
 static enum may may(struct card *c, const struct engine_state *e, u32 at, bool write) {
   if (privileged(e)) return YES;
@@ -54,7 +55,9 @@ static enum may may(struct card *c, const struct engine_state *e, u32 at, bool w
   }
   for (u32 i = 0; i < COUNT(PROGRAMS); i++)
     if (off >= PROGRAMS[i].from && off <= PROGRAMS[i].to) return !write || PROGRAMS[i].written ? YES : NO;
-  if (off < 0x1000) return NO;
+  // (Any engine's: another's as little as its own.)
+  for (enum engine i = 0; i < ENGINES; i++)
+    if (at >= ENGINE[i].base && at < ENGINE[i].base + 0x1000) return NO;
   if ((at >= 0x4400 && at < 0x4600)) return YES;
   if (is_render(e))
     for (u32 i = 0; i < COUNT(RENDERS); i++)
@@ -76,8 +79,10 @@ u32 engine_get(struct card *c, struct engine_state *e, u32 at) {
   struct reg *r = reg_find(c, at);
   const u32 off = at - e->info->base;
   if (may(c, e, at, false) == NO) {
-    engine_say(c, e, WRONG, "reads %s (%x), which a program's batch may not: it gets 0 (the kernel lets it by RING_FORCE_TO_NONPRIV)",
-               name_of(found), at);
+    engine_say(
+        c, e, WRONG,
+        "reads %s (%x), which a program's batch may not: it gets 0 (the kernel lets it by RING_FORCE_TO_NONPRIV)",
+        name_of(found), at);
     return 0;
   }
   const u32 *t = tiled(e, at);
@@ -93,8 +98,9 @@ u32 engine_get(struct card *c, struct engine_state *e, u32 at) {
     const u32 s = own(c, e, 0xcc);
     if (s & BIT(30) && !gt_copy_there(r->steering, FIELD(s, 29, 23), FIELD(s, 22, 16))) {
       engine_say(c, e, WRONG,
-                 "reads %s (%x) of group %u, instance %u (CS_MMIO_GROUP_INSTANCE_SELECT is %08x), which this card hasn't: it's 0", r->name, at,
-                 FIELD(s, 29, 23), FIELD(s, 22, 16), s);
+                 "reads %s (%x) of group %u, instance %u (CS_MMIO_GROUP_INSTANCE_SELECT is %08x), which this card "
+                 "hasn't: it's 0",
+                 r->name, at, FIELD(s, 29, 23), FIELD(s, 22, 16), s);
       return 0;
     }
   }
@@ -107,26 +113,33 @@ void engine_set(struct card *c, struct engine_state *e, u32 at, u32 v) {
   switch (may(c, e, at, true)) {
   case NO:
     return engine_say(c, e, WRONG,
-                      "writes %08x to %s (%x), which a program's batch may not: nothing happens (the kernel lets it by RING_FORCE_TO_NONPRIV)", v,
-                      name_of(r), at);
+                      "writes %08x to %s (%x), which a program's batch may not: nothing happens (the kernel lets it by "
+                      "RING_FORCE_TO_NONPRIV)",
+                      v, name_of(r), at);
   case NOBODY_KNOWS:
-    if (r != NULL) engine_say(c, e, NOTE, "writes %08x to %s (%x) from a program's batch: whether it may isn't known here", v, r->name, at);
+    if (r != NULL)
+      engine_say(c, e, NOTE, "writes %08x to %s (%x) from a program's batch: whether it may isn't known here", v,
+                 r->name, at);
     break;
   case YES: break;
   }
   u32 *t = tiled(e, at);
   if (t != NULL) {
-    if (at % 0x80 == 0 && (v & 1)) engine_say(c, e, UNKNOWN, "switches tiled resources' own tables on (TRTT_CR): they aren't looked at here");
+    if (at % 0x80 == 0 && (v & 1))
+      engine_say(c, e, UNKNOWN, "switches tiled resources' own tables on (TRTT_CR): they aren't looked at here");
     *t = v;
   }
-  if (r == NULL) return engine_say(c, e, UNKNOWN, "writes %08x to a register at %x, which this card doesn't know", v, at);
+  if (r == NULL)
+    return engine_say(c, e, UNKNOWN, "writes %08x to a register at %x, which this card doesn't know", v, at);
   if (r->danger != NULL) return engine_say(c, e, DANGER, "writes %08x to %s (%x): %s", v, r->name, at, r->danger);
   switch (off) {
   case 0x30:
   case 0x34:
   case 0x38:
   case 0x3c:
-  case 0x244: return engine_say(c, e, WRONG, "writes %08x to %s (%x) of the ring it's read from: that's no way to change it", v, r->name, at);
+  case 0x244:
+    return engine_say(c, e, WRONG, "writes %08x to %s (%x) of the ring it's read from: that's no way to change it", v,
+                      r->name, at);
   case 0x3a8:
   case 0x3ac: {
     const u64 now = engine_clock(c, e);
@@ -137,8 +150,11 @@ void engine_set(struct card *c, struct engine_state *e, u32 at, u32 v) {
   }
   if (r->bits == 0) return engine_say(c, e, NOTE, "writes %08x to %s (%x), which can only be read", v, r->name, at);
   if (r->masked && v >> 16 == 0)
-    return engine_say(c, e, WRONG, "writes %08x to %s (%x): its upper 16 bits say which of the lower ones change, so none does", v, r->name, at);
-  const u32 changed = r->masked ? r->bits & v >> 16 : r->bits, old = peek(c, at), now = (old & ~changed) | (v & changed);
+    return engine_say(c, e, WRONG,
+                      "writes %08x to %s (%x): its upper 16 bits say which of the lower ones change, so none does", v,
+                      r->name, at);
+  const u32 changed = r->masked ? r->bits & v >> 16 : r->bits, old = peek(c, at),
+            now = (old & ~changed) | (v & changed);
   // (All copies of one that has some: a command has no other way.)
   poke(c, at, now);
   if (r->write != NULL) poke(c, at, r->write(c, r, now, old));

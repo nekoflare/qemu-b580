@@ -15,6 +15,7 @@
 // All of them take turns of a part of a millisecond, by the main loop. One
 // that waits looks again by a timer, at first soon and then less often.
 #include "engines.h"
+#include "render.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,13 +32,14 @@ static void put_where(char *s, size_t room, const struct engine_state *e) {
   const u32 *w = e->words;
   const u32 n = command_length(w[0]);
   size_t k = (size_t)snprintf(s, room, "%s (", command_name(w[0]));
-  for (u32 i = 0; i < n && i < 6 && k < room; i++) k += (size_t)snprintf(s + k, room - k, i == 0 ? "%08x" : " %08x", w[i]);
+  for (u32 i = 0; (i < n || i == 0) && i < 6 && k < room; i++)
+    k += (size_t)snprintf(s + k, room - k, i == 0 ? "%08x" : " %08x", w[i]);
   if (k < room) k += (size_t)snprintf(s + k, room - k, n > 6 ? " ...)" : ")");
   if (k >= room) return;
   if (e->depth == 0) snprintf(s + k, room - k, " at %x of its ring", (u32)e->command_at);
   else
-    snprintf(s + k, room - k, " at %llx of its batch%s%s", (unsigned long long)e->command_at, e->batch[e->depth - 1].ggtt ? " by the GGTT" : "",
-             e->depth > 1 ? ", within another" : "");
+    snprintf(s + k, room - k, " at %llx of its batch%s%s", (unsigned long long)e->command_at,
+             e->batch[e->depth - 1].ggtt ? " by the GGTT" : "", e->depth > 1 ? ", within another" : "");
 }
 /** What came before it, the last first. */
 static void put_before(char *s, size_t room, const struct engine_state *e) {
@@ -160,7 +162,8 @@ static bool batch_words(struct card *c, struct engine_state *e, u32 skip, u32 *t
     if (!v->good || v->ggtt != b->ggtt || at < v->from || at - v->from >= v->size) {
       u64 left = PAGE;
       const u64 page = at & ~(u64)(PAGE - 1);
-      const u8 *p = b->ggtt ? ggtt_page(c, (u32)page, false, e->info->name) : space_at(c, &e->space, page, &left, NULL, false, e->info->name);
+      const u8 *p = b->ggtt ? ggtt_page(c, (u32)page, false, e->info->name)
+                            : space_at(c, &e->space, page, &left, NULL, false, e->info->name);
       if (p == NULL) return engine_lost(c, e, (struct place){at, b->ggtt}, false, "its batch"), false;
       *v = (struct view){true, b->ggtt, page, left, p};
     }
@@ -175,7 +178,9 @@ static bool batch_words(struct card *c, struct engine_state *e, u32 skip, u32 *t
 
 // ----------------------------------------------------------- its registers
 
-u64 engine_clock(struct card *c, const struct engine_state *e) { return e->descriptor == 0 ? e->clock : e->clock + gt_ticks(c) - e->since; }
+u64 engine_clock(struct card *c, const struct engine_state *e) {
+  return e->descriptor == 0 ? e->clock : e->clock + gt_ticks(c) - e->since;
+}
 
 void engine_show(struct card *c, struct engine_state *e) {
   const struct place now = e->depth > 0 ? e->batch[e->depth - 1] : (struct place){e->ring + e->head, true};
@@ -234,16 +239,19 @@ static enum result one_command(struct card *c, struct engine_state *e) {
   if (n == 0 || n > WORDS) return remember(e, e->command_at, first), engine_bad(c, e, "is no command");
   if (in_ring && n * 4 > (e->tail - head + e->ring_size) % e->ring_size) {
     memset(w + 1, 0, 20);
-    return remember(e, e->command_at, first), engine_bad(c, e, "has %u words, and the ring ends before that: its tail is %x", n, e->tail);
+    return remember(e, e->command_at, first),
+           engine_bad(c, e, "has %u words, and the ring ends before that: its tail is %x", n, e->tail);
   }
   if (n > 1 && !(in_ring ? ring_words(c, e, 1, w + 1, n - 1) : batch_words(c, e, 1, w + 1, n - 1))) return FAULTED;
   if (!in_ring && before < e->stale_to && before + n * 4 > e->stale_from) {
     engine_say(c, e, WRONG,
-               "was written by the batch it's in, just before: the engine reads ahead, and may carry out what was there (MI_ARB_CHECK's bits 8 and 0 "
+               "was written by the batch it's in, just before: the engine reads ahead, and may carry out what was "
+               "there (MI_ARB_CHECK's bits 8 and 0 "
                "keep it from that)");
     e->stale_from = e->stale_to = 0;
   }
-  if (e->progress == 0 && e->pause == GOES_ON) remember(e, e->command_at, first);
+  // (Not once more each time it looks again.)
+  if (e->progress == 0 && e->pause_ns == 0) remember(e, e->command_at, first);
 
   // It goes on after it, unless it says otherwise.
   if (in_ring) {
@@ -270,7 +278,8 @@ static enum result one_command(struct card *c, struct engine_state *e) {
     e->idle_commands = 0;
     e->point = true;
     if (client == 2 && is_copy(e)) r = copy_command(c, &j, w, n);
-    else if ((client == 3 || client == 4 || client == 5) && (is_render(e) || is_compute(e))) r = render_command(c, &j, w, n);
+    else if ((client == 3 || client == 4 || client == 5) && (is_render(e) || is_compute(e)))
+      r = render_command(c, &j, w, n);
     else if (is_media(e) && client == 3 && FIELD(first, 28, 27) <= 2) {
       engine_say(c, e, UNKNOWN, "isn't carried out: video isn't decoded or encoded here");
       r = DONE;
@@ -301,13 +310,17 @@ static void let_go(struct engine_state *e) {
 /** It's saved, and the engine is free. */
 static void put_away(struct card *c, struct engine_state *e) {
   image_save(c, e);
+  if (c->o.trace)
+    trace(c, "%s lets go of the context at %08x, at %x of its ring%s", e->info->name, e->lrca, e->head,
+          e->depth > 0 ? ", in a batch" : "");
   // (engine_clock() is the context's no more.)
   e->clock = engine_clock(c, e);
   let_go(e);
   engine_show(c, e);
 }
 
-/** What runs whenever a context is put on an engine: all of it now. Linux's store a number, or load a register again. */
+/** What runs whenever a context is put on an engine: all of it now. Linux's store a number, or load a register again.
+ */
 bool engine_run_now(struct card *c, struct engine_state *e, u32 ggtt, u32 n) {
   const int depth = e->depth;
   const struct place was = e->batch[0], two = e->batch[1], three = e->batch[2];
@@ -343,7 +356,7 @@ static bool put_on(struct card *c, struct engine_state *e, u64 descriptor) {
   e->lrca = (u32)descriptor & ~(PAGE - 1);
   e->arbitrates = true;
   e->pause_ns = 0;
-  e->busy_since = now_ns(c);
+  e->here_since = now_ns(c);
   e->idle_commands = 0;
   e->remembered = 0;
   e->stale_from = e->stale_to = 0;
@@ -353,13 +366,19 @@ static bool put_on(struct card *c, struct engine_state *e, u64 descriptor) {
     stands(c, e, e->lrca, false, "a context that can't be loaded");
     return false;
   }
+  if (is_compute(e) && !(peek(c, 0x14800) & 1))
+    say(c, WRONG,
+        "%s is given a context, and RCU_MODE (14800) has compute engines switched off (bit 0): on the card nothing "
+        "would run",
+        e->info->name);
   // INDIRECT_CTX: an address, and 64 bytes of commands so many times; BB_PER_CTX_PTR: a batch, if bit 0 is on.
   const u32 indirect = own(c, e, 0x1c4), batch = own(c, e, 0x1c0);
   if ((indirect & 63) != 0 && !engine_run_now(c, e, indirect & ~63u, (indirect & 63) * 16)) return false;
   if ((batch & 1) && !engine_run_now(c, e, batch & ~(PAGE - 1), 0)) return false;
-  if (is_compute(e) && reg_find(c, 0x14800) != NULL && !(peek(c, 0x14800) & 1))
-    say(c, WRONG, "%s is given a context, and RCU_MODE (14800) has compute engines switched off (bit 0): on the card nothing would run", e->info->name);
   engine_show(c, e);
+  if (c->o.trace)
+    trace(c, "%s goes on with the context at %08x, from %x to %x of its ring", e->info->name, e->lrca, e->head,
+          e->tail);
   return true;
 }
 
@@ -386,6 +405,7 @@ static bool turn(struct card *c, struct engine_state *e, u64 until) {
     if (r == FAULTED) return false;
     if (e->pause != GOES_ON) {
       // Until it's as it's wanted, or, for one that only goes round: a tenth of the time.
+      if (e->pause_ns == 0) e->waits_since = now_ns(c);
       e->pause_ns = e->pause == TURNS_ROUND ? (u64)LAST_LOOK : e->pause_ns == 0 ? (u64)FIRST_LOOK : e->pause_ns * 2;
       if (e->pause_ns > LAST_LOOK) e->pause_ns = LAST_LOOK;
       e->until = now_ns(c) + e->pause_ns;
@@ -423,12 +443,9 @@ static bool work(struct card *c) {
       if (e->until < next) next = e->until;
       continue;
     }
-    // (That it waited is known until its command is through.)
-    const enum pause was = e->pause;
     e->pause = GOES_ON;
     more |= turn(c, e, now + TURN / n);
     if (runs(e) && e->pause != GOES_ON && e->until < next) next = e->until;
-    if (was == GOES_ON && e->pause == GOES_ON) e->busy_since = e->descriptor == 0 ? 0 : e->busy_since;
     now = now_ns(c);
   }
   if (!more && next != ~0ull) {
@@ -469,12 +486,18 @@ void engine_kill(struct card *c, enum engine id) {
   struct engine_state *e = state_of(c, id);
   if (e->descriptor != 0 && !e->stuck) {
     // What it was at is the driver's best hint of why it hangs.
-    if (e->pause == LOOKS_AGAIN)
-      engine_say(c, e, WRONG, "is where it's stopped by force, after %llu ms: it waits for %x at %llx, where %x is",
-                 (unsigned long long)((now_ns(c) - e->busy_since) / MS), e->wait_for, (unsigned long long)e->wait_at, e->wait_is);
+    const unsigned long long ms = (now_ns(c) - e->here_since) / MS;
+    if (e->remembered == 0)
+      say(c, WRONG,
+          "%s is stopped by force, %llu ms after it was given the context at %08x, of which it had done nothing yet",
+          e->info->name, ms, e->lrca);
+    else if (e->pause == LOOKS_AGAIN)
+      engine_say(c, e, WRONG, "is where it's stopped by force: for %llu ms it has waited for %x at %llx, where %x is",
+                 (unsigned long long)((now_ns(c) - e->waits_since) / MS), e->wait_for, (unsigned long long)e->wait_at,
+                 e->wait_is);
     else
-      engine_say(c, e, WRONG, "is where it's stopped by force, after %llu ms%s", (unsigned long long)((now_ns(c) - e->busy_since) / MS),
-                 e->idle_commands > 4096 ? ": it goes round without doing anything" : "");
+      engine_say(c, e, WRONG, "is where it's stopped by force, %llu ms after it was given the context at %08x%s", ms,
+                 e->lrca, e->idle_commands > 4096 ? ": it goes round without doing anything" : "");
   }
   let_go(e);
   // Its own registers are as after a reset, but those GuC sets again.
@@ -497,6 +520,8 @@ void engines_new(struct card *c) {
   }
   image_new(c);
   engine_ports_new(c);
+  // (copy.c has its pictures by surface.c.)
+  surfaces_new();
   work_add(c, work);
 }
 void engines_reset(struct card *c) {

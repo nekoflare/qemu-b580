@@ -27,10 +27,13 @@ static u32 load(struct card *c, struct reg *r, u32 now, u32 old) {
   struct engine_state *e = r->arg;
   if (!(now & 1)) return 0;
   if (!(own(c, e, GFX_MODE) & BIT(3)))
-    say(c, WRONG, "%s is given contexts by its ports, and GFX_MODE (%x) has its bit 3 off, which leaves the old way by a ring of its own on",
+    say(c, WRONG,
+        "%s is given contexts by its ports, and GFX_MODE (%x) has its bit 3 off, which leaves the old way by a ring of "
+        "its own on",
         e->info->name, e->info->base + GFX_MODE);
   if (e->descriptor != 0 && !e->by_ports) {
-    say(c, WRONG, "%s is given contexts by its ports while GuC has one on it: it's for one of both to do that", e->info->name);
+    say(c, WRONG, "%s is given contexts by its ports while GuC has one on it: it's for one of both to do that",
+        e->info->name);
     return 0;
   }
   u32 n = 0;
@@ -41,7 +44,9 @@ static u32 load(struct card *c, struct reg *r, u32 now, u32 old) {
     if (d & 1) e->next[n++] = d;
   }
   for (u32 i = n; i < COUNT(e->next); i++) e->next[i] = 0;
-  if (n == 0) say(c, WRONG, "%s's ports are loaded, and there's no context in them that's valid (a descriptor's bit 0)", e->info->name);
+  if (n == 0)
+    say(c, WRONG, "%s's ports are loaded, and there's no context in them that's valid (a descriptor's bit 0)",
+        e->info->name);
   if (e->descriptor == 0) start(c, e);
   else if (n > 0 && (u32)e->next[0] >> 12 == (u32)e->descriptor >> 12) {
     // The one that's there: only its tail is new.

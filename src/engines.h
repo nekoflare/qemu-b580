@@ -39,7 +39,8 @@ enum pause { GOES_ON, LOOKS_AGAIN, TURNS_ROUND };
 struct engine_state {
   enum engine id;
   const struct engine_info *info;
-  /** The driver put it there itself, by the engine's ports, and GuC hears nothing of it; what's in the ports after it. */
+  /** The driver put it there itself, by the engine's ports, and GuC hears nothing of it; what's in the ports after it.
+   */
   bool by_ports;
   u64 next[8];
 
@@ -67,9 +68,10 @@ struct engine_state {
   /** What's written to a batch ahead of where it's read may not be seen (MI_ARB_CHECK's bit 0 switches that off). */
   bool reads_ahead;
   u64 stale_from, stale_to;
-  /** Why it doesn't go on, until when, how long it has, and since when it does what it does (for what's told of a hang). */
+  /** Why it doesn't go on, until when, and how long it has slept the last time; since when it waits, and has this
+   * context, for what's told of a hang. */
   enum pause pause;
-  u64 until, pause_ns, busy_since;
+  u64 until, pause_ns, waits_since, here_since;
   /** Commands since the ring was last looked at that did nothing but MI. */
   u64 idle_commands;
   /** What a wait is for. */
@@ -109,11 +111,13 @@ static inline bool privileged(const struct engine_state *e) { return e->depth ==
 /** The main loop comes round at once. */
 void engines_wake(struct card *c);
 /** Wrong, in the words of the engine and the command it's at, and what came before that. */
-void engine_say(struct card *c, struct engine_state *e, enum kind kind, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+void engine_say(struct card *c, struct engine_state *e, enum kind kind, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
 /** An address that isn't there: it's said, the engine stands, GuC hears of it. Gives FAULTED. */
 enum result engine_lost(struct card *c, struct engine_state *e, struct place to, bool write, const char *what);
 /** A command it can't carry out, the same way. */
-enum result engine_bad(struct card *c, struct engine_state *e, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+enum result engine_bad(struct card *c, struct engine_state *e, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
 /** Of the context's memory or the GGTT; false: engine_lost() was called. */
 bool engine_read(struct card *c, struct engine_state *e, struct place from, void *to, u32 n, const char *what);
 bool engine_write(struct card *c, struct engine_state *e, struct place to, const void *from, u32 n, const char *what);
@@ -151,14 +155,15 @@ u32 image_bytes(const struct engine_state *e);
 
 // ---------------------------------------------------------- engines_regs.c
 
-void engine_regs_new(struct card *c);
 /** By a command: what bits 17 to 19 of it say of the offset. */
 u32 engine_offset(const struct engine_state *e, u32 at, bool of_engine);
 u32 engine_get(struct card *c, struct engine_state *e, u32 at);
 void engine_set(struct card *c, struct engine_state *e, u32 at, u32 v);
 /** A register of its own, by its offset from the base, as peek() and poke(). */
 static inline u32 own(struct card *c, const struct engine_state *e, u32 off) { return peek(c, e->info->base + off); }
-static inline void own_set(struct card *c, const struct engine_state *e, u32 off, u32 v) { poke(c, e->info->base + off, v); }
+static inline void own_set(struct card *c, const struct engine_state *e, u32 off, u32 v) {
+  poke(c, e->info->base + off, v);
+}
 
 // ------------------------------------------------------------ engines_mi.c
 
@@ -171,4 +176,3 @@ enum result pipe_control(struct card *c, struct engine_state *e, const u32 *w, u
 const char *command_name(u32 first);
 /** Its words, by the first of them; 0: that's no command. */
 u32 command_length(u32 first);
-

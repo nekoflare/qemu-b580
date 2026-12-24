@@ -65,12 +65,13 @@ static enum result mem_copy(struct card *c, struct engine_state *e, const u32 *w
   if (n != 10) return engine_bad(c, e, "has %u words: it's 10", n);
   const bool rows = w[0] & BIT(17), pages = w[0] & BIT(19);
   const u64 from = address(w[5], w[6]), to = address(w[7], w[8]);
-  // (How wide the fields are is a guess, but for the 16 bits that Linux keeps to; a real B580 has the source's stride first.)
+  // (How wide the fields are is a guess, but for the 16 bits that Linux keeps to; a real B580 has the source's stride
+  // first.)
   const u64 width = (u64)(FIELD(w[1], 23, 0) + 1) * (pages ? 256 : 1);
   const u32 height = rows ? FIELD(w[2], 17, 0) + 1 : 1, one = FIELD(w[3], 17, 0) + 1, two = FIELD(w[4], 17, 0) + 1;
   if (pages && (from % 256 != 0 || to % 256 != 0))
-    return engine_bad(c, e, "is by pieces of 256 bytes, and goes from %llx to %llx, which are no such", (unsigned long long)from,
-                      (unsigned long long)to);
+    return engine_bad(c, e, "is by pieces of 256 bytes, and goes from %llx to %llx, which are no such",
+                      (unsigned long long)from, (unsigned long long)to);
   if (rows && height > 1 && width > two)
     engine_say(c, e, WRONG, "writes rows of %llu bytes %u bytes apart: they overlap", (unsigned long long)width, two);
   u64 left = A_TURN;
@@ -91,7 +92,8 @@ static enum result mem_set(struct card *c, struct engine_state *e, const u32 *w,
   const u64 to = address(w[4], w[5]), width = FIELD(w[1], 23, 0) + 1;
   const u32 height = rows ? FIELD(w[2], 17, 0) + 1 : 1, stride = FIELD(w[3], 17, 0) + 1;
   if (rows && height > 1 && width > stride)
-    engine_say(c, e, WRONG, "writes rows of %llu bytes %u bytes apart: they overlap", (unsigned long long)width, stride);
+    engine_say(c, e, WRONG, "writes rows of %llu bytes %u bytes apart: they overlap", (unsigned long long)width,
+               stride);
   u64 left = A_TURN;
   for (;;) {
     const u32 y = (u32)(e->progress / width);
@@ -120,15 +122,21 @@ static enum result ctrl_surf(struct card *c, struct engine_state *e, const u32 *
     u8 *t = s != NULL ? reach_at(&reach, to_bytes ? to + i * 8 : to + i * PAGE, true) : NULL;
     if (t == NULL) return lost(c, e);
     if (from_bytes) {
-      if ((from + i * 8) % PAGE > PAGE - 8) return engine_bad(c, e, "has its state's bytes at %llx, across pages", (unsigned long long)from);
+      if ((from + i * 8) % PAGE > PAGE - 8)
+        return engine_bad(c, e, "has its state's bytes at %llx, across pages", (unsigned long long)from);
       memcpy(&state, s, 8);
     } else if (s >= video && (u64)(s - video) < VRAM_CCS) memcpy(&state, video + VRAM_CCS + (u64)(s - video) / 512, 8);
-    else engine_say(c, e, WRONG, "reads the compression's state of %llx, which isn't in video memory: it has none", (unsigned long long)(from + i * PAGE));
+    else
+      engine_say(c, e, WRONG, "reads the compression's state of %llx, which isn't in video memory: it has none",
+                 (unsigned long long)(from + i * PAGE));
     if (to_bytes) {
-      if ((to + i * 8) % PAGE > PAGE - 8) return engine_bad(c, e, "has its state's bytes at %llx, across pages", (unsigned long long)to);
+      if ((to + i * 8) % PAGE > PAGE - 8)
+        return engine_bad(c, e, "has its state's bytes at %llx, across pages", (unsigned long long)to);
       memcpy(t, &state, 8);
     } else if (t >= video && (u64)(t - video) < VRAM_CCS) memcpy(video + VRAM_CCS + (u64)(t - video) / 512, &state, 8);
-    else engine_say(c, e, WRONG, "writes the compression's state of %llx, which isn't in video memory: it has none", (unsigned long long)(to + i * PAGE));
+    else
+      engine_say(c, e, WRONG, "writes the compression's state of %llx, which isn't in video memory: it has none",
+                 (unsigned long long)(to + i * PAGE));
   }
   return DONE;
 }
@@ -156,24 +164,33 @@ static u32 tile_width(const struct surface *s) {
 }
 static bool side_right(struct card *c, struct engine_state *e, const struct surface *s) {
   if (s->tile == LINEAR) return true;
-  if (s->bytes == 12) return engine_bad(c, e, "has a tiled picture of 96 bits an element, and only linear ones may have that"), false;
+  if (s->bytes == 12)
+    return engine_bad(c, e, "has a tiled picture of 96 bits an element, and only linear ones may have that"), false;
   const u32 wide = tile_width(s), whole_tile = s->tile == TILE64 ? 64 * KIB : PAGE;
   if (s->pitch % wide != 0)
-    engine_say(c, e, WRONG, "has a picture %u bytes wide of tiles that are %u bytes wide: rows of tiles have to be whole", s->pitch, wide);
+    engine_say(c, e, WRONG,
+               "has a picture %u bytes wide of tiles that are %u bytes wide: rows of tiles have to be whole", s->pitch,
+               wide);
   if (s->base % whole_tile != 0)
-    engine_say(c, e, WRONG, "has a tiled picture at %llx: one begins where a tile may, every %u bytes", (unsigned long long)s->base, whole_tile);
+    engine_say(c, e, WRONG, "has a tiled picture at %llx: one begins where a tile may, every %u bytes",
+               (unsigned long long)s->base, whole_tile);
   return true;
 }
-static u64 element_at(const struct side *p, u32 x, u32 y) { return surface_at(&p->s, p->x + x, p->y + y, p->layer, p->level, 0, 0); }
+static u64 element_at(const struct side *p, u32 x, u32 y) {
+  return surface_at(&p->s, p->x + x, p->y + y, p->layer, p->level, 0, 0);
+}
 
 /** Linear, X, Tile4, Tile64, as blitter commands number them. */
 static const u8 TILES[4] = {LINEAR, TILE_X, TILE4, TILE64};
-/** Of XY_BLOCK_COPY_BLT and XY_FAST_COLOR_BLT: the word with its pitch, its three of an address and an offset, and its three of a size. */
-static bool side_of(struct card *c, struct engine_state *e, struct side *p, u32 depth, u32 pitch, const u32 *where, const u32 *size) {
+/** Of XY_BLOCK_COPY_BLT and XY_FAST_COLOR_BLT: the word with its pitch, its three of an address and an offset, and its
+ * three of a size. */
+static bool side_of(struct card *c, struct engine_state *e, struct side *p, u32 depth, u32 pitch, const u32 *where,
+                    const u32 *size) {
   memset(p, 0, sizeof *p);
   struct surface *s = &p->s;
   s->type = (enum surface_type)FIELD(size[0], 31, 29);
-  if (s->type > TYPE_CUBE) return engine_bad(c, e, "has a picture of type %u, and there are 0 to 3", (u32)s->type), false;
+  if (s->type > TYPE_CUBE)
+    return engine_bad(c, e, "has a picture of type %u, and there are 0 to 3", (u32)s->type), false;
   s->tile = (enum tile_mode)TILES[FIELD(pitch, 31, 30)];
   s->format = &ELEMENTS[depth];
   s->base = address(where[0], where[1]);
@@ -197,12 +214,15 @@ static bool side_of(struct card *c, struct engine_state *e, struct side *p, u32 
 }
 
 /** From column x on, how many bytes are next to each other. */
-static u32 run(const struct side *p, u32 x) { return p->s.tile == LINEAR ? PAGE : 16 - (p->s.at[p->level].x + p->x + x) * p->s.bytes % 16; }
+static u32 run(const struct side *p, u32 x) {
+  return p->s.tile == LINEAR ? PAGE : 16 - (p->s.at[p->level].x + p->x + x) * p->s.bytes % 16;
+}
 
 /** Of `to` the rectangle from x1, y1 to before x2, y2; `from`, from its from_x, from_y on, or a color. */
-static enum result picture(struct card *c, struct engine_state *e, const struct side *to, const struct side *from, const u32 *first,
-                           const u32 *corners, const u32 *color) {
-  const u32 x1 = corners[0] & 0xffff, y1 = corners[0] >> 16, x2 = corners[1] & 0xffff, y2 = corners[1] >> 16, bytes = to->s.bytes;
+static enum result picture(struct card *c, struct engine_state *e, const struct side *to, const struct side *from,
+                           const u32 *first, const u32 *corners, const u32 *color) {
+  const u32 x1 = corners[0] & 0xffff, y1 = corners[0] >> 16, x2 = corners[1] & 0xffff, y2 = corners[1] >> 16,
+            bytes = to->s.bytes;
   if (x2 <= x1 || y2 <= y1) {
     engine_say(c, e, NOTE, "is of nothing: from %u,%u to %u,%u", x1, y1, x2, y2);
     return DONE;
@@ -226,7 +246,8 @@ static enum result picture(struct card *c, struct engine_state *e, const struct 
         for (u32 i = 0; i < n;) {
           u8 *t = reach_at(&reach, at + i, true);
           if (t == NULL) return lost(c, e);
-          const u32 room = PAGE - (u32)((at + i) % PAGE), phase = i % bytes, part = least(least(n - i, room), sizeof pattern - phase);
+          const u32 room = PAGE - (u32)((at + i) % PAGE), phase = i % bytes,
+                    part = least(least(n - i, room), sizeof pattern - phase);
           memcpy(t, pattern + phase, part);
           plain(t, part);
           i += part;
@@ -247,7 +268,8 @@ static enum result block_copy(struct card *c, struct engine_state *e, const u32 
   const u32 depth = FIELD(w[0], 21, 19), mode = FIELD(w[0], 13, 12);
   if (DEPTHS[depth] == 0) return engine_bad(c, e, "has %u for its color depth, and there are 0 to 5", depth);
   struct side to, from;
-  if (!side_of(c, e, &to, depth, w[1], w + 4, w + 16) || !side_of(c, e, &from, depth, w[8], w + 9, w + 19)) return FAULTED;
+  if (!side_of(c, e, &to, depth, w[1], w + 4, w + 16) || !side_of(c, e, &from, depth, w[8], w + 9, w + 19))
+    return FAULTED;
   // 1 and 2 resolve a picture's fast clears in place, and here there are none: all its bytes are there.
   if (mode != 0) {
     engine_say(c, e, NOTE, "resolves a picture (bits 13:12 are %u): nothing is compressed here, so that's done", mode);
@@ -259,7 +281,8 @@ static enum result fast_color(struct card *c, struct engine_state *e, const u32 
   if (n != 16) return engine_bad(c, e, "has %u words: it's 16", n);
   const u32 depth = FIELD(w[0], 21, 19);
   if (DEPTHS[depth] == 0) return engine_bad(c, e, "has %u for its color depth, and there are 0 to 5", depth);
-  if (FIELD(w[0], 11, 9) != 0) engine_say(c, e, UNKNOWN, "fills a picture with several samples: only its first ones are here");
+  if (FIELD(w[0], 11, 9) != 0)
+    engine_say(c, e, UNKNOWN, "fills a picture with several samples: only its first ones are here");
   struct side to;
   if (!side_of(c, e, &to, depth, w[1], w + 4, w + 13)) return FAULTED;
   return picture(c, e, &to, NULL, NULL, w + 2, w + 7);
@@ -271,8 +294,14 @@ static enum result fast_copy(struct card *c, struct engine_state *e, const u32 *
   static const u8 depths[8] = {0, 1, 7, 2, 3, 5, 7, 7};
   const u32 depth = depths[FIELD(w[1], 26, 24)];
   if (DEPTHS[depth] == 0) return engine_bad(c, e, "has %u for its color depth", FIELD(w[1], 26, 24));
-  struct side to = {.s = {.type = TYPE_2D, .tile = (enum tile_mode)TILES[FIELD(w[0], 14, 13)], .format = &ELEMENTS[depth], .samples = 1,
-                          .width = 1, .height = 1, .depth = 1, .tail = 15}};
+  struct side to = {.s = {.type = TYPE_2D,
+                          .tile = (enum tile_mode)TILES[FIELD(w[0], 14, 13)],
+                          .format = &ELEMENTS[depth],
+                          .samples = 1,
+                          .width = 1,
+                          .height = 1,
+                          .depth = 1,
+                          .tail = 15}};
   struct side from = to;
   from.s.tile = (enum tile_mode)TILES[FIELD(w[0], 21, 20)];
   to.s.base = address(w[4], w[5]);
@@ -293,7 +322,9 @@ enum result copy_command(struct card *c, const struct job *j, const u32 *words, 
   reach_new(&reach, c, j);
   video = vram(c, 0, PAGE, j->who);
   if (e->id == BCS8 && op != 0x5a && op != 0x5b && op != 0x48)
-    engine_say(c, e, UNKNOWN, "is on bcs8, a link copy engine: Linux and Mesa only have bcs0 draw pictures, and whether this one can isn't known");
+    engine_say(c, e, UNKNOWN,
+               "is on bcs8, a link copy engine: Linux and Mesa only have bcs0 draw pictures, and whether this one can "
+               "isn't known");
   switch (op) {
   case 0x41: return block_copy(c, e, words, n);
   case 0x42: return fast_copy(c, e, words, n);

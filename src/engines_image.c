@@ -13,7 +13,8 @@
 enum { IMAGE = 3 * PAGE / 4 };
 /** Words of it: the tail's value, MI_LOAD_REGISTER_MEM of the interrupts' mask, STATE_SYSTEM_MEM_FENCE_ADDRESS. */
 enum { TAIL = 0x07, INTERRUPTS = 0x50, FENCE = 0xec };
-/** xe_mi_commands.h: MI_LOAD_REGISTER_IMM; the offsets are from the engine's base; "remapped" for an engine of the class. */
+/** xe_mi_commands.h: MI_LOAD_REGISTER_IMM; the offsets are from the engine's base; "remapped" for an engine of the
+ * class. */
 enum { LRI = 0x11000000, POSTED = BIT(12), REMAPPED = BIT(17), OF_ENGINE = BIT(19) };
 
 struct context_reg {
@@ -24,124 +25,313 @@ struct context_reg {
   const char *name;
 };
 static const struct context_reg RING_PART[] = {
-    {0x244, true, 0, "RING_CONTEXT_CONTROL"}, {0x34, false, 0, "RING_HEAD"}, {0x30, false, 0, "RING_TAIL"}, {0x38, false, 0, "RING_START"},
-    {0x3c, false, 0, "RING_CTL"}, {0x168, false, 0, "RING_BBADDR_UDW"}, {0x140, false, 0, "RING_BBADDR"}, {0x110, false, 0, "BB_STATE"},
-    {0x1c0, false, 0, "BB_PER_CTX_PTR"}, {0x1c4, false, 0, "INDIRECT_CTX"}, {0x1c8, false, 0, "INDIRECT_CTX_OFFSET"},
-    {0x180, false, 0, "CCID"}, {0x2b4, false, 0, "SEMAPHORE_TOKEN"}, {0x120, false, 0, "PRT_BB_STATE"},
+    {0x244, true, 0, "RING_CONTEXT_CONTROL"},
+    {0x34, false, 0, "RING_HEAD"},
+    {0x30, false, 0, "RING_TAIL"},
+    {0x38, false, 0, "RING_START"},
+    {0x3c, false, 0, "RING_CTL"},
+    {0x168, false, 0, "RING_BBADDR_UDW"},
+    {0x140, false, 0, "RING_BBADDR"},
+    {0x110, false, 0, "BB_STATE"},
+    {0x1c0, false, 0, "BB_PER_CTX_PTR"},
+    {0x1c4, false, 0, "INDIRECT_CTX"},
+    {0x1c8, false, 0, "INDIRECT_CTX_OFFSET"},
+    {0x180, false, 0, "CCID"},
+    {0x2b4, false, 0, "SEMAPHORE_TOKEN"},
+    {0x120, false, 0, "PRT_BB_STATE"},
     {0x124, false, 0, "PRT_BB_STATE_UDW"},
 };
 static const struct context_reg SPACE_PART[] = {
-    {0x3a8, false, 0, "RING_CTX_TIMESTAMP"}, {0x3ac, false, 0, "RING_CTX_TIMESTAMP_UDW"}, {0x108, false, 0, "INDIRECT_RING_STATE"},
-    {0x284, false, 0, NULL}, {0x280, false, 0, "CS_ACC_CTR_THOLD"}, {0x27c, false, 0, "CS_CTX_SYS_PASID"}, {0x278, false, 0, "CS_CTX_ASID"},
-    {0x274, false, 0, "PTBP_UDW"}, {0x270, false, 0, "PTBP_LDW"},
+    {0x3a8, false, 0, "RING_CTX_TIMESTAMP"},
+    {0x3ac, false, 0, "RING_CTX_TIMESTAMP_UDW"},
+    {0x108, false, 0, "INDIRECT_RING_STATE"},
+    {0x284, false, 0, NULL},
+    {0x280, false, 0, "CS_ACC_CTR_THOLD"},
+    {0x27c, false, 0, "CS_CTX_SYS_PASID"},
+    {0x278, false, 0, "CS_CTX_ASID"},
+    {0x274, false, 0, "PTBP_UDW"},
+    {0x270, false, 0, "PTBP_LDW"},
 };
 static const struct context_reg ATTRIBUTES[] = {
-    {0x5a8, true, 0, "CONTEXT_SCHEDULING_ATTRIBUTES"}, {0x5ac, false, 0, "PREEMPTION_STATUS"},
+    {0x5a8, true, 0, "CONTEXT_SCHEDULING_ATTRIBUTES"},
+    {0x5ac, false, 0, "PREEMPTION_STATUS"},
 };
 static const struct context_reg POWER[] = {
     {0xc8, false, 0, "R_PWR_CLK_STATE"},
 };
 static const struct context_reg BLITTER[] = {
-    {0x200, true, 0, "BCS_SWCTRL"}, {0x204, false, 0, "BLIT_CCTL"},
+    {0x200, true, 0, "BCS_SWCTRL"},
+    {0x204, false, 0, "BLIT_CCTL"},
 };
 static const struct context_reg REPORTS[] = {
-    {0xac, false, 0, "RING_INT_STATUS_RPT_PTR"}, {0xa4, false, 0, "RING_INT_SRC_RPT_PTR"},
+    {0xac, false, 0, "RING_INT_STATUS_RPT_PTR"},
+    {0xa4, false, 0, "RING_INT_SRC_RPT_PTR"},
 };
 static const struct context_reg ENGINE_PART[] = {
-    {0x588, false, 0, "BB_STACK_WRITE_PORT"}, {0x588, false, 0, "BB_STACK_WRITE_PORT"}, {0x588, false, 0, "BB_STACK_WRITE_PORT"},
-    {0x588, false, 0, "BB_STACK_WRITE_PORT"}, {0x588, false, 0, "BB_STACK_WRITE_PORT"}, {0x588, false, 0, "BB_STACK_WRITE_PORT"},
-    {0x28, true, 0, NULL}, {0x9c, true, 0x1000, "RING_MI_MODE"}, {0xc0, true, 0, "INSTPM"}, {0x178, false, 1, "PR_CTR_CTRL"},
-    {0x17c, false, 0x145855, "PR_CTR_THRSH"}, {0x358, false, 0, "RING_TIMESTAMP"}, {0x170, false, 0, "BB_START_ADDR_UDW"},
-    {0x150, false, 0, "BB_START_ADDR"}, {0x154, false, 0, "BB_ADDR_DIFF"}, {0x158, false, 1, "BB_OFFSET"},
-    {0x41c, false, 0, "MI_PREDICATE_RESULT_1"}, {0x600, false, 0, NULL}, {0x604, false, 0, NULL}, {0x608, false, 0, NULL},
-    {0x60c, false, 0, NULL}, {0x610, false, 0, NULL}, {0x614, false, 0, NULL}, {0x618, false, 0, NULL}, {0x61c, false, 0, NULL},
-    {0x620, false, 0, NULL}, {0x624, false, 0, NULL}, {0x628, false, 0, NULL}, {0x62c, false, 0, NULL}, {0x630, false, 0, NULL},
-    {0x634, false, 0, NULL}, {0x638, false, 0, NULL}, {0x63c, false, 0, NULL}, {0x640, false, 0, NULL}, {0x644, false, 0, NULL},
-    {0x648, false, 0, NULL}, {0x64c, false, 0, NULL}, {0x650, false, 0, NULL}, {0x654, false, 0, NULL}, {0x658, false, 0, NULL},
-    {0x65c, false, 0, NULL}, {0x660, false, 0, NULL}, {0x664, false, 0, NULL}, {0x668, false, 0, NULL}, {0x66c, false, 0, NULL},
-    {0x670, false, 0, NULL}, {0x674, false, 0, NULL}, {0x678, false, 0, NULL}, {0x67c, false, 0, NULL}, {0x68, false, 0, "RING_IPEHR"},
-    {0x84, true, 0x100, NULL}, {0x3b4, false, 0, NULL}, {0x3b8, false, 0, NULL}, {0x21c, false, 0, NULL}, {0x1fc, false, 0, NULL},
+    {0x588, false, 0, "BB_STACK_WRITE_PORT"},
+    {0x588, false, 0, "BB_STACK_WRITE_PORT"},
+    {0x588, false, 0, "BB_STACK_WRITE_PORT"},
+    {0x588, false, 0, "BB_STACK_WRITE_PORT"},
+    {0x588, false, 0, "BB_STACK_WRITE_PORT"},
+    {0x588, false, 0, "BB_STACK_WRITE_PORT"},
+    {0x28, true, 0, NULL},
+    {0x9c, true, 0x1000, "RING_MI_MODE"},
+    {0xc0, true, 0, "INSTPM"},
+    {0x178, false, 1, "PR_CTR_CTRL"},
+    {0x17c, false, 0x145855, "PR_CTR_THRSH"},
+    {0x358, false, 0, "RING_TIMESTAMP"},
+    {0x170, false, 0, "BB_START_ADDR_UDW"},
+    {0x150, false, 0, "BB_START_ADDR"},
+    {0x154, false, 0, "BB_ADDR_DIFF"},
+    {0x158, false, 1, "BB_OFFSET"},
+    {0x41c, false, 0, "MI_PREDICATE_RESULT_1"},
+    {0x600, false, 0, NULL},
+    {0x604, false, 0, NULL},
+    {0x608, false, 0, NULL},
+    {0x60c, false, 0, NULL},
+    {0x610, false, 0, NULL},
+    {0x614, false, 0, NULL},
+    {0x618, false, 0, NULL},
+    {0x61c, false, 0, NULL},
+    {0x620, false, 0, NULL},
+    {0x624, false, 0, NULL},
+    {0x628, false, 0, NULL},
+    {0x62c, false, 0, NULL},
+    {0x630, false, 0, NULL},
+    {0x634, false, 0, NULL},
+    {0x638, false, 0, NULL},
+    {0x63c, false, 0, NULL},
+    {0x640, false, 0, NULL},
+    {0x644, false, 0, NULL},
+    {0x648, false, 0, NULL},
+    {0x64c, false, 0, NULL},
+    {0x650, false, 0, NULL},
+    {0x654, false, 0, NULL},
+    {0x658, false, 0, NULL},
+    {0x65c, false, 0, NULL},
+    {0x660, false, 0, NULL},
+    {0x664, false, 0, NULL},
+    {0x668, false, 0, NULL},
+    {0x66c, false, 0, NULL},
+    {0x670, false, 0, NULL},
+    {0x674, false, 0, NULL},
+    {0x678, false, 0, NULL},
+    {0x67c, false, 0, NULL},
+    {0x68, false, 0, "RING_IPEHR"},
+    {0x84, true, 0x100, NULL},
+    {0x3b4, false, 0, NULL},
+    {0x3b8, false, 0, NULL},
+    {0x21c, false, 0, NULL},
+    {0x1fc, false, 0, NULL},
 };
 static const struct context_reg TILED[] = {
-    {0x4400, false, 0, "TRTT_CR"}, {0x4404, false, 0, "TRTT_VA_RANGE"}, {0x4408, false, 0, "TRTT_L3_BASE_LOW"},
-    {0x440c, false, 0, "TRTT_L3_BASE_HIGH"}, {0x4410, false, 0, "TRTT_NULL"}, {0x4414, false, 0, "TRTT_INVAL"},
+    {0x4400, false, 0, "TRTT_CR"},          {0x4404, false, 0, "TRTT_VA_RANGE"},
+    {0x4408, false, 0, "TRTT_L3_BASE_LOW"}, {0x440c, false, 0, "TRTT_L3_BASE_HIGH"},
+    {0x4410, false, 0, "TRTT_NULL"},        {0x4414, false, 0, "TRTT_INVAL"},
 };
 static const struct context_reg RENDER_PART[] = {
-    {0x1f0, false, 0, NULL}, {0x184, true, 0x41, NULL}, {0x310, false, 0, "IA_VERTICES_COUNT"}, {0x314, false, 0, "IA_VERTICES_COUNT_UDW"},
-    {0x318, false, 0, "IA_PRIMITIVES_COUNT"}, {0x31c, false, 0, "IA_PRIMITIVES_COUNT_UDW"}, {0x320, false, 0, "VS_INVOCATION_COUNT"},
-    {0x324, false, 0, "VS_INVOCATION_COUNT_UDW"}, {0x300, false, 0, "HS_INVOCATION_COUNT"}, {0x304, false, 0, "HS_INVOCATION_COUNT_UDW"},
-    {0x308, false, 0, "DS_INVOCATION_COUNT"}, {0x30c, false, 0, "DS_INVOCATION_COUNT_UDW"}, {0x328, false, 0, "GS_INVOCATION_COUNT"},
-    {0x32c, false, 0, "GS_INVOCATION_COUNT_UDW"}, {0x330, false, 0, "GS_PRIMITIVES_COUNT"}, {0x334, false, 0, "GS_PRIMITIVES_COUNT_UDW"},
-    {0x338, false, 0, "CL_INVOCATION_COUNT"}, {0x33c, false, 0, "CL_INVOCATION_COUNT_UDW"}, {0x340, false, 0, "CL_PRIMITIVES_COUNT"},
-    {0x344, false, 0, "CL_PRIMITIVES_COUNT_UDW"}, {0x6e0, false, 0, "MESH_INVOCATION_COUNT"},
-    {0x6e4, false, 0, "MESH_INVOCATION_COUNT_UDW"}, {0x6e8, false, 0, "TASK_INVOCATION_COUNT"},
-    {0x6ec, false, 0, "TASK_INVOCATION_COUNT_UDW"}, {0x6d8, false, 0, "MESH_PRIMITIVE_COUNT"},
-    {0x6dc, false, 0, "MESH_PRIMITIVE_COUNT_UDW"}, {0x2c8, false, 0, NULL}, {0x2cc, false, 0, NULL}, {0x2d8, false, 0, NULL},
-    {0x2dc, false, 0, NULL}, {0x580, true, 1, "CS_CHICKEN1"}, {0x500, false, 0, "GPGPU_DISPATCHDIMX"},
-    {0x504, false, 0, "GPGPU_DISPATCHDIMY"}, {0x508, false, 0, "GPGPU_DISPATCHDIMZ"}, {0x400, false, 0, "MI_PREDICATE_SRC0"},
-    {0x404, false, 0, "MI_PREDICATE_SRC0_UDW"}, {0x408, false, 0, "MI_PREDICATE_SRC1"}, {0x40c, false, 0, "MI_PREDICATE_SRC1_UDW"},
-    {0x410, false, 0, "MI_PREDICATE_DATA"}, {0x414, false, 0, "MI_PREDICATE_DATA_UDW"}, {0x418, false, 0, "MI_PREDICATE_RESULT"},
-    {0x420, false, 0, "3DPRIM_END_OFFSET"}, {0x430, false, 0, "3DPRIM_START_VERTEX"}, {0x434, false, 0, "3DPRIM_VERTEX_COUNT"},
-    {0x438, false, 0, "3DPRIM_INSTANCE_COUNT"}, {0x43c, false, 0, "3DPRIM_START_INSTANCE"}, {0x440, false, 0, "3DPRIM_BASE_VERTEX"},
-    {0x690, false, 0, "3DPRIM_XP0"}, {0x694, false, 0, "3DPRIM_XP1"}, {0x698, false, 0, "3DPRIM_XP2"}, {0x6f0, false, 0, "3DMESH_TG_COUNT"},
-    {0x6f4, false, 0, NULL}, {0x290, false, 0, "CS_INVOCATION_COUNT"}, {0x294, false, 0, "CS_INVOCATION_COUNT_UDW"},
-    {0x2f0, false, 0, NULL}, {0x2f4, false, 0, NULL}, {0x2f8, false, 0, NULL}, {0x2fc, false, 0, NULL}, {0x194, false, 0, NULL},
-    {0x198, false, 0, NULL}, {0x360, false, 0, "OACTXCONTROL"}, {0x364, false, 0, NULL}, {0x448, false, 0, NULL}, {0x44c, false, 0, NULL},
-    {0x450, false, 0, NULL}, {0x454, false, 0, NULL}, {0xd8, true, 0, "CS_DEBUG_MODE2"}, {0x478, false, 0, NULL}, {0x47c, false, 0, NULL},
-    {0x458, false, 0, NULL}, {0x45c, false, 0, NULL}, {0x460, false, 0, NULL}, {0x464, false, 0, NULL}, {0x468, false, 0, NULL},
-    {0x46c, false, 0, NULL}, {0x470, false, 0, NULL}, {0x474, false, 0, NULL}, {0x4a0, false, 0, NULL}, {0x4a4, false, 0, NULL},
-    {0x4a8, false, 0, NULL}, {0x4ac, false, 0, NULL}, {0x5d0, false, 0, NULL}, {0x5d4, false, 0, NULL}, {0x5b0, false, 0, NULL},
-    {0x5b4, false, 0, NULL}, {0x5d8, false, 0, NULL}, {0x5dc, false, 0, NULL}, {0x5b8, false, 0, NULL}, {0x5bc, false, 0, NULL},
-    {0x1cc, false, 0, NULL}, {0x1d0, false, 0, NULL}, {0x490, false, 0, NULL}, {0x494, false, 0, NULL}, {0x3f0, false, 0, NULL},
-    {0x3f4, false, 0, NULL}, {0x498, false, 0, NULL}, {0x49c, false, 0, NULL}, {0x480, false, 0, NULL}, {0x484, false, 0, NULL},
-    {0x558, false, 0, NULL}, {0x55c, false, 0, NULL}, {0x488, false, 0, NULL}, {0x48c, false, 0, NULL}, {0x6a0, false, 0, NULL},
-    {0x6a4, false, 0, NULL}, {0x6a8, false, 0, NULL}, {0x6ac, false, 0, NULL}, {0x680, false, 0, NULL}, {0x684, false, 0, NULL},
-    {0x6b0, false, 0, NULL}, {0x6b4, false, 0, NULL}, {0x688, false, 0, NULL}, {0x68c, false, 0, NULL}, {0x6b8, false, 0, NULL},
-    {0x6bc, false, 0, NULL}, {0x6c8, false, 0, NULL}, {0x6cc, false, 0, NULL}, {0x1d4, false, 0, NULL}, {0x1d8, false, 0, NULL},
-    {0x6f8, false, 0, NULL}, {0x6fc, false, 0, NULL}, {0x6c0, false, 0x8000, NULL},
+    {0x1f0, false, 0, NULL},
+    {0x184, true, 0x41, NULL},
+    {0x310, false, 0, "IA_VERTICES_COUNT"},
+    {0x314, false, 0, "IA_VERTICES_COUNT_UDW"},
+    {0x318, false, 0, "IA_PRIMITIVES_COUNT"},
+    {0x31c, false, 0, "IA_PRIMITIVES_COUNT_UDW"},
+    {0x320, false, 0, "VS_INVOCATION_COUNT"},
+    {0x324, false, 0, "VS_INVOCATION_COUNT_UDW"},
+    {0x300, false, 0, "HS_INVOCATION_COUNT"},
+    {0x304, false, 0, "HS_INVOCATION_COUNT_UDW"},
+    {0x308, false, 0, "DS_INVOCATION_COUNT"},
+    {0x30c, false, 0, "DS_INVOCATION_COUNT_UDW"},
+    {0x328, false, 0, "GS_INVOCATION_COUNT"},
+    {0x32c, false, 0, "GS_INVOCATION_COUNT_UDW"},
+    {0x330, false, 0, "GS_PRIMITIVES_COUNT"},
+    {0x334, false, 0, "GS_PRIMITIVES_COUNT_UDW"},
+    {0x338, false, 0, "CL_INVOCATION_COUNT"},
+    {0x33c, false, 0, "CL_INVOCATION_COUNT_UDW"},
+    {0x340, false, 0, "CL_PRIMITIVES_COUNT"},
+    {0x344, false, 0, "CL_PRIMITIVES_COUNT_UDW"},
+    {0x6e0, false, 0, "MESH_INVOCATION_COUNT"},
+    {0x6e4, false, 0, "MESH_INVOCATION_COUNT_UDW"},
+    {0x6e8, false, 0, "TASK_INVOCATION_COUNT"},
+    {0x6ec, false, 0, "TASK_INVOCATION_COUNT_UDW"},
+    {0x6d8, false, 0, "MESH_PRIMITIVE_COUNT"},
+    {0x6dc, false, 0, "MESH_PRIMITIVE_COUNT_UDW"},
+    {0x2c8, false, 0, NULL},
+    {0x2cc, false, 0, NULL},
+    {0x2d8, false, 0, NULL},
+    {0x2dc, false, 0, NULL},
+    {0x580, true, 1, "CS_CHICKEN1"},
+    {0x500, false, 0, "GPGPU_DISPATCHDIMX"},
+    {0x504, false, 0, "GPGPU_DISPATCHDIMY"},
+    {0x508, false, 0, "GPGPU_DISPATCHDIMZ"},
+    {0x400, false, 0, "MI_PREDICATE_SRC0"},
+    {0x404, false, 0, "MI_PREDICATE_SRC0_UDW"},
+    {0x408, false, 0, "MI_PREDICATE_SRC1"},
+    {0x40c, false, 0, "MI_PREDICATE_SRC1_UDW"},
+    {0x410, false, 0, "MI_PREDICATE_DATA"},
+    {0x414, false, 0, "MI_PREDICATE_DATA_UDW"},
+    {0x418, false, 0, "MI_PREDICATE_RESULT"},
+    {0x420, false, 0, "3DPRIM_END_OFFSET"},
+    {0x430, false, 0, "3DPRIM_START_VERTEX"},
+    {0x434, false, 0, "3DPRIM_VERTEX_COUNT"},
+    {0x438, false, 0, "3DPRIM_INSTANCE_COUNT"},
+    {0x43c, false, 0, "3DPRIM_START_INSTANCE"},
+    {0x440, false, 0, "3DPRIM_BASE_VERTEX"},
+    {0x690, false, 0, "3DPRIM_XP0"},
+    {0x694, false, 0, "3DPRIM_XP1"},
+    {0x698, false, 0, "3DPRIM_XP2"},
+    {0x6f0, false, 0, "3DMESH_TG_COUNT"},
+    {0x6f4, false, 0, NULL},
+    {0x290, false, 0, "CS_INVOCATION_COUNT"},
+    {0x294, false, 0, "CS_INVOCATION_COUNT_UDW"},
+    {0x2f0, false, 0, NULL},
+    {0x2f4, false, 0, NULL},
+    {0x2f8, false, 0, NULL},
+    {0x2fc, false, 0, NULL},
+    {0x194, false, 0, NULL},
+    {0x198, false, 0, NULL},
+    {0x360, false, 0, "OACTXCONTROL"},
+    {0x364, false, 0, NULL},
+    {0x448, false, 0, NULL},
+    {0x44c, false, 0, NULL},
+    {0x450, false, 0, NULL},
+    {0x454, false, 0, NULL},
+    {0xd8, true, 0, "CS_DEBUG_MODE2"},
+    {0x478, false, 0, NULL},
+    {0x47c, false, 0, NULL},
+    {0x458, false, 0, NULL},
+    {0x45c, false, 0, NULL},
+    {0x460, false, 0, NULL},
+    {0x464, false, 0, NULL},
+    {0x468, false, 0, NULL},
+    {0x46c, false, 0, NULL},
+    {0x470, false, 0, NULL},
+    {0x474, false, 0, NULL},
+    {0x4a0, false, 0, NULL},
+    {0x4a4, false, 0, NULL},
+    {0x4a8, false, 0, NULL},
+    {0x4ac, false, 0, NULL},
+    {0x5d0, false, 0, NULL},
+    {0x5d4, false, 0, NULL},
+    {0x5b0, false, 0, NULL},
+    {0x5b4, false, 0, NULL},
+    {0x5d8, false, 0, NULL},
+    {0x5dc, false, 0, NULL},
+    {0x5b8, false, 0, NULL},
+    {0x5bc, false, 0, NULL},
+    {0x1cc, false, 0, NULL},
+    {0x1d0, false, 0, NULL},
+    {0x490, false, 0, NULL},
+    {0x494, false, 0, NULL},
+    {0x3f0, false, 0, NULL},
+    {0x3f4, false, 0, NULL},
+    {0x498, false, 0, NULL},
+    {0x49c, false, 0, NULL},
+    {0x480, false, 0, NULL},
+    {0x484, false, 0, NULL},
+    {0x558, false, 0, NULL},
+    {0x55c, false, 0, NULL},
+    {0x488, false, 0, NULL},
+    {0x48c, false, 0, NULL},
+    {0x6a0, false, 0, NULL},
+    {0x6a4, false, 0, NULL},
+    {0x6a8, false, 0, NULL},
+    {0x6ac, false, 0, NULL},
+    {0x680, false, 0, NULL},
+    {0x684, false, 0, NULL},
+    {0x6b0, false, 0, NULL},
+    {0x6b4, false, 0, NULL},
+    {0x688, false, 0, NULL},
+    {0x68c, false, 0, NULL},
+    {0x6b8, false, 0, NULL},
+    {0x6bc, false, 0, NULL},
+    {0x6c8, false, 0, NULL},
+    {0x6cc, false, 0, NULL},
+    {0x1d4, false, 0, NULL},
+    {0x1d8, false, 0, NULL},
+    {0x6f8, false, 0, NULL},
+    {0x6fc, false, 0, NULL},
+    {0x6c0, false, 0x8000, NULL},
 };
 static const struct context_reg COMPUTE_PART[] = {
-    {0x1f0, false, 0, NULL}, {0x184, true, 0x41, NULL}, {0x580, true, 1, "CS_CHICKEN1"}, {0x500, false, 0, "GPGPU_DISPATCHDIMX"},
-    {0x504, false, 0, "GPGPU_DISPATCHDIMY"}, {0x508, false, 0, "GPGPU_DISPATCHDIMZ"}, {0x400, false, 0, "MI_PREDICATE_SRC0"},
-    {0x404, false, 0, "MI_PREDICATE_SRC0_UDW"}, {0x408, false, 0, "MI_PREDICATE_SRC1"}, {0x40c, false, 0, "MI_PREDICATE_SRC1_UDW"},
-    {0x410, false, 0, "MI_PREDICATE_DATA"}, {0x414, false, 0, "MI_PREDICATE_DATA_UDW"}, {0x418, false, 0, "MI_PREDICATE_RESULT"},
-    {0x290, false, 0, "CS_INVOCATION_COUNT"}, {0x294, false, 0, "CS_INVOCATION_COUNT_UDW"}, {0x194, false, 0, NULL},
-    {0x198, false, 0, NULL}, {0x360, false, 0, "OACTXCONTROL"}, {0x364, false, 0, NULL}, {0xd8, true, 0, "CS_DEBUG_MODE2"},
+    {0x1f0, false, 0, NULL},
+    {0x184, true, 0x41, NULL},
+    {0x580, true, 1, "CS_CHICKEN1"},
+    {0x500, false, 0, "GPGPU_DISPATCHDIMX"},
+    {0x504, false, 0, "GPGPU_DISPATCHDIMY"},
+    {0x508, false, 0, "GPGPU_DISPATCHDIMZ"},
+    {0x400, false, 0, "MI_PREDICATE_SRC0"},
+    {0x404, false, 0, "MI_PREDICATE_SRC0_UDW"},
+    {0x408, false, 0, "MI_PREDICATE_SRC1"},
+    {0x40c, false, 0, "MI_PREDICATE_SRC1_UDW"},
+    {0x410, false, 0, "MI_PREDICATE_DATA"},
+    {0x414, false, 0, "MI_PREDICATE_DATA_UDW"},
+    {0x418, false, 0, "MI_PREDICATE_RESULT"},
+    {0x290, false, 0, "CS_INVOCATION_COUNT"},
+    {0x294, false, 0, "CS_INVOCATION_COUNT_UDW"},
+    {0x194, false, 0, NULL},
+    {0x198, false, 0, NULL},
+    {0x360, false, 0, "OACTXCONTROL"},
+    {0x364, false, 0, NULL},
+    {0xd8, true, 0, "CS_DEBUG_MODE2"},
 };
 static const struct context_reg STREAMOUT[] = {
-    {0x5200, false, 0, "SO_NUM_PRIMS_WRITTEN0"}, {0x5204, false, 0, "SO_NUM_PRIMS_WRITTEN0_UDW"},
-    {0x5208, false, 0, "SO_NUM_PRIMS_WRITTEN1"}, {0x520c, false, 0, "SO_NUM_PRIMS_WRITTEN1_UDW"},
-    {0x5210, false, 0, "SO_NUM_PRIMS_WRITTEN2"}, {0x5214, false, 0, "SO_NUM_PRIMS_WRITTEN2_UDW"},
-    {0x5218, false, 0, "SO_NUM_PRIMS_WRITTEN3"}, {0x521c, false, 0, "SO_NUM_PRIMS_WRITTEN3_UDW"},
+    {0x5200, false, 0, "SO_NUM_PRIMS_WRITTEN0"},   {0x5204, false, 0, "SO_NUM_PRIMS_WRITTEN0_UDW"},
+    {0x5208, false, 0, "SO_NUM_PRIMS_WRITTEN1"},   {0x520c, false, 0, "SO_NUM_PRIMS_WRITTEN1_UDW"},
+    {0x5210, false, 0, "SO_NUM_PRIMS_WRITTEN2"},   {0x5214, false, 0, "SO_NUM_PRIMS_WRITTEN2_UDW"},
+    {0x5218, false, 0, "SO_NUM_PRIMS_WRITTEN3"},   {0x521c, false, 0, "SO_NUM_PRIMS_WRITTEN3_UDW"},
     {0x5240, false, 0, "SO_PRIM_STORAGE_NEEDED0"}, {0x5244, false, 0, "SO_PRIM_STORAGE_NEEDED0_UDW"},
     {0x5248, false, 0, "SO_PRIM_STORAGE_NEEDED1"}, {0x524c, false, 0, "SO_PRIM_STORAGE_NEEDED1_UDW"},
     {0x5250, false, 0, "SO_PRIM_STORAGE_NEEDED2"}, {0x5254, false, 0, "SO_PRIM_STORAGE_NEEDED2_UDW"},
     {0x5258, false, 0, "SO_PRIM_STORAGE_NEEDED3"}, {0x525c, false, 0, "SO_PRIM_STORAGE_NEEDED3_UDW"},
-    {0x5280, false, 0, "SO_WRITE_OFFSET0"}, {0x5284, false, 0, "SO_WRITE_OFFSET1"}, {0x5288, false, 0, "SO_WRITE_OFFSET2"},
-    {0x528c, false, 0, "SO_WRITE_OFFSET3"},
+    {0x5280, false, 0, "SO_WRITE_OFFSET0"},        {0x5284, false, 0, "SO_WRITE_OFFSET1"},
+    {0x5288, false, 0, "SO_WRITE_OFFSET2"},        {0x528c, false, 0, "SO_WRITE_OFFSET3"},
 };
 static const struct context_reg GEOMETRY[] = {
-    {0x8390, false, 0, NULL}, {0x8394, false, 0, NULL}, {0x8398, false, 0, NULL}, {0x839c, false, 0, NULL}, {0x83a0, false, 0, NULL},
-    {0x83a8, true, 0, "VF_SCRATCHPAD"}, {0x83a4, true, 0, NULL}, {0x8494, false, 0, NULL},
+    {0x8390, false, 0, NULL}, {0x8394, false, 0, NULL},           {0x8398, false, 0, NULL}, {0x839c, false, 0, NULL},
+    {0x83a0, false, 0, NULL}, {0x83a8, true, 0, "VF_SCRATCHPAD"}, {0x83a4, true, 0, NULL},  {0x8494, false, 0, NULL},
 };
 static const struct context_reg RASTER[] = {
-    {0x6b1c, true, 0, NULL}, {0x6000, true, 0, NULL}, {0x6604, false, 0x40000, "FF_MODE2"}, {0x6100, true, 0, NULL},
-    {0x62a8, true, 0, "VFLSKPD"}, {0x6204, true, 0, "CHICKEN_RASTER_1"}, {0x6208, true, 0, "CHICKEN_RASTER_2"}, {0x620c, true, 0, NULL},
-    {0x6210, false, 0x3c000000, "FF_MODE"}, {0x6200, true, 0x503, NULL},
+    {0x6b1c, true, 0, NULL},
+    {0x6000, true, 0, NULL},
+    {0x6604, false, 0x40000, "FF_MODE2"},
+    {0x6100, true, 0, NULL},
+    {0x62a8, true, 0, "VFLSKPD"},
+    {0x6204, true, 0, "CHICKEN_RASTER_1"},
+    {0x6208, true, 0, "CHICKEN_RASTER_2"},
+    {0x620c, true, 0, NULL},
+    {0x6210, false, 0x3c000000, "FF_MODE"},
+    {0x6200, true, 0x503, NULL},
 };
 static const struct context_reg PIXELS[] = {
-    {0x7000, true, 0, "CACHE_MODE_0"}, {0x7004, true, 0, "CACHE_MODE_1"}, {0x7008, true, 0, "GT_MODE"},
-    {0x7010, true, 0, "COMMON_SLICE_CHICKEN1"}, {0x7014, true, 0, NULL}, {0x7300, true, 0, "COMMON_SLICE_CHICKEN4"},
-    {0x7304, true, 0, "COMMON_SLICE_CHICKEN3"}, {0x7030, true, 0, NULL}, {0x7018, true, 0, "HIZ_CHICKEN"}, {0x7308, true, 0, NULL},
-    {0x731c, true, 0, "SLICE_COMMON_ECO_CHICKEN1"}, {0x7038, true, 0x2000, NULL}, {0x703c, true, 0x26, NULL},
-    {0x7044, true, 0, "PSS_CHICKEN"}, {0x701c, true, 0, NULL}, {0x7700, true, 0, NULL}, {0x7704, true, 0, NULL},
+    {0x7000, true, 0, "CACHE_MODE_0"},
+    {0x7004, true, 0, "CACHE_MODE_1"},
+    {0x7008, true, 0, "GT_MODE"},
+    {0x7010, true, 0, "COMMON_SLICE_CHICKEN1"},
+    {0x7014, true, 0, NULL},
+    {0x7300, true, 0, "COMMON_SLICE_CHICKEN4"},
+    {0x7304, true, 0, "COMMON_SLICE_CHICKEN3"},
+    {0x7030, true, 0, NULL},
+    {0x7018, true, 0, "HIZ_CHICKEN"},
+    {0x7308, true, 0, NULL},
+    {0x731c, true, 0, "SLICE_COMMON_ECO_CHICKEN1"},
+    {0x7038, true, 0x2000, NULL},
+    {0x703c, true, 0x26, NULL},
+    {0x7044, true, 0, "PSS_CHICKEN"},
+    {0x701c, true, 0, NULL},
+    {0x7700, true, 0, NULL},
+    {0x7704, true, 0, NULL},
 };
 static const struct context_reg DEPTH[] = {
-    {0x5580, true, 0, NULL}, {0x5584, true, 0, NULL}, {0x5588, true, 0, "WM_CHICKEN3"},
+    {0x5580, true, 0, NULL},
+    {0x5584, true, 0, NULL},
+    {0x5588, true, 0, "WM_CHICKEN3"},
 };
 /** Not where the card has them, which nobody knows: among the 3D pipeline's state. Mesa's queries want them kept. */
 static const struct context_reg COUNTS[] = {
-    {0x348, false, 0, "PS_INVOCATION_COUNT"}, {0x34c, false, 0, "PS_INVOCATION_COUNT_UDW"}, {0x350, false, 0, "PS_DEPTH_COUNT"},
+    {0x348, false, 0, "PS_INVOCATION_COUNT"},
+    {0x34c, false, 0, "PS_INVOCATION_COUNT_UDW"},
+    {0x350, false, 0, "PS_DEPTH_COUNT"},
     {0x354, false, 0, "PS_DEPTH_COUNT_UDW"},
 };
 
@@ -176,7 +366,8 @@ enum { ENGINES_OWN = 0x061 };
 static const struct {
   u8 classes;
   u16 from, to;
-} FREE[] = {{R, 0x1ed, 0x231}, {R, 0x25d, 0x440}, {R, 0x45a, 0x655}, {R, 0x66a, 0x705}, {R, 0x738, IMAGE}, {C, 0x120, 2 * PAGE / 4}};
+} FREE[] = {{R, 0x1ed, 0x231}, {R, 0x25d, 0x440}, {R, 0x45a, 0x655},
+            {R, 0x66a, 0x705}, {R, 0x738, IMAGE}, {C, 0x120, 2 * PAGE / 4}};
 
 static u32 class_bit(const struct engine_state *e) { return BIT(e->info->guc_class); }
 /** xe_gt_lrc_hang_replay_size(). */
@@ -208,10 +399,15 @@ void image_new(struct card *c) {
       }
     }
   }
+  // MI_SET_PREDICATE's other result, which contexts don't have in them.
+  for (enum engine id = RCS0; id <= CCS1; id++)
+    if (reg_find(c, ENGINE[id].base + 0x3bc) == NULL)
+      reg(c, ENGINE[id].base + 0x3bc, "MI_PREDICATE_RESULT_2", 0, 1)->domain = ENGINE[id].domain;
   u32 most[2] = {0, 0};
   for (u32 i = 0; i < COUNT(FREE); i++) most[FREE[i].classes == C] += (u32)(FREE[i].to - FREE[i].from) * 4;
   if (RENDER_STATE_BYTES > most[0] || RENDER_STATE_BYTES > most[1])
-    bug("a context has %u bytes for render's state, and %u for compute's: %u are too many", most[0], most[1], RENDER_STATE_BYTES);
+    bug("a context has %u bytes for render's state, and %u for compute's: %u are too many", most[0], most[1],
+        RENDER_STATE_BYTES);
 }
 
 /** render.c's state into the image, or out of it. */
@@ -227,7 +423,9 @@ static void state_words(struct engine_state *e, u32 *w, void *state, bool in) {
     n -= part;
   }
 }
-static bool has_state(const struct engine_state *e) { return (is_render(e) || is_compute(e)) && RENDER_STATE_BYTES > 0; }
+static bool has_state(const struct engine_state *e) {
+  return (is_render(e) || is_compute(e)) && RENDER_STATE_BYTES > 0;
+}
 
 /** Whether the command that loads this part's registers is there, with them in the order the card has them. */
 static bool part_there(struct card *c, struct engine_state *e, const struct part *p, const u32 *w, bool say_so) {
@@ -236,7 +434,8 @@ static bool part_there(struct card *c, struct engine_state *e, const struct part
   if (((first ^ want) & ~(u32)POSTED) != 0) {
     if (say_so)
       say(c, WRONG,
-          "%s: the context at %08x has %08x at word %x of its registers, and the card reads MI_LOAD_REGISTER_IMM of %u registers there (%08x): "
+          "%s: the context at %08x has %08x at word %x of its registers, and the card reads MI_LOAD_REGISTER_IMM of %u "
+          "registers there (%08x): "
           "it isn't loaded",
           e->info->name, e->lrca, first, p->at, p->n, want);
     return false;
@@ -246,8 +445,9 @@ static bool part_there(struct card *c, struct engine_state *e, const struct part
     const u32 is = w[p->at + 1 + 2 * i], off = p->regs[i].off;
     if (p->flags & OF_ENGINE ? (is & 0xfff) == off : p->regs == TILED ? (is & ~0x1ffu) == 0x4400 : is == off) continue;
     if (say_so)
-      say(c, WRONG, "%s: the context at %08x has register %x at word %x, where the card has %s (%x): it isn't loaded", e->info->name, e->lrca, is,
-          p->at + 1 + 2 * i, p->regs[i].name != NULL ? p->regs[i].name : "another", offset_of(e, p, i));
+      say(c, WRONG, "%s: the context at %08x has register %x at word %x, where the card has %s (%x): it isn't loaded",
+          e->info->name, e->lrca, is, p->at + 1 + 2 * i, p->regs[i].name != NULL ? p->regs[i].name : "another",
+          offset_of(e, p, i));
     return false;
   }
   return true;
@@ -268,7 +468,8 @@ static void stack_words(struct engine_state *e, u32 six[6], bool save) {
   int depth = 0;
   for (int i = 0; i + 1 < NESTED; i++)
     if (six[2 * i + 1] & VALID)
-      e->batch[depth++] = (struct place){(u64)six[2 * i] << 32 | (six[2 * i + 1] & ~3u), (six[2 * i + 1] & BY_GGTT) != 0};
+      e->batch[depth++] =
+          (struct place){(u64)six[2 * i] << 32 | (six[2 * i + 1] & ~3u), (six[2 * i + 1] & BY_GGTT) != 0};
   // (Without one that's running nobody waits.)
   if (e->depth == 1) {
     e->batch[depth++] = now;
@@ -286,11 +487,13 @@ bool image_tail(struct card *c, struct engine_state *e) {
   u32 tail;
   if (!ggtt_read(c, e->lrca + PAGE + TAIL * 4, &tail, 4, e->info->name)) return false;
   if (tail % 8 != 0)
-    say(c, WRONG, "%s: the context at %08x has a ring's tail of %x: it's in units of 8 bytes, and the lower bits are lost", e->info->name, e->lrca,
-        tail);
+    say(c, WRONG,
+        "%s: the context at %08x has a ring's tail of %x: it's in units of 8 bytes, and the lower bits are lost",
+        e->info->name, e->lrca, tail);
   tail &= 0x1ffff8;
   if (tail >= e->ring_size) {
-    say(c, WRONG, "%s: the context at %08x has a ring's tail of %x, past the ring's end (%x bytes)", e->info->name, e->lrca, tail, e->ring_size);
+    say(c, WRONG, "%s: the context at %08x has a ring's tail of %x, past the ring's end (%x bytes)", e->info->name,
+        e->lrca, tail, e->ring_size);
     return false;
   }
   e->tail = tail;
@@ -302,10 +505,13 @@ bool image_load(struct card *c, struct engine_state *e) {
   const char *const who = e->info->name;
   u32 *const w = words;
   if ((e->descriptor & 1) == 0 || FIELD(e->descriptor, 4, 3) != 3)
-    say(c, WRONG, "%s: a context's descriptor is %llx: bit 0 says it's valid, and 4:3 are 3 for addresses of 64 bits (xe_lrc.c, LRC_VALID)", who,
-        (unsigned long long)e->descriptor);
+    say(c, WRONG,
+        "%s: a context's descriptor is %llx: bit 0 says it's valid, and 4:3 are 3 for addresses of 64 bits (xe_lrc.c, "
+        "LRC_VALID)",
+        who, (unsigned long long)e->descriptor);
   if (!ggtt_read(c, e->lrca + PAGE, w, image_bytes(e), who)) {
-    say(c, WRONG, "%s: the context at %08x isn't all there: a status page, and %u KiB of registers after it", who, e->lrca, image_bytes(e) / 1024);
+    say(c, WRONG, "%s: the context at %08x isn't all there: a status page, and %u KiB of registers after it", who,
+        e->lrca, image_bytes(e) / 1024);
     return false;
   }
   if (!part_there(c, e, &PARTS[0], w, true) || !part_there(c, e, &PARTS[1], w, true)) return false;
@@ -317,7 +523,8 @@ bool image_load(struct card *c, struct engine_state *e) {
     if (k > 1 && !part_there(c, e, p, w, w[p->at] != 0)) {
       if (p->at == ENGINES_OWN)
         say(c, WRONG,
-            "%s: the context at %08x says there's a state of the engine's to restore (CTX_CONTEXT_CONTROL's bit 0 is off), and it was never saved: "
+            "%s: the context at %08x says there's a state of the engine's to restore (CTX_CONTEXT_CONTROL's bit 0 is "
+            "off), and it was never saved: "
             "the engine keeps the registers of the context before it. A first one has 00090009 there",
             who, e->lrca);
       continue;
@@ -339,30 +546,35 @@ bool image_load(struct card *c, struct engine_state *e) {
   if ((w[INTERRUPTS] >> 23 & 0x3f) == 0x29) {
     u32 mask;
     if (ggtt_read(c, w[INTERRUPTS + 2], &mask, 4, who)) own_set(c, e, 0xa8, mask);
-    say(c, UNKNOWN, "%s: the context at %08x wants its interrupts reported to memory: they come as others do here", who, e->lrca);
+    say(c, UNKNOWN, "%s: the context at %08x wants its interrupts reported to memory: they come as others do here", who,
+        e->lrca);
   }
 
   // The ring.
   e->ring = w[0x09];
-  if (e->ring % PAGE != 0) say(c, WRONG, "%s: the context at %08x has its ring at %08x: that's no page", who, e->lrca, e->ring);
+  if (e->ring % PAGE != 0)
+    say(c, WRONG, "%s: the context at %08x has its ring at %08x: that's no page", who, e->lrca, e->ring);
   e->ring &= ~(PAGE - 1);
   if (!(w[0x0b] & 1)) {
-    say(c, WRONG, "%s: the context at %08x has %08x for its RING_CTL: bit 0 says there's a ring, so there's none", who, e->lrca, w[0x0b]);
+    say(c, WRONG, "%s: the context at %08x has %08x for its RING_CTL: bit 0 says there's a ring, so there's none", who,
+        e->lrca, w[0x0b]);
     return false;
   }
   e->ring_size = (w[0x0b] & 0x1ff000) + PAGE;
   e->head = w[0x05] & 0x1ffffc;
   e->wraps = w[0x05] >> 21;
   if (e->head >= e->ring_size) {
-    say(c, WRONG, "%s: the context at %08x has a ring's head of %x, past the ring's end (%x bytes)", who, e->lrca, e->head, e->ring_size);
+    say(c, WRONG, "%s: the context at %08x has a ring's head of %x, past the ring's end (%x bytes)", who, e->lrca,
+        e->head, e->ring_size);
     return false;
   }
   // Its address space.
   e->has_space = (e->descriptor & BIT(8)) != 0;
   e->space = (struct space){((u64)w[0x31] << 32 | w[0x33]) & 0xffffffffff000ull, w[0x2f] & 0xfffff};
   if (e->has_space && (e->space.root == 0 || !(w[0x33] & 1)))
-    say(c, WRONG, "%s: the context at %08x has %08x%08x for its tables' top, and its descriptor says it has an address space", who, e->lrca,
-        w[0x31], w[0x33]);
+    say(c, WRONG,
+        "%s: the context at %08x has %08x%08x for its tables' top, and its descriptor says it has an address space",
+        who, e->lrca, w[0x31], w[0x33]);
   e->clock = (u64)w[0x25] << 32 | w[0x23];
   e->since = gt_ticks(c);
 
@@ -429,9 +641,12 @@ void image_save(struct card *c, struct engine_state *e) {
     state_words(e, w, state, true);
   }
   // All but the tail, which a driver, or GuC for it, may have written since.
-  const bool there = ggtt_write(c, e->lrca + PAGE, w, TAIL * 4, e->info->name) &&
-                     ggtt_write(c, e->lrca + PAGE + (TAIL + 1) * 4, w + TAIL + 1, bytes - (TAIL + 1) * 4, e->info->name);
+  const bool there =
+      ggtt_write(c, e->lrca + PAGE, w, TAIL * 4, e->info->name) &&
+      ggtt_write(c, e->lrca + PAGE + (TAIL + 1) * 4, w + TAIL + 1, bytes - (TAIL + 1) * 4, e->info->name);
   if (!there)
-    say(c, WRONG, "%s: the context at %08x is to be saved, and isn't there any more: its memory was given back while it was on the engine",
+    say(c, WRONG,
+        "%s: the context at %08x is to be saved, and isn't there any more: its memory was given back while it was on "
+        "the engine",
         e->info->name, e->lrca);
 }
