@@ -38,6 +38,7 @@ void card_reset_inside(struct card *c) {
   gt_reset(c);
   irq_reset(c);
   guc_reset(c, true);
+  guc_reset_media(c, true);
   display_reset(c);
   tlb_forget_ggtt(c);
   tlb_forget(c, ONES, 0, ~0ull);
