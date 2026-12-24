@@ -239,22 +239,33 @@ static void speed(void) {
   poke(c, 0x4a480, 0);
   poke(c, 0x49028, 0);
   if (!window_open(c)) return;
-  // The window, as the main loop has it, for two seconds: nothing changes, one line does, all of it does.
-  for (int kind = 0; kind < 3; kind++) {
+  // The window, as the main loop has it, for two seconds each: nothing changes, some rows do, all of it does; and that 100 times a second.
+  struct pipe *p = &c->display->pipe[0];
+  for (int i = 0; i < 6; i++) {
+    const int kind = i % 3;
+    const u32 hz = i < 3 ? 60 : 100;
+    if (i == 3) {
+      // (The monitor's fourth mode: 1920x1080 at 99.93 Hz.)
+      p->t.clock = 235500, p->t.htotal = 2080, p->t.vtotal = 1133;
+      p->since = now_ns(c), p->blanks = 0;
+    }
     const u64 t0 = ns(CLOCK_PROCESS_CPUTIME_ID), w0 = ns(CLOCK_MONOTONIC), until = w0 + 2000 * MS;
-    u64 changed = 0;
+    // (Without what the changes themselves take.)
+    u64 changed = 0, own = 0;
     for (u64 now; (now = ns(CLOCK_MONOTONIC)) < until;) {
-      if (now - changed > 16 * MS && kind > 0) {
+      if (now - changed > 1000 * MS / hz && kind > 0) {
         changed = now;
         const u32 rows = kind == 1 ? 20 : 1080;
-        for (u32 i = 0; i < rows * 1920; i++) ((u32 *)(void *)memory)[i] += 0x10101;
+        const u64 t1 = ns(CLOCK_PROCESS_CPUTIME_ID);
+        for (u32 k = 0; k < rows * 1920; k++) ((u32 *)(void *)memory)[k] += 0x10101;
+        own += ns(CLOCK_PROCESS_CPUTIME_ID) - t1;
       }
       card_turn(c);
       window_turn(c);
       usleep(1000);
     }
-    printf("a window,  %-20s %5.1f %% of a core\n", kind == 0 ? "nothing changes" : kind == 1 ? "20 rows change" : "all changes",
-           (double)(ns(CLOCK_PROCESS_CPUTIME_ID) - t0) * 100 / (double)(ns(CLOCK_MONOTONIC) - w0));
+    printf("a window at %3u Hz, %-20s %5.1f %% of a core\n", hz, kind == 0 ? "nothing changes" : kind == 1 ? "20 rows change" : "all changes",
+           (double)(ns(CLOCK_PROCESS_CPUTIME_ID) - t0 - own) * 100 / (double)(ns(CLOCK_MONOTONIC) - w0));
   }
 }
 
