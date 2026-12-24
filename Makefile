@@ -1,18 +1,39 @@
-# An Intel Arc B580 for QEMU. `make`: ./b580; `make test`.
+# An Intel Arc B580 for QEMU. `make`: ./b580; `make test`; `make SAN=1 test`: the same with clang's sanitizers, as ./b580-san.
 CC = clang
 CFLAGS = -O2 -g -pipe
 WARN = -std=gnu17 -Wall -Wextra -Wshadow -Wvla -Wno-unused-parameter
-OBJ = $(patsubst src/%.c,obj/%.o,$(wildcard src/*.c))
+ifdef SAN
+O = obj-san
+B580 = b580-san
+CFLAGS += -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
+else
+O = obj
+B580 = b580
+endif
+OBJ = $(patsubst src/%.c,$(O)/%.o,$(wildcard src/*.c))
+# A test is tests/NAME.c, or tests/NAME.test.sh, which may run $T/NAME; or both. One in C has the client (client.h), and of
+# the card's own parts what it uses.
+TESTS = $(patsubst tests/%.c,$(O)/tests/%,$(filter-out tests/client.c,$(wildcard tests/*.c)))
 
-b580: $(OBJ)
+$(B580): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
-obj/%.o: src/%.c Makefile
+$(O)/%.o: src/%.c Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(WARN) -MMD -c -o $@ $<
+$(O)/tests/%.o: tests/%.c Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(WARN) -MMD -c -o $@ $<
+$(O)/parts.a: $(filter-out $(O)/main.o,$(OBJ))
+	@rm -f $@
+	ar rcs $@ $^
+$(O)/tests/%: $(O)/tests/%.o $(O)/tests/client.o $(O)/parts.a
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
+.PRECIOUS: $(O)/tests/%.o
 clean:
-	rm -rf obj b580
-.PHONY: clean
--include $(OBJ:.o=.d)
-test: b580
-	@for t in $(wildcard tests/*.test.sh); do echo "-- $$t"; bash $$t || exit 1; done
-.PHONY: test
+	rm -rf obj obj-san b580 b580-san
+test: $(B580) $(TESTS)
+	@mkdir -p tmp
+	@export B580=./$(B580) T=$(O)/tests; for t in $(sort $(basename $(basename $(wildcard tests/*.test.sh))) $(filter-out tests/client,$(basename $(wildcard tests/*.c)))); do \
+	  echo "-- $$t"; if [ -e $$t.test.sh ]; then bash $$t.test.sh; else $$T/$${t#tests/}; fi || exit 1; done
+.PHONY: clean test
+-include $(OBJ:.o=.d) $(TESTS:=.d) $(O)/tests/client.d

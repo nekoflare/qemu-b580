@@ -15,6 +15,7 @@
 //   mem.c      video memory, the guest's memory, the GGTT, address spaces
 //   say.c      what's said of a driver's mistakes
 //   timer.c    what happens later
+//   card.c     all of it together
 #pragma once
 #include <stdarg.h>
 #include <stdbool.h>
@@ -129,12 +130,12 @@ void mmio_write(struct card *c, u32 at, u32 v);
 /** Whose access it is, for what's said: "bcs0", "GuC", "the display". */
 typedef const char *who_t;
 
-/** Video memory. All of BAR 2, which is larger, is in the same file, and QEMU maps that: the CPU's accesses never come here. */
-#define VRAM (12 * GIB)
+/** Video memory: 12 GiB, or what --vram says. All of BAR 2, which is larger, is in the same file, and QEMU maps that: the CPU's accesses never come here. */
+extern u64 VRAM;
 /** Its uppermost parts: compression's state, then the GGTT's table, then stolen memory. */
-#define VRAM_CCS 0x2fb800000ull
-#define VRAM_GSM 0x2fd000000ull
-#define VRAM_DSM 0x2fd800000ull
+#define VRAM_CCS (VRAM - 72 * MIB)
+#define VRAM_GSM (VRAM - 48 * MIB)
+#define VRAM_DSM (VRAM - 40 * MIB)
 
 void mem_new(struct card *c);
 /** n bytes of video memory; NULL, and said, if they aren't all there. */
@@ -221,5 +222,9 @@ struct card {
   bool stopped;
 };
 void work_add(struct card *c, bool (*f)(struct card *c));
+/** All its parts; its options (o) are set before. */
+void card_new(struct card *c);
+/** One turn: a slice of the work, and what's due. How long until there's more, in ns: 0 at once, -1 not before something comes from outside. */
+i64 card_turn(struct card *c);
 /** As PCI's function level reset, QEMU's reset, or a new guest: all as when it was switched on, video memory's contents apart. */
 void card_reset(struct card *c);

@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+u64 VRAM = 12 * GIB;
 enum { ENTRIES = 1 << 20 };
 struct piece {
   u64 iova, size;

@@ -17,22 +17,6 @@ static void on_signal(int s) {
 /** How long the window may go without being looked at. */
 enum { TURN = 10 * MS };
 
-void work_add(struct card *c, bool (*f)(struct card *c)) {
-  if (c->works == (int)COUNT(c->work)) bug("too much to do");
-  c->work[c->works++] = f;
-}
-void card_reset(struct card *c) {
-  engines_reset(c);
-  render_reset(c);
-  regs_reset(c);
-  irq_reset(c);
-  guc_reset(c, true);
-  display_reset(c);
-  tlb_forget_ggtt(c);
-  tlb_forget(c, ONES, 0, ~0ull);
-  pci_reset(c);
-}
-
 static _Noreturn void usage(int e) {
   fprintf(e == 0 ? stdout : stderr,
           "usage: b580 [OPTION]... SOCKET\n"
@@ -73,18 +57,7 @@ int main(int n, char **args) {
   if (optind != n - 1) usage(2);
   c->o.socket = args[optind];
 
-  now_ns(c);
-  mem_new(c);
-  regs_new(c);
-  pci_new(c);
-  whole_new(c);
-  gt_new(c);
-  irq_new(c);
-  guc_new(c);
-  engines_new(c);
-  render_new(c);
-  eu_new(c);
-  display_new(c);
+  card_new(c);
   const int e = vfu_listen(c, c->o.socket);
   if (e != 0) {
     fprintf(stderr, "b580: %s: %s\n", c->o.socket, strerror(e));
@@ -100,16 +73,14 @@ int main(int n, char **args) {
   }
   fprintf(stderr, "an Arc B580 waits for QEMU at %s\n", c->o.socket);
   while (!ends) {
-    bool more = false;
-    for (int i = 0; i < c->works; i++) more |= c->work[i](c);
-    i64 next = timers_run(c);
+    i64 next = card_turn(c);
     if (c->o.window) {
       if (!window_turn(c)) break;
       if (next < 0 || next > TURN) next = TURN;
     }
     if (asked && c->o.picture != NULL) picture_write(c, c->o.picture);
     asked = 0;
-    vfu_serve(c, more ? 0 : next);
+    vfu_serve(c, next);
   }
   if (c->o.picture != NULL) picture_write(c, c->o.picture);
   unlink(c->o.socket);
