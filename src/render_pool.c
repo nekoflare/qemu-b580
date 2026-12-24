@@ -108,7 +108,8 @@ static void look_anew(struct worker *w) {
 
 static void prepare(struct worker *w) {
   w->x = w->pool->x;
-  w->stills = atomic_load(&w->pool->stills);
+  // (What it did last may have been for the same draw, whose shaders keep pages.)
+  look_anew(w);
   reach_new(&w->reach, w->pool->c, &w->x->job);
   surfaces_forget(w);
 }
@@ -201,10 +202,11 @@ struct pool *pool_new(struct card *c) {
   p->n = n < 1 ? 1 : n > WORKERS ? WORKERS : (int)n;
   const char *how = getenv("B580_DRAW");
   p->slowly = how != NULL && strcmp(how, "slow") == 0;
-  // (Signals are the main loop's.)
-  sigset_t none, was;
-  sigfillset(&none);
-  pthread_sigmask(SIG_SETMASK, &none, &was);
+  // (Signals are the main loop's, but the one that says that the guest's memory is shorter now: mem.c.)
+  sigset_t most, was;
+  sigfillset(&most);
+  sigdelset(&most, SIGBUS);
+  pthread_sigmask(SIG_SETMASK, &most, &was);
   for (int i = 0; i < p->n; i++) {
     struct worker *w = &p->workers[i];
     w->pool = p;
@@ -251,10 +253,11 @@ enum result pool_more(struct pool *p) {
   }
   LOOK_UNTIL(is_done(p), LOOKS_LONG)
   if (!is_done(p) && !sleep_until(p, is_done, late)) {
-    atomic_fetch_add(&p->stills, 1);
     atomic_store(&p->still, true);
     LOOK_UNTIL(stands(p), LOOKS)
     if (!stands(p)) sleep_until(p, stands, 0);
+    // (Not before all stand: whoever began meanwhile would take what it finds until then for what's there later.)
+    atomic_fetch_add(&p->stills, 1);
   }
   if (atomic_load(&p->busy)) return MORE;
   atomic_store(&p->still, false);
