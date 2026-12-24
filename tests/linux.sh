@@ -24,7 +24,7 @@ while read -r m; do cp "$m" "$R/modules/"; echo "${m##*/}"; done < "tmp/$N-modul
 (cd "$R" && find . | cpio -o -H newc --owner 0:0 --quiet) > "tmp/$N-initrd.img" || exit 1
 
 rm -f "tmp/$N-serial.txt" "tmp/$N.sock"
-./b580 --verbose --picture "tmp/$N-monitor.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
+NO_COLOR=1 ./b580 --verbose --picture "tmp/$N-monitor.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
 trap 'kill $CARD 2>/dev/null' EXIT
 for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
 VM=~/.cache/jsos-staged/tools/vm.sh; [ -x "$VM" ] || VM=
@@ -38,4 +38,8 @@ $VM timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu h
 E=$?; [ $E != 124 ] || echo "it hadn't ended after $S s"
 kill $CARD 2>/dev/null; wait $CARD; trap - EXIT
 rm -rf "$R" "tmp/$N-initrd.img"
-grep -a '^init: ' "tmp/$N-serial.txt"
+# What went wrong, once each, by Linux and by the card.
+grep -aE '\*ERROR\*|WARNING: |drm_WARN|BUG: |Oops|Kernel panic|failed with error|timed? ?out' "tmp/$N-serial.txt" | sed 's/^\[ *[0-9.]*\] //' |
+  grep -v 'clocksource: ' | awk '!seen[$0]++' | head -40 | sed 's/^/linux: /'
+grep -aE ' (WRONG|DANGER|unknown) |a bug of the card' "tmp/$N-card.txt" | sed 's/^ *[0-9.]* /card: /' | head -40
+grep -aE '^(init|store): ' "tmp/$N-serial.txt"

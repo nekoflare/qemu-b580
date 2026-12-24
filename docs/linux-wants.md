@@ -5,6 +5,11 @@ Without the media GT (`tests/linux.sh NAME 60 configfs.gt_types_allowed=primary`
 the driver goes on with the main one alone: that's the way to try the first
 half before the second is there.
 
+## The GT
+
+- The media GT's `PVC_GUC_TLB_INV_DESC0` and `1` (`0x38cf7c`, `0x38cf80`), as
+  the main one's: `xe_ggtt.c` has both GTs forget the GGTT before GuC is there.
+
 ## GuC
 
 xe has **two**: the media GT has one of its own, the same firmware file, at
@@ -59,3 +64,11 @@ the masters' rights are (`+0xc` of that: regions 0 to 11 from bit 8 on, 12 to
 15 from bit 0); the regions from `0x40` on, a word each, first and last page.
 `0x102088` erases, `0x1020b0` bits 2:0 are errors, forgotten by writing them;
 `0x102044` is the upper half of 64 bits read at once.
+
+## The display
+
+- DMC (`intel_dmc.c`): xe loads `bmg_dmc.bin`, five programs, by writing words
+  to `0x80000...` (main), `0x90000`, `0x98000`, `0x52000`, `0x59000` (pipes A to
+  D), then registers at `0x8f000...` and `0x5f000 + 0x400 * pipe`, and reads
+  back the first word of each and all the registers (`assert_dmc_loaded`):
+  they have to be memory. `0x45250` bit `4 * pipe` lets a pipe's run.
