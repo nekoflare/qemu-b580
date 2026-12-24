@@ -330,7 +330,17 @@ static void complete(struct jit *j, u32 r) {
   struct hold *const h = &j->hold[r];
   if (!h->partial) return;
   int m = j->where[KEY_MASK + h->mask];
-  if (m < 0) make_mask(j, (u32)(m = 1), h->mask);
+  if (m < 0) {
+    // (The next one most likely wants it, too: it's kept if there's room.)
+    m = 1;
+    for (u32 n = 2; n < 16 && m == 1; n++)
+      if (j->hold[n].key == NOBODY && !(j->busy >> n & 1)) m = (int)n;
+    make_mask(j, (u32)m, h->mask);
+    if (m != 1) {
+      j->hold[m] = (struct hold){.key = (u16)(KEY_MASK + h->mask), .next = (u16)(j->now + 2)};
+      j->where[KEY_MASK + h->mask] = (int8_t)m;
+    }
+  }
   v2(j, V_LOADU, 0, thread_at(h->key * CHUNK));
   blend(j, r, host(r), 0, (u32)m);
   h->partial = false;
@@ -380,7 +390,10 @@ static u32 mask_of(struct jit *j, u32 id) {
   j->busy |= BIT(r);
   return r;
 }
-/** Whether a flag is set for eight lanes, from a byte of the flags on; enough: for those that run. */
+/**
+ * Whether a flag is set for eight lanes, from a byte of the flags on; enough: for those that run. (Flags are written and read by 16 bits at
+ * most, but for 32 lanes: more than was written at once takes the CPU long to read again.)
+ */
 static u32 flags_of(struct jit *j, u32 byte, bool enough) {
   const int there = j->where[KEY_FLAG + byte];
   u32 r;
@@ -388,9 +401,9 @@ static u32 flags_of(struct jit *j, u32 byte, bool enough) {
   else {
     r = take(j);
     u32 bits[8];
-    for (u32 n = 0; n < 8; n++) bits[n] = BIT(byte % 4 * 8 + n);
+    for (u32 n = 0; n < 8; n++) bits[n] = BIT(byte % 2 * 8 + n);
     const struct rm all = constant(j, bits);
-    v2(j, V_ONE_D, r, thread_at(ARF0 + FLAGS + byte / 4 * 4));
+    v2(j, V_ONE_W, r, thread_at(ARF0 + FLAGS + byte / 2 * 2));
     v3(j, VP_AND, r, r, all);
     v3(j, VP_SAME, r, r, all);
     keep(j, r, KEY_FLAG + byte, j->now);
@@ -411,12 +424,18 @@ static void settle(struct jit *j, u32 at, u32 bytes, bool write) {
       if (j->where[KEY_FLAG + b] >= 0) forget(j, (u32)j->where[KEY_FLAG + b]);
 }
 void jit_flush(struct jit *j, bool stay) {
+  j->busy = 0;
+  // (What needn't be written makes room for masks, which the others are written by.)
   for (u32 r = 2; r < 16; r++) {
-    if (j->hold[r].key == NOBODY) continue;
-    if (!gone(&j->hold[r])) store_out(j, r);
-    else if (j->hold[r].dirty) forget(j, r);
+    const struct hold *const h = &j->hold[r];
+    if (h->key != NOBODY && (gone(h) || (!stay && !h->dirty && (h->key < KEY_MASK || h->key >= KEY_FLAG)))) forget(j, r);
+  }
+  for (u32 r = 2; r < 16; r++) {
+    if (!j->hold[r].dirty) continue;
+    store_out(j, r);
     if (!stay) forget(j, r);
   }
+  for (u32 r = 2; r < 16 && !stay; r++) forget(j, r);
 }
 /** A chunk for whoever runs by a mask (NOBODY: for all lanes), where it is; in a register, if it's wanted again. */
 static struct rm chunk(struct jit *j, u32 c, u32 id, bool again) {
@@ -828,10 +847,11 @@ static u32 reckon(struct jit *j, const struct plan *p, u32 g, u32 id) {
   const u32 r = take(j), shift = (i->flag & 1) * 16 + i->first;
   u32 m;
   if (i->lanes == 1) {
-    u32 bits[8] = {BIT(shift)};
+    u32 bits[8] = {BIT(shift % 16)};
     const struct rm bit = constant(j, bits);
     m = take(j);
-    x2(j, V_LOAD1, m, thread_at(ARF0 + FLAGS + (i->flag >> 1) * 4));
+    gr(j, MOVZX16, RAX, thread_at(ARF0 + FLAGS + (i->flag >> 1) * 4 + shift / 16 * 2));
+    x2(j, V_LOAD1, m, host(RAX));
     v3(j, VP_AND, m, m, bit);
     v3(j, VP_SAME, m, m, bit);
   } else m = flags_of(j, flag_byte(i) + g, p->masked && !j->all);
@@ -854,8 +874,10 @@ void jit_mask(struct jit *j, const struct inst *i, bool predicated) {
   const u32 by_bits = (i->flag & 1) * 16 + i->first;
   if (by_bits >= 32) gr(j, XOR, RCX, host(RCX));
   else {
-    gr(j, MOV, RCX, thread_at(ARF0 + FLAGS + (i->flag >> 1) * 4));
-    shift(j, S_RIGHT, RCX, by_bits);
+    const u32 at = ARF0 + FLAGS + (i->flag >> 1) * 4, bit = by_bits % 16;
+    if (bit + i->lanes > 16) gr(j, MOV, RCX, thread_at(at));
+    else gr(j, MOVZX16, RCX, thread_at(at + by_bits / 16 * 2));
+    shift(j, S_RIGHT, RCX, bit + i->lanes > 16 ? by_bits : bit);
   }
   if (i->predicate != P_NORMAL) {
     // All lanes, or none.
@@ -1065,12 +1087,13 @@ static void write_flags(struct jit *j, const struct plan *p, const u32 *holds) {
       gr(j, OR, RDX, host(RAX));
     }
   if (i->lanes == 1) {
-    gr(j, MOV, RCX, thread_at(at));
+    const struct rm to = thread_at(at + bits / 16 * 2);
+    gr(j, MOVZX16, RCX, to);
     gi(j, I_AND, host(RDX), 1);
-    shift(j, S_LEFT, RDX, bits);
-    gi(j, I_AND, host(RCX), ~BIT(bits));
+    shift(j, S_LEFT, RDX, bits % 16);
+    gi(j, I_AND, host(RCX), ~BIT(bits % 16));
     gr(j, OR, RCX, host(RDX));
-    gr(j, MOV_TO, RCX, thread_at(at));
+    g16(j, MOV_TO, RCX, to);
   } else {
     const struct rm to = thread_at(at + bits / 8);
     u32 from = RDX;
