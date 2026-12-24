@@ -7,7 +7,7 @@ enum spv_op {
   OpUndef = 1, OpExtension = 10, OpExtInstImport, OpExtInst, OpMemoryModel = 14, OpEntryPoint, OpExecutionMode, OpCapability,
   OpTypeVoid = 19, OpTypeBool, OpTypeInt, OpTypeFloat, OpTypeVector, OpTypeArray = 28, OpTypeRuntimeArray, OpTypeStruct,
   OpTypePointer = 32, OpTypeFunction, OpConstantTrue = 41, OpConstantFalse, OpConstant, OpConstantComposite, OpConstantNull = 46,
-  OpFunction = 54, OpFunctionEnd = 56, OpFunctionCall, OpVariable = 59, OpLoad = 61, OpStore, OpAccessChain = 65,
+  OpFunction = 54, OpFunctionParameter, OpFunctionEnd, OpFunctionCall, OpVariable = 59, OpLoad = 61, OpStore, OpAccessChain = 65,
   OpDecorate = 71, OpMemberDecorate, OpVectorShuffle = 79, OpCompositeConstruct, OpCompositeExtract,
   OpConvertFToU = 109, OpConvertFToS, OpConvertSToF, OpConvertUToF, OpUConvert, OpSConvert, OpFConvert, OpConvertUToPtr = 120,
   OpBitcast = 124, OpIAdd = 128, OpFAdd, OpISub, OpFSub, OpIMul, OpFMul, OpUDiv, OpSDiv, OpFDiv, OpUMod,
@@ -19,7 +19,7 @@ enum spv_op {
   OpBitFieldInsert, OpBitFieldSExtract, OpBitFieldUExtract, OpBitReverse, OpBitCount,
   OpControlBarrier = 224, OpMemoryBarrier, OpAtomicLoad = 227, OpAtomicStore, OpAtomicExchange, OpAtomicCompareExchange,
   OpAtomicIAdd = 234, OpAtomicISub, OpAtomicSMin, OpAtomicUMin, OpAtomicSMax, OpAtomicUMax, OpAtomicAnd, OpAtomicOr, OpAtomicXor,
-  OpPhi = 245, OpLoopMerge, OpSelectionMerge, OpLabel, OpBranch, OpBranchConditional, OpSwitch, OpReturn = 253, OpUnreachable = 255,
+  OpPhi = 245, OpLoopMerge, OpSelectionMerge, OpLabel, OpBranch, OpBranchConditional, OpSwitch, OpReturn = 253, OpReturnValue, OpUnreachable,
   OpGroupNonUniformAll = 334, OpGroupNonUniformAny, OpGroupNonUniformBroadcast = 337, OpGroupNonUniformBallot = 339,
   OpGroupNonUniformShuffle = 345, OpFmaKHR = 4427, OpAtomicFMinEXT = 5614, OpAtomicFMaxEXT, OpAtomicFAddEXT = 6035,
 };
@@ -39,8 +39,8 @@ enum spv_mark { MarkBlock = 2, MarkArrayStride = 6, MarkBuiltIn = 11, MarkNonWri
 enum spv_storage { InInput = 1, InWorkgroup = 4, InPrivate = 6, InFunction, InPushConstant = 9, InPhysical = 5349 };
 enum spv_builtin { WorkgroupId = 26, LocalInvocationIndex = 29, SubgroupId = 40, SubgroupLocalInvocationId };
 
-/** Sections, in the order they're written in; types, constants and what's global are one. LOCALS: variables, at the main function's start. */
-enum spv_part { CAPABILITIES, EXTENSIONS, IMPORTS, MODEL, ENTRY, MODES, MARKS, GLOBALS, LOCALS, BODY, PARTS };
+/** Sections, in the order they're written in; types, constants and what's global are one. FUNCTIONS: all but main(); LOCALS: its variables. */
+enum spv_part { CAPABILITIES, EXTENSIONS, IMPORTS, MODEL, ENTRY, MODES, MARKS, GLOBALS, FUNCTIONS, LOCALS, BODY, PARTS };
 struct words {
   u32 *at;
   u32 n, room;
@@ -136,6 +136,18 @@ void spv_poke(struct spirv *s, u32 type, u32 address, u32 value, u32 align);
 u32 spv_label(struct spirv *s);
 void spv_at(struct spirv *s, u32 label);
 void spv_goto(struct spirv *s, u32 label);
+/** To one of two labels, by a bool; both ways lead to merge, if they don't leave a loop. */
+void spv_fork(struct spirv *s, u32 c, u32 yes, u32 no, u32 merge);
+/** What's made from here on is another function than main(), which goes on after spv_function_end(). kinds: of what it's given, whose
+ *  numbers come to `given`. */
+u32 spv_function(struct spirv *s, u32 type, const u32 *kinds, u32 *given, u32 n);
+void spv_function_end(struct spirv *s);
 /** if (c) { ... } : what spv_if() gives is for spv_fi(). */
 u32 spv_if(struct spirv *s, u32 c);
 void spv_fi(struct spirv *s, u32 merge);
+/** for (n = 0; n < count; n++) { ... } */
+struct spv_for {
+  u32 counter, n, header, more, merge;
+};
+struct spv_for spv_for(struct spirv *s, u32 count);
+void spv_rof(struct spirv *s, const struct spv_for *f);

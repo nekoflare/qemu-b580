@@ -70,6 +70,8 @@ struct gc {
   u32 steps_n;
   struct gc_block *blocks;
   u32 blocks_n, waits_n;
+  /** The one it begins with. */
+  u32 from;
 
   /** cr0 as the module's float arithmetic has it. */
   u32 cr0;
@@ -83,6 +85,8 @@ struct gc {
   u32 cr0_now;
   /** How it ended: struct gpu_left's first words, and enum gpu_how. */
   u32 how, ip, why, address, more, cr0_left, budget;
+  /** Of barriers: whether its message to the gateway wasn't answered yet. */
+  u32 sent;
   /** Values that are the same all along: sr0.2, sr0.3, and the thread's number for scratch memory. */
   u32 dispatch, vector, number;
   /** The push constants, and which thread it is: of all, of its group; which group. */
@@ -93,8 +97,13 @@ struct gc {
     u32 from, to;
   } *loops;
   u32 loops_n;
-  /** Shared memory. */
-  u32 slm;
+  /** gpu_code_mem.c's: the function that finds a page, and what it found last, for reading and for writing; buffers it has to do with, by
+   *  what names them; arrays that lanes' addresses and numbers are in while a loop goes through them; shared memory. */
+  u32 where, seen_page[2], seen_far[2], missing;
+  struct gc_buffer {
+    u32 name, state, base, size;
+  } buffers[32];
+  u32 buffers_n, at_long, at_short, there, numbers, slm;
   /** Registers that come back of whoever stops. */
   u64 kept[4];
 };
@@ -103,6 +112,7 @@ struct gc {
 
 /** false: failed. */
 bool gc_read(struct gc *g);
+bool gc_is_bar(const struct gc_step *s);
 void gc_forget(struct gc *g);
 /** What's still wanted right before step k of a block, for those who run and those who wait: GC_BYTES of them, nobody's but 0. */
 void gc_wanted(struct gc *g, const struct gc_block *b, u32 k, u8 *live);
@@ -128,6 +138,8 @@ bool gc_alu_floats(const struct inst *i);
 
 const char *gc_send_cannot(const struct gc *g, const struct inst *i);
 void gc_send(struct gc *g, const struct gc_step *s, const struct gc_block *b, u32 k);
+/** A pointer to a word of shared memory. */
+u32 gc_shared(struct gc *g, u32 word);
 
 // --------------------------------------------------------------- gpu_code.c
 
@@ -143,6 +155,8 @@ u32 gc_runs(struct gc *g, const struct inst *i, u32 lane, bool predicated);
 u32 gc_mask(struct gc *g, const struct inst *i);
 /** if (c) the thread stops, before that step of the block. address: a u64, or 0; more: a u32. */
 void gc_stop_if(struct gc *g, u32 c, const struct gc_block *b, u32 k, enum gpu_why why, u32 address, u32 more);
+/** The same, but why is a u32 of the module's. */
+void gc_stop_if_told(struct gc *g, u32 c, const struct gc_block *b, u32 k, u32 why, u32 address, u32 more);
 /** A member of struct gpu_push, by its offset. */
 u32 gc_push(struct gc *g, u32 offset, enum spv_type type);
 /** gpu_code(), but whoever stops leaves all registers that are written anywhere, if keep_all: for tests. */

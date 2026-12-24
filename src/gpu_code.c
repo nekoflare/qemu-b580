@@ -114,12 +114,10 @@ u32 gc_mask(struct gc *g, const struct inst *i) {
 // ------------------------------------------------------------------- stops
 
 /** A thread stops: what it was doing is told, and the loop left. The block of the module's ends by that. */
-static void stops_at(struct gc *g, const struct gc_block *b, u32 k, enum gpu_how how, enum gpu_why why, u32 address, u32 more) {
+static void stops_at(struct gc *g, const struct gc_block *b, u32 k, enum gpu_how how, u32 why, u32 address, u32 more) {
   struct spirv *const s = &g->s;
   static _Thread_local u8 live[GC_BYTES];
   gc_wanted(g, b, k, live);
-  for (u32 n = 0; n < g->a->grfs * GRF_BYTES; n++)
-    if (live[n] != 0) g->kept[n / GRF_BYTES / 64] |= BIT64(n / GRF_BYTES % 64);
   for (u32 n = ARF0; n < ARF0 + FLAGS && !g->keep_all; n++)
     if (live[n] != 0) {
       gc_fail(g, "an accumulator would have to be kept where the thread stops (byte %x)", b->ip);
@@ -127,7 +125,7 @@ static void stops_at(struct gc *g, const struct gc_block *b, u32 k, enum gpu_how
     }
   spv_store(s, g->how, N(how));
   spv_store(s, g->ip, N(k < b->count ? g->steps[b->first + k].ip : b->ip));
-  spv_store(s, g->why, N(why));
+  spv_store(s, g->why, why);
   // (Nobody comes to a place where it isn't known, but by a jump over what changes it.)
   spv_store(s, g->cr0_left, N(k < b->count ? g->steps[b->first + k].cr0 : b->cr0));
   if (address != 0) spv_store(s, g->address, address);
@@ -135,6 +133,9 @@ static void stops_at(struct gc *g, const struct gc_block *b, u32 k, enum gpu_how
   spv_goto(s, g->leaving);
 }
 void gc_stop_if(struct gc *g, u32 c, const struct gc_block *b, u32 k, enum gpu_why why, u32 address, u32 more) {
+  gc_stop_if_told(g, c, b, k, spv_u32(&g->s, why), address, more);
+}
+void gc_stop_if_told(struct gc *g, u32 c, const struct gc_block *b, u32 k, u32 why, u32 address, u32 more) {
   struct spirv *const s = &g->s;
   u32 v;
   if (spv_known(s, c, &v) && !v) return;
@@ -244,6 +245,12 @@ static void jump(struct gc *g, const struct gc_block *b, const struct inst *i) {
   spv_store(s, g->to, to);
 }
 
+/** Where a thread goes on here after a block. */
+static u32 ways_of(const struct gc *g, u32 n, struct gc_way *ways) {
+  const struct gc_block *const b = &g->blocks[n];
+  if (b->ends || (b->done > 0 && gc_is_bar(&g->steps[b->first + b->done - 1]))) return 0;
+  return gc_ways(g, b, ways);
+}
 /** All of a block. false: nobody comes out of it. */
 static bool block(struct gc *g, u32 n) {
   struct spirv *const s = &g->s;
@@ -254,6 +261,13 @@ static bool block(struct gc *g, u32 n) {
     const struct inst *const i = &step->i;
     if (step->stops != NULL) break;
     g->cr0_now = step->cr0;
+    if (gc_is_bar(step)) {
+      // Whoever sent no message before would wait for ever: that's for the CPU to say. Others wait outside of all this (rounds()).
+      gc_stop_if(g, spv_compare(s, OpIEqual, spv_load(s, T(U32_), g->sent), N(0)), b, k, GPU_ODD, 0, 0);
+      spv_store(s, g->to, N(b->next));
+      stops_at(g, b, k, GPU_WAITS, N(GPU_BY_CODE), 0, 0);
+      return false;
+    }
     if (i->form == FORM_BRANCH) jump(g, b, i);
     else if (i->form == FORM_SEND) {
       if (i->ends) {
@@ -268,7 +282,7 @@ static bool block(struct gc *g, u32 n) {
     } else if (i->form != FORM_NOP && i->op != OP_SYNC && !(i->dst.file == ARF && !i->dst.indirect && i->dst.nr >> 4 == A_CONTROL)) gc_alu(g, step);
   }
   if (b->ends) {
-    stops_at(g, b, b->done == 0 ? 0 : b->done - 1, GPU_STOPPED, GPU_BY_CODE, 0, 0);
+    stops_at(g, b, b->done == 0 ? 0 : b->done - 1, GPU_STOPPED, N(GPU_BY_CODE), 0, 0);
     return false;
   }
   if (b->jip == GC_NONE) spv_store(s, g->to, N(b->next));
@@ -302,7 +316,7 @@ static bool find_loops(struct gc *g) {
   if (g->loops == NULL) bug("no memory for a shader");
   for (u32 n = 0; n < g->blocks_n; n++) {
     struct gc_way ways[3];
-    const u32 many = g->blocks[n].seen ? gc_ways(g, &g->blocks[n], ways) : 0;
+    const u32 many = ways_of(g, n, ways);
     for (u32 k = 0; k < many; k++)
       if (ways[k].to <= n) g->loops[g->loops_n++] = (struct gc_loop){ways[k].to, n};
   }
@@ -345,7 +359,7 @@ static bool loop(struct gc *g, const struct gc_loop *l, struct set *at) {
   struct set back = {0};
   for (u32 n = l->from; n <= l->to; n++) {
     struct gc_way ways[3];
-    const u32 many = g->blocks[n].seen ? gc_ways(g, &g->blocks[n], ways) : 0;
+    const u32 many = ways_of(g, n, ways);
     for (u32 k = 0; k < many; k++)
       // (Those to a loop within this one are that one's.)
       if (ways[k].to <= n && ways[k].to >= l->from) put_in(&back, ways[k].to);
@@ -382,8 +396,7 @@ static bool loop(struct gc *g, const struct gc_loop *l, struct set *at) {
         const u32 stays = backwards == 1 ? spv_compare(s, OpIEqual, to, N(one))
                                          : spv_both(s, spv_compare(s, OpUGreaterThanEqual, to, N(l->from)), spv_compare(s, OpULessThanEqual, to, N(l->to)));
         const u32 on = spv_label(s), skip = spv_label(s);
-        DO(s, OpSelectionMerge, on, 0);
-        DO(s, OpBranchConditional, stays, on, skip);
+        spv_fork(s, stays, on, skip, on);
         spv_at(s, skip);
         spv_goto(s, merge);
         spv_at(s, on);
@@ -410,8 +423,7 @@ static bool loop(struct gc *g, const struct gc_loop *l, struct set *at) {
     return false;
   }
   const u32 on = spv_label(s), leave = spv_label(s);
-  DO(s, OpSelectionMerge, on, 0);
-  DO(s, OpBranchConditional, through, leave, on);
+  spv_fork(s, through, leave, on, on);
   spv_at(s, leave);
   spv_goto(s, before);
   spv_at(s, on);
@@ -445,7 +457,7 @@ static bool within(struct gc *g, u32 from, u32 to, struct set *at, u32 inside) {
       else {
         comes_out = block(g, n);
         struct gc_way ways[3];
-        const u32 ways_n = gc_ways(g, &g->blocks[n], ways);
+        const u32 ways_n = ways_of(g, n, ways);
         here = (struct set){0};
         for (u32 k = 0; k < ways_n; k++) put_in(&here, ways[k].to);
       }
@@ -517,6 +529,27 @@ static u32 further(struct gc *g, u32 address, u32 bytes) {
   return bytes == 0 ? address : MAKE(s, OpIAdd, T(U64_), address, spv_u64(s, bytes));
 }
 
+/** Whether some of a word is wanted. */
+static bool wants(const u8 *live, u32 at) { return live[at] | live[at + 1] | live[at + 2] | live[at + 3]; }
+/** A register from memory, as far as it's wanted. */
+static void fetch(struct gc *g, const u8 *live, u32 r, u32 from) {
+  struct spirv *const s = &g->s;
+  for (u32 q = 0; q < 4; q++) {
+    u32 four = 0;
+    for (u32 w = 0; w < 4; w++) {
+      const u32 at = r * 64 + q * 16 + w * 4;
+      if (!wants(live, at)) continue;
+      if (four == 0) four = spv_peek(s, T(V4_), further(g, from, q * 16), 16);
+      gc_set(g, at / 4, MAKE(s, OpCompositeExtract, T(U32_), four, w), 0);
+    }
+  }
+}
+/** How many registers come back. */
+static u32 kept_of(const struct gc *g) {
+  u32 many = 0;
+  for (u32 n = 0; n < 4; n++) many += (u32)__builtin_popcountll(g->kept[n]);
+  return many;
+}
 /** Registers that may be read before they're written: those that are given, and 0 for others. */
 static void start(struct gc *g) {
   struct spirv *const s = &g->s;
@@ -529,19 +562,52 @@ static void start(struct gc *g) {
     const u32 from = beyond(g, gc_push(g, offsetof(struct gpu_push, given) + 8 * n, U64_), which, 64 * v->count);
     for (u32 r = v->first; r < v->first + v->count && r < g->a->grfs; r++) {
       done[r] = true;
-      for (u32 q = 0; q < 4; q++) {
-        u32 four = 0;
-        for (u32 w = 0; w < 4; w++) {
-          const u32 at = r * 64 + q * 16 + w * 4;
-          if (!(live[at] | live[at + 1] | live[at + 2] | live[at + 3])) continue;
-          if (four == 0) four = spv_peek(s, T(V4_), further(g, from, (r - v->first) * 64 + q * 16), 16);
-          gc_set(g, at / 4, MAKE(s, OpCompositeExtract, T(U32_), four, w), 0);
-        }
-      }
+      fetch(g, live, r, further(g, from, (r - v->first) * 64));
     }
   }
   for (u32 at = 0; at < ARF0 + FLAGS; at += 4)
-    if ((at >= ARF0 || !done[at / 64]) && (live[at] | live[at + 1] | live[at + 2] | live[at + 3])) gc_set(g, at / 4, N(0), 0);
+    if ((at >= ARF0 || !done[at / 64]) && wants(live, at)) gc_set(g, at / 4, N(0), 0);
+}
+/** Goes on with a thread that stopped: all that leave() told of it. */
+static void go_on(struct gc *g) {
+  struct spirv *const s = &g->s;
+  static _Thread_local u8 live[GC_BYTES];
+  const struct gc_block *const b = &g->blocks[g->from];
+  gc_wanted(g, b, 0, live);
+  const u32 left = beyond(g, gc_push(g, offsetof(struct gpu_push, lefts), U64_), g->thread, sizeof(struct gpu_left));
+  const u32 registers = beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), g->thread, 64 * kept_of(g));
+  u32 k = 0;
+  for (u32 r = 0; r < g->a->grfs; r++) {
+    if (g->kept[r / 64] >> (r % 64) & 1) fetch(g, live, r, further(g, registers, 64 * k++));
+    else
+      for (u32 w = 0; w < 16; w++)
+        if (wants(live, r * 64 + w * 4)) gc_set(g, r * 16 + w, N(0), 0);
+  }
+  for (u32 n = 0; n < 12; n += 4) {
+    const u32 four = spv_peek(s, T(V4_), further(g, left, offsetof(struct gpu_left, flags) + 4 * n), 8);
+    for (u32 w = 0; w < 4; w++) gc_set(g, (ARF0 + (n == 0 ? FLAGS : ADDRESS)) / 4 + (n == 0 ? 0 : n - 4) + w, MAKE(s, OpCompositeExtract, T(U32_), four, w), 0);
+  }
+  if (g->a->barriers) spv_store(s, g->sent, spv_shr(s, spv_peek(s, T(U32_), further(g, left, offsetof(struct gpu_left, barriers)), 4), N(16)));
+  // Each lane to where it is.
+  if (gc_nobody_waits(g, b)) return;
+  const u32 out = spv_peek(s, T(U32_), further(g, left, offsetof(struct gpu_left, left)), 4);
+  u32 active = N(0), four = 0, *const who = calloc(2 * g->blocks_n, sizeof *who);
+  if (who == NULL) bug("no memory for a shader");
+  for (u32 n = 0; n < g->a->lanes; n++) {
+    if (n % 4 == 0) four = spv_peek(s, T(V4_), further(g, left, offsetof(struct gpu_left, at) + 4 * n), 8);
+    const u32 at = MAKE(s, OpCompositeExtract, T(U32_), four, n % 4), bit = N(BIT(n));
+    active = spv_or(s, active, spv_select(s, T(U32_), spv_compare(s, OpIEqual, at, N(b->ip)), bit, N(0)));
+    for (u32 w = 0; w < 2 * g->blocks_n; w++) {
+      if (!gc_waits(b, w) || g->wait[w] == 0) continue;
+      const u32 there = spv_compare(s, OpIEqual, at, N(g->blocks[w % g->blocks_n].ip));
+      who[w] = spv_or(s, who[w] == 0 ? N(0) : who[w], spv_select(s, T(U32_), there, bit, N(0)));
+    }
+  }
+  const u32 lanes = spv_load(s, T(U32_), g->lanes);
+  for (u32 w = 0; w < 2 * g->blocks_n; w++)
+    if (who[w] != 0) spv_store(s, g->wait[w], spv_and(s, spv_and(s, who[w], lanes), w >= g->blocks_n ? out : spv_not(s, out)));
+  spv_store(s, g->active, spv_and(s, spv_and(s, active, lanes), spv_not(s, out)));
+  free(who);
 }
 static u32 four_of(struct gc *g, const u32 *v) {
   struct spirv *const s = &g->s;
@@ -562,7 +628,7 @@ static void leave(struct gc *g) {
   }
   const u32 address = MAKE(s, OpBitcast, T(V2_), spv_load(s, T(U64_), g->address));
   const u32 none = N(0), first[4] = {ip, spv_load(s, U, g->why), MAKE(s, OpCompositeExtract, U, address, 0), MAKE(s, OpCompositeExtract, U, address, 1)};
-  const u32 second[4] = {spv_load(s, U, g->more), none, left, none};
+  const u32 second[4] = {spv_load(s, U, g->more), none, left, spv_shl(s, spv_load(s, U, g->sent), N(16))};
   spv_poke(s, T(V4_), to, four_of(g, first), 8);
   spv_poke(s, T(V4_), further(g, to, 16), four_of(g, second), 8);
   for (u32 n = 0; n < g->a->lanes; n += 4) spv_poke(s, T(V4_), further(g, to, offsetof(struct gpu_left, at) + n * 4), four_of(g, at + n), 8);
@@ -574,9 +640,7 @@ static void leave(struct gc *g) {
   // (cr0, as the program may have changed it.)
   spv_poke(s, U, further(g, to, offsetof(struct gpu_left, unused)), spv_load(s, U, g->cr0_left), 4);
 
-  u32 many = 0;
-  for (u32 n = 0; n < 4; n++) many += (u32)__builtin_popcountll(g->kept[n]);
-  const u32 registers = beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), g->thread, 64 * many);
+  const u32 registers = beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), g->thread, 64 * kept_of(g));
   u32 k = 0;
   for (u32 r = 0; r < g->a->grfs; r++) {
     if (!(g->kept[r / 64] >> (r % 64) & 1)) continue;
@@ -593,6 +657,106 @@ static void leave(struct gc *g) {
     }
     k++;
   }
+}
+
+/** The program, from where the thread is until it ends, stops or waits: g->how says which. */
+static void once(struct gc *g) {
+  struct spirv *const s = &g->s;
+  // (A loop that's done once: whoever stops leaves it.)
+  const u32 header = spv_label(s), body = spv_label(s), more = spv_label(s), merge = spv_label(s);
+  spv_goto(s, header);
+  spv_at(s, header);
+  DO(s, OpLoopMerge, merge, more, 0);
+  spv_goto(s, body);
+  spv_at(s, body);
+  g->leaving = merge;
+  struct set at = {0};
+  put_in(&at, g->from);
+  for (u32 n = 0; n < g->blocks_n; n++) {
+    const struct gc_block *const b = &g->blocks[n];
+    // (And behind each barrier.)
+    if (b->done > 0 && gc_is_bar(&g->steps[b->first + b->done - 1])) put_in(&at, b->next);
+  }
+  if (within(g, 0, g->blocks_n, &at, GC_NONE)) {
+    gc_fail(g, "its blocks don't come to an end");
+    spv_goto(s, merge);
+  }
+  spv_at(s, more);
+  spv_goto(s, header);
+  spv_at(s, merge);
+}
+/** All of a group come to it, and what they wrote is seen. (Workgroup, twice; AcquireRelease, of buffers and shared memory.) */
+static void together(struct gc *g) {
+  struct spirv *const s = &g->s;
+  DO(s, OpControlBarrier, N(2), N(2), N(8 | 0x40 | 0x100));
+}
+/**
+ * All of a group's threads run until each ends, stops or waits, say so in shared memory, and come together. If all wait they go on, else
+ * that's how they leave it: so nobody's waited for who doesn't come. What each says is in one of two rows, by turns, as the others may
+ * still be reading the last.
+ */
+static void rounds(struct gc *g) {
+  struct spirv *const s = &g->s;
+  const u32 U = T(U32_), group = g->a->group, runs = spv_compare(s, OpINotEqual, spv_load(s, U, g->lanes), N(0));
+  if (group == 0 || (!g->a->barriers && g->a->slm == 0)) {
+    const u32 mine = spv_if(s, runs);
+    once(g);
+    spv_fi(s, mine);
+    return;
+  }
+  const u32 hows = spv_global(s, InWorkgroup, spv_array(s, U, 2 * group, 0)), pointer = spv_pointer(s, InWorkgroup, U), turn = spv_local_of(s, U, N(0));
+  const u32 all = spv_local(s, U), some = spv_local(s, U);
+  if (g->a->slm >= 4) {
+    // It's 0 at first, or as the group left it: what whoever ran there before had in it is nobody's business. Each thread sees to a part.
+    const u32 was = beyond(g, gc_push(g, offsetof(struct gpu_push, slm), U64_), g->group, g->a->slm), words = g->a->slm / 4;
+    const struct spv_for f = spv_for(s, N((words + group - 1) / group));
+    const u32 word = spv_add(s, spv_mul(s, f.n, N(group)), g->place), one = spv_if(s, spv_compare(s, OpULessThan, word, N(words)));
+    spv_store(s, gc_shared(g, word), g->a->from == 0 ? N(0) : spv_peek(s, U, beyond(g, was, word, 4), 4));
+    spv_fi(s, one);
+    spv_rof(s, &f);
+    together(g);
+  }
+  const u32 header = spv_label(s), body = spv_label(s), more = spv_label(s), merge = spv_label(s);
+  spv_goto(s, header);
+  spv_at(s, header);
+  DO(s, OpLoopMerge, merge, more, 0);
+  spv_goto(s, body);
+  spv_at(s, body);
+  const u32 mine = spv_if(s, runs);
+  once(g);
+  spv_fi(s, mine);
+  const u32 row = spv_mul(s, spv_load(s, U, turn), N(group));
+  // (Whoever has no lanes is through; whoever doesn't wait doesn't wait.)
+  const u32 how = spv_select(s, U, runs, spv_load(s, U, g->how), N(GPU_ENDED));
+  spv_store(s, MAKE(s, OpAccessChain, pointer, hows, spv_add(s, row, g->place)), how);
+  together(g);
+  spv_store(s, all, N(1));
+  spv_store(s, some, N(0));
+  const struct spv_for f = spv_for(s, N(group));
+  const u32 his = spv_load(s, U, MAKE(s, OpAccessChain, pointer, hows, spv_add(s, row, f.n)));
+  spv_store(s, all, spv_select(s, U, spv_compare(s, OpIEqual, his, N(GPU_WAITS)), spv_load(s, U, all), N(0)));
+  spv_store(s, some, spv_select(s, U, spv_compare(s, OpIEqual, his, N(GPU_ENDED)), spv_load(s, U, some), N(1)));
+  spv_rof(s, &f);
+  spv_store(s, turn, spv_sub(s, N(1), spv_load(s, U, turn)));
+  const u32 on = spv_label(s);
+  DO(s, OpBranchConditional, spv_compare(s, OpINotEqual, spv_load(s, U, all), N(0)), on, merge);
+  spv_at(s, on);
+  // All sent their message, or they'd have stopped before.
+  spv_store(s, g->sent, N(0));
+  spv_store(s, g->how, N(GPU_LOST));
+  spv_goto(s, more);
+  spv_at(s, more);
+  spv_goto(s, header);
+  spv_at(s, merge);
+  if (g->a->slm < 4) return;
+  // Shared memory is told, if somebody has something left to do. (All are through with it.)
+  const u32 first = spv_compare(s, OpIEqual, g->place, N(0));
+  const u32 tells = spv_if(s, spv_both(s, first, spv_compare(s, OpINotEqual, spv_load(s, U, some), N(0))));
+  const u32 to = beyond(g, gc_push(g, offsetof(struct gpu_push, slm), U64_), g->group, g->a->slm);
+  const struct spv_for w = spv_for(s, N(g->a->slm / 4));
+  spv_poke(s, U, beyond(g, to, w.n, 4), spv_load(s, U, gc_shared(g, w.n)), 4);
+  spv_rof(s, &w);
+  spv_fi(s, tells);
 }
 
 static void float_modes(struct gc *g, u32 main) {
@@ -653,6 +817,7 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
   g->address = spv_local_of(s, T(U64_), spv_u64(s, 0));
   g->more = spv_local_of(s, U, N(0));
   g->budget = spv_local(s, U);
+  g->sent = spv_local_of(s, U, N(0));
   g->dispatch = spv_local(s, U);
   g->vector = spv_local(s, U);
   g->number = spv_local(s, U);
@@ -661,7 +826,7 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
     if (g->wait == NULL) bug("no memory for a shader");
     for (u32 n = 0; n < g->blocks_n; n++) {
       struct gc_way ways[3];
-      const u32 many = g->blocks[n].seen ? gc_ways(g, &g->blocks[n], ways) : 0;
+      const u32 many = gc_ways(g, &g->blocks[n], ways);
       for (u32 k = 0; k < many; k++)
         for (u32 w = 0; w < ways[k].many; w++) {
           const u32 at = ways[k].at[w];
@@ -678,47 +843,41 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
     g->place = spv_load(s, U, index);
     g->group = spv_add(s, MAKE(s, OpCompositeExtract, U, spv_load(s, T(V3_), group), 0), gc_push(g, offsetof(struct gpu_push, first), U32_));
     g->thread = spv_add(s, spv_mul(s, g->group, N(m->invocations)), g->place);
-    const u32 there = spv_if(s, spv_compare(s, OpULessThan, g->thread, gc_push(g, offsetof(struct gpu_push, threads), U32_)));
-    const u32 begins = spv_peek(s, T(V4_), beyond(g, gc_push(g, offsetof(struct gpu_push, starts), U64_), g->thread, sizeof(struct gpu_start)), 4);
-    const u32 lanes = MAKE(s, OpCompositeExtract, U, begins, 0);
-    const u32 any = spv_if(s, spv_compare(s, OpINotEqual, lanes, N(0)));
     // (There's one thread at least; nobody knows but we.)
     s->ones = spv_sub(s, N(0), spv_glsl2(s, U, GlUMin, gc_push(g, offsetof(struct gpu_push, threads), U32_), N(1)));
-    spv_store(s, g->lanes, lanes);
-    spv_store(s, g->active, lanes);
+    // Whoever isn't there has no lanes, and counts as through: others may wait for it.
+    const u32 there = spv_if(s, spv_compare(s, OpULessThan, g->thread, gc_push(g, offsetof(struct gpu_push, threads), U32_)));
+    const u32 begins = spv_peek(s, T(V4_), beyond(g, gc_push(g, offsetof(struct gpu_push, starts), U64_), g->thread, sizeof(struct gpu_start)), 4);
+    u32 mine = MAKE(s, OpCompositeExtract, U, begins, 0);
+    if (a->from != 0) {
+      // Only those who stopped right there.
+      const u32 was = spv_peek(s, U, beyond(g, gc_push(g, offsetof(struct gpu_push, hows), U64_), g->thread, 4), 4);
+      const u32 ip = spv_peek(s, U, beyond(g, gc_push(g, offsetof(struct gpu_push, lefts), U64_), g->thread, sizeof(struct gpu_left)), 4);
+      mine = spv_select(s, U, spv_both(s, spv_compare(s, OpIEqual, was, N(GPU_STOPPED)), spv_compare(s, OpIEqual, ip, N(a->from))), mine, N(0));
+    }
+    spv_store(s, g->lanes, mine);
+    const u32 any = spv_if(s, spv_compare(s, OpINotEqual, mine, N(0)));
+    spv_store(s, g->active, mine);
     // (sr0's masks are those lanes, if nobody says.)
     const u32 dispatch = MAKE(s, OpCompositeExtract, U, begins, 1), vector = MAKE(s, OpCompositeExtract, U, begins, 2);
-    spv_store(s, g->dispatch, spv_select(s, U, spv_compare(s, OpIEqual, dispatch, N(0)), lanes, dispatch));
-    spv_store(s, g->vector, spv_select(s, U, spv_compare(s, OpIEqual, vector, N(0)), lanes, vector));
+    spv_store(s, g->dispatch, spv_select(s, U, spv_compare(s, OpIEqual, dispatch, N(0)), mine, dispatch));
+    spv_store(s, g->vector, spv_select(s, U, spv_compare(s, OpIEqual, vector, N(0)), mine, vector));
     spv_store(s, g->number, MAKE(s, OpCompositeExtract, U, begins, 3));
     spv_store(s, g->budget, gc_push(g, offsetof(struct gpu_push, budget), U32_));
-    spv_store(s, g->to, N(0));
-    start(g);
+    if (a->from != 0) go_on(g);
+    else start(g);
+    spv_fi(s, any);
+    spv_fi(s, there);
+    spv_store(s, g->to, N(g->from));
+    rounds(g);
 
-    // A loop that's done once: whoever stops leaves it.
-    const u32 header = spv_label(s), body = spv_label(s), more = spv_label(s), merge = spv_label(s);
-    spv_goto(s, header);
-    spv_at(s, header);
-    DO(s, OpLoopMerge, merge, more, 0);
-    spv_goto(s, body);
-    spv_at(s, body);
-    g->leaving = merge;
-    struct set at = {0};
-    put_in(&at, 0);
-    if (within(g, 0, g->blocks_n, &at, GC_NONE)) {
-      gc_fail(g, "its blocks don't come to an end");
-      spv_goto(s, merge);
-    }
-    spv_at(s, more);
-    spv_goto(s, header);
-    spv_at(s, merge);
-
-    const u32 how = spv_load(s, U, g->how), stopped = spv_if(s, spv_compare(s, OpUGreaterThanEqual, how, N(GPU_STOPPED)));
+    const u32 how = spv_load(s, U, g->how);
+    const u32 is_one = spv_if(s, spv_compare(s, OpINotEqual, spv_load(s, U, g->lanes), N(0)));
+    const u32 stopped = spv_if(s, spv_compare(s, OpUGreaterThanEqual, how, N(GPU_STOPPED)));
     leave(g);
     spv_fi(s, stopped);
     spv_poke(s, U, beyond(g, gc_push(g, offsetof(struct gpu_push, hows), U64_), g->thread, 4), how, 4);
-    spv_fi(s, any);
-    spv_fi(s, there);
+    spv_fi(s, is_one);
     spv_put(s, BODY, OpReturn, NULL, 0);
     spv_put(s, BODY, OpFunctionEnd, NULL, 0);
     PUT(s, MODES, OpExecutionMode, main, ModeLocalSize, m->invocations, 1, 1);
