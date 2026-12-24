@@ -1,0 +1,225 @@
+// An Intel Arc B580 for QEMU: what all parts of it share.
+//
+// The card is a process of its own, which QEMU's vfio-user-pci speaks to by a
+// socket (vfu.c). Everything happens in one thread, in main.c's loop: a
+// message of QEMU's, a timer that's due, a slice of an engine's work. So
+// nothing here needs a lock, and nothing may block or compute for long: a
+// guest's CPU stands still while its access to a register is answered.
+//
+// Its parts are files, each with a struct of its own behind a pointer in
+// struct card, which only that file looks into:
+//
+//   vfu.c      the socket: regions, interrupts, the guest's memory
+//   pci.c      configuration space
+//   regs.c     the table of registers, forcewake, steering
+//   mem.c      video memory, the guest's memory, the GGTT, address spaces
+//   say.c      what's said of a driver's mistakes
+//   timer.c    what happens later
+#pragma once
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int32_t i32;
+typedef int64_t i64;
+
+#define KIB 1024ull
+#define MIB (1024 * KIB)
+#define GIB (1024 * MIB)
+#define PAGE 4096u
+#define ONES 0xffffffffu
+#define BIT(n) (1u << (n))
+#define BIT64(n) (1ull << (n))
+#define COUNT(a) (sizeof(a) / sizeof((a)[0]))
+/** Bits high to low of v. */
+#define FIELD(v, high, low) \
+  ((u32)(((u64)(v) >> (low)) & ((2ull << ((high) - (low))) - 1)))
+
+struct card;
+struct reg;
+
+// ------------------------------------------------------------------- say.c
+
+enum kind {
+  /** The real card does something else than the driver wants: it hangs, faults, or takes no notice. */
+  WRONG,
+  /** The real card, its flash, voltages or picture could suffer. Nobody should do that by mistake. */
+  DANGER,
+  /** Nothing is known of it here: the driver may well be right. */
+  UNKNOWN,
+  /** Only told with --verbose. */
+  NOTE,
+};
+/** Said once for the same words, and counted. With --fatal=KIND the card then stops, as it is. */
+void say(struct card *c, enum kind kind, const char *fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+/** What was said how often, in the end or when it's asked for. */
+void say_summary(struct card *c);
+/** Our own mistake: ends the process. */
+_Noreturn void bug(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+// ----------------------------------------------------------------- timer.c
+
+#define US 1000ull
+#define MS (1000 * US)
+typedef void timer_fn(struct card *c, void *arg);
+/** Nanoseconds since the card was switched on. */
+u64 now_ns(struct card *c);
+/** Has f called in ns, from the main loop. What's for the same time comes in the order it was asked for. A reset of the card doesn't forget them. */
+void later(struct card *c, u64 ns, timer_fn *f, void *arg);
+/** Forgets all that were asked for with f and arg. */
+void never(struct card *c, timer_fn *f, void *arg);
+/** Calls what's due; how long until the next, in ns: -1 if there's none. */
+i64 timers_run(struct card *c);
+
+// ------------------------------------------------------------------ regs.c
+
+/** Forcewake's domains: a register of one that sleeps reads 0, and isn't written. */
+enum domain { ALWAYS, GT, RENDER, MEDIA, DOMAINS };
+/** Which copies of a register there are, of which the steering chooses one. */
+enum steering { UNSTEERED, BY_BANK, BY_NODE, BY_CORE, BY_ONE };
+
+struct reg {
+  u32 at;
+  const char *name;
+  u32 value;
+  /** What it is after a reset of the GT. */
+  u32 reset;
+  /** The bits a write changes. 0: it's only read. */
+  u32 bits;
+  enum domain domain;
+  enum steering steering;
+  /** The upper 16 bits of a write say which of the lower 16 it changes. */
+  bool masked;
+  /** Writing it is known to do harm: why. */
+  const char *danger;
+  /** What it reads as; NULL: its value. Reading may do something. */
+  u32 (*read)(struct card *c, struct reg *r);
+  /** It's written: `now` has only the bits that a write changes, the others as they were. Gives what it is then. NULL: now. */
+  u32 (*write)(struct card *c, struct reg *r, u32 now, u32 old);
+  /** For read and write. */
+  void *arg;
+  /** Of a steered one, each copy's value: [group * 16 + instance]. NULL until they differ. */
+  u32 *copies;
+};
+
+/** Defines a register; its domain and steering are by its offset. What else it has is set in what's given back. */
+struct reg *reg(struct card *c, u32 at, const char *name, u32 value, u32 bits);
+/** NULL if there's none. */
+struct reg *reg_find(struct card *c, u32 at);
+/** What it holds, and to change that, for the card's own parts: nothing happens by it, and nobody has to be awake. */
+u32 peek(struct card *c, u32 at);
+void poke(struct card *c, u32 at, u32 v);
+bool awake(struct card *c, enum domain d);
+void regs_new(struct card *c);
+/** What GDRST's bit 0 does to all of the GT's. */
+void regs_reset_gt(struct card *c);
+/** All registers as they were when the card was made. */
+void regs_reset(struct card *c);
+u32 mmio_read(struct card *c, u32 at);
+void mmio_write(struct card *c, u32 at, u32 v);
+
+// ------------------------------------------------------------------- mem.c
+
+/** Whose access it is, for what's said: "bcs0", "GuC", "the display". */
+typedef const char *who_t;
+
+/** Video memory. All of BAR 2, which is larger, is in the same file, and QEMU maps that: the CPU's accesses never come here. */
+#define VRAM (12 * GIB)
+/** Its uppermost parts: compression's state, then the GGTT's table, then stolen memory. */
+#define VRAM_CCS 0x2fb800000ull
+#define VRAM_GSM 0x2fd000000ull
+#define VRAM_DSM 0x2fd800000ull
+
+void mem_new(struct card *c);
+/** n bytes of video memory; NULL, and said, if they aren't all there. */
+u8 *vram(struct card *c, u64 at, u64 n, who_t who);
+/** n bytes of the guest's memory, physical (or what its IOMMU makes of them); NULL, and said, if QEMU has mapped nothing there, not all of it in one piece, or the card isn't a bus master. */
+u8 *guest(struct card *c, u64 at, u64 n, bool write, who_t who);
+/** QEMU's DMA_MAP and DMA_UNMAP. fd is taken over. */
+int guest_map(struct card *c, u64 iova, u64 size, u64 offset, int fd, bool writable);
+int guest_unmap(struct card *c, u64 iova, u64 size, bool all);
+
+/** The GGTT: 4 GiB of addresses, a u64 for each page, at BAR 0 + 8 MiB. */
+u64 ggtt_entry_read(struct card *c, u32 page);
+void ggtt_entry_write(struct card *c, u32 page, u64 entry);
+/** By the GGTT; false, and said, if some page isn't there. Never more than 4 GiB. */
+bool ggtt_read(struct card *c, u32 at, void *to, u64 n, who_t who);
+bool ggtt_write(struct card *c, u32 at, const void *from, u64 n, who_t who);
+/** One page, to keep looking at (a ring, a framebuffer): NULL as above. Good until something is written to the GGTT or unmapped. */
+u8 *ggtt_page(struct card *c, u32 at, bool write, who_t who);
+
+/** An address space of a context's: its root as the context has it (PDP0), in video memory or the guest's. */
+struct space {
+  u64 root;
+  u32 asid;
+};
+/** By an address space's tables (48 or 57 bits). fault: where it wasn't there, if false. */
+bool space_read(struct card *c, const struct space *s, u64 va, void *to, u64 n, who_t who, u64 *fault);
+bool space_write(struct card *c, const struct space *s, u64 va, const void *from, u64 n, who_t who, u64 *fault);
+/** The page that's at va, and how much of it is left from there on; NULL if there's none. pat: its entry's index. */
+u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who);
+
+// ------------------------------------------------------------------- pci.c
+
+void pci_new(struct card *c);
+void pci_reset(struct card *c);
+void config_read(struct card *c, u32 at, void *to, u32 n);
+void config_write(struct card *c, u32 at, const void *from, u32 n);
+bool bus_master(struct card *c);
+
+// ------------------------------------------------------------------- vfu.c
+
+struct options {
+  const char *socket;
+  /** The file with the option ROM; NULL: none. */
+  const char *rom;
+  bool verbose;
+  /** Kinds after which the card stops: bits of enum kind. */
+  u32 fatal;
+  /** A window for the monitor. */
+  bool window;
+  /** Where a picture of the monitor is written at the end, and at SIGUSR1; NULL: nowhere. */
+  const char *picture;
+};
+
+int vfu_listen(struct card *c, const char *path);
+/** Waits for QEMU's messages, at most `ns` (-1: until there's one), and answers those there are. */
+void vfu_serve(struct card *c, i64 ns);
+/** The card's one MSI. */
+void msi_send(struct card *c);
+
+// --------------------------------------------------------------- the parts
+
+/** Each defines its registers, and what else it needs, when the card is made. */
+void whole_new(struct card *c);
+
+struct card {
+  struct options o;
+  struct vfu *vfu;
+  struct pci *pci;
+  struct regs *regs;
+  struct memory *mem;
+  struct timers *timers;
+  struct said *said;
+  struct gt *gt;
+  struct irq *irq;
+  struct guc *guc;
+  struct engines *engines;
+  struct render *render;
+  struct display *display;
+  struct window *window;
+  /** Work that goes on whenever there's nothing else: each gives whether it has more. */
+  bool (*work[8])(struct card *c);
+  int works;
+  /** By --fatal: what it last did stays to be looked at, and every register reads as all ones. */
+  bool stopped;
+};
+void work_add(struct card *c, bool (*f)(struct card *c));
+/** As PCI's function level reset, QEMU's reset, or a new guest: all as when it was switched on, video memory's contents apart. */
+void card_reset(struct card *c);
