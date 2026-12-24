@@ -50,6 +50,26 @@ And of both:
   batch by the GGTT that reads, changes and writes registers by `MI_MATH`
   and `MI_LOAD_REGISTER_REG` (`emit_wa_job`), then an empty one on another
   context, after which the first one's image must be saved: xe copies it.
+- Loading a context ends with the batch its image names at word `0x12`
+  (`BB_PER_CTX_PTR`, bit 0: it's there): by the GGTT, before the ring
+  goes on. xe has every context's store `ENGINE_ID` and write the mark
+  "it runs", all ones, over `CTX_TIMESTAMP` in the image (`xe_lrc.c`
+  `setup_utilization_wa`), so saving has to put the real count back, or a job
+  that ended is thought to run for ever. The timestamp counts while a context
+  runs, at `RING_TIMESTAMP`'s rate; jobs copy it (`emit_copy_timestamp`:
+  `MI_STORE_REGISTER_MEM` with `MI_SRM_ADD_CS_OFFSET`) and time out by it.
+- On Xe2 the contexts have indirect rings in no case (`has_indirect_ring_state`
+  is Xe3p's); `INDIRECT_CTX` (word `0x14`) is used only for what configfs asks.
+- Rings have: `MI_ARB_CHECK` with bit 8 (the preparser), `MI_ARB_ON_OFF`,
+  `MI_STORE_DATA_IMM` by either table, 32 and 64 bits, up to 1023 words,
+  `MI_FLUSH_DW` with a store (address bit 2: the GGTT), with `MI_INVALIDATE_TLB`,
+  `MI_BATCH_BUFFER_START`, `PIPE_CONTROL` that writes 8 bytes by the GGTT or
+  into the status page (`PIPE_CONTROL_STORE_DATA_INDEX`), `MI_USER_INTERRUPT`,
+  `MI_COPY_MEM_MEM`, `MI_LOAD_REGISTER_MEM`.
+- `xe_migrate.c` on bcs8 or bcs0 writes page tables by `MI_STORE_DATA_IMM` of up
+  to 510 quadwords, copies by `MEM_COPY` (in its page mode, bit 19, width in
+  256 bytes), clears by `MEM_SET` or `XY_FAST_COLOR_BLT`, and compression's
+  state by `XY_CTRL_SURF_COPY_BLT`.
 - vcs0 (`0x1c0000`), vcs2 (`0x1d0000`), vecs0 (`0x1c8000`), vecs1
   (`0x1d8000`) too: only MI commands are asked of them by the kernel.
   Interrupts: `GT_INTR_DW1`, bits 0, 2, 31, 30; class 1 (decode) and 2

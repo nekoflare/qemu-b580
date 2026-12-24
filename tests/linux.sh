@@ -24,7 +24,7 @@ while read -r m; do cp "$m" "$R/modules/"; echo "${m##*/}"; done < "tmp/$N-modul
 (cd "$R" && find . | cpio -o -H newc --owner 0:0 --quiet) > "tmp/$N-initrd.img" || exit 1
 
 rm -f "tmp/$N-serial.txt" "tmp/$N.sock"
-NO_COLOR=1 ./b580 --verbose --picture "tmp/$N-monitor.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
+NO_COLOR=1 ${B580:-./b580} --verbose --picture "tmp/$N-monitor.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
 trap 'kill $CARD 2>/dev/null' EXIT
 for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
 VM=~/.cache/jsos-staged/tools/vm.sh; [ -x "$VM" ] || VM=
