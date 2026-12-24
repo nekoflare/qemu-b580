@@ -28,7 +28,8 @@ i64 card_turn(struct card *c) {
   const i64 next = timers_run(c);
   return more ? 0 : next;
 }
-void card_reset(struct card *c) {
+void card_reset_inside(struct card *c) {
+  whole_reset(c);
   engines_reset(c);
   render_reset(c);
   regs_reset(c);
@@ -38,5 +39,8 @@ void card_reset(struct card *c) {
   display_reset(c);
   tlb_forget_ggtt(c);
   tlb_forget(c, ONES, 0, ~0ull);
+}
+void card_reset(struct card *c) {
+  card_reset_inside(c);
   pci_reset(c);
 }

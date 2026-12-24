@@ -238,6 +238,7 @@ void trace(struct card *c, const char *fmt, ...) __attribute__((format(printf, 2
 
 /** Each defines its registers, and what else it needs, when the card is made. */
 void whole_new(struct card *c);
+void whole_reset(struct card *c);
 
 struct card {
   struct options o;
@@ -268,3 +269,5 @@ void card_new(struct card *c);
 i64 card_turn(struct card *c);
 /** As PCI's function level reset, QEMU's reset, or a new guest: all as when it was switched on, video memory's contents apart. */
 void card_reset(struct card *c);
+/** The same without PCI's own registers. */
+void card_reset_inside(struct card *c);

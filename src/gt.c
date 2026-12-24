@@ -41,17 +41,18 @@ static const struct {
 };
 const char *domain_name(enum domain d) { return d == ALWAYS ? "always on" : WAKE[d].name; }
 bool gt_held(struct card *c, enum domain d) { return d == ALWAYS || c->gt->held[d]; }
-bool gt_guc_runs(struct card *c) {
-  const struct reg *r = reg_find(c, 0xc000);
+bool gt_guc_runs(struct card *c, int gt) {
+  const struct reg *r = reg_find(c, (gt == 1 ? MEDIA_GT : 0) + 0xc000);
   return r != NULL && FIELD(r->value, 15, 8) == 0xf0;
 }
 /** As the firmware leaves the card nothing sleeps. Once GuC runs, what nobody holds and nothing uses does, a while after. */
 bool awake(struct card *c, enum domain d) {
-  if (gt_held(c, d) || !gt_guc_runs(c)) return true;
+  if (gt_held(c, d) || !gt_guc_runs(c, d >= MEDIA)) return true;
   for (enum engine e = 0; e < ENGINES; e++)
-    if (engine_running(c, e) != 0 && (d == GT || d == ENGINE[e].domain)) return true;
-  // (The render domain has the GT awake.)
-  if (d == GT && c->gt->held[RENDER]) return true;
+    if (engine_running(c, e) != 0 && (d == ENGINE[e].domain || d == (ENGINE[e].domain >= MEDIA ? MEDIA : GT))) return true;
+  // (Who holds one of a GT's domains has the GT awake.)
+  for (enum domain other = GT; other < DOMAINS; other++)
+    if (c->gt->held[other] && d == (other >= MEDIA ? MEDIA : GT)) return true;
   return now_ns(c) < c->gt->since[d] + 1 * MS;
 }
 
@@ -87,7 +88,7 @@ bool gt_copy_there(enum steering by, u32 group, u32 instance) {
 struct steered gt_steered(struct card *c, const struct reg *r, const char *how) {
   const int gt = gt_of(r->at) == 1;
   if (!c->gt->semaphore[gt].taken)
-    say(c, gt_guc_runs(c) ? WRONG : NOTE,
+    say(c, gt_guc_runs(c, gt) ? WRONG : NOTE,
         "%s (%x), of which there are several, is %s without the steering semaphore (%x): GuC steers by the same register, "
         "so another copy may be meant by then", r->name, r->at, how, gt * MEDIA_GT + 0xfd0);
   const u32 v = peek(c, gt * MEDIA_GT + 0xfd4);
@@ -113,7 +114,7 @@ static u32 semaphore_write(struct card *c, struct reg *r, u32 now, u32 old) {
 static u32 selector_write(struct card *c, struct reg *r, u32 now, u32 old) {
   const int gt = gt_of(r->at) == 1;
   if (!c->gt->semaphore[gt].taken)
-    say(c, gt_guc_runs(c) ? WRONG : NOTE, "steering (%x) is changed without its semaphore (%x): GuC's own accesses go astray", r->at,
+    say(c, gt_guc_runs(c, gt) ? WRONG : NOTE, "steering (%x) is changed without its semaphore (%x): GuC's own accesses go astray", r->at,
         r->at - 4);
   return now;
 }
@@ -136,7 +137,6 @@ static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
       tlb_forget(c, ONES, 0, ~0ull);
     }
   }
-  // (The media GT's GuC is nobody's yet.)
   if ((now & 9) != 0 && gt == 0) guc_reset(c, (now & 1) != 0);
   never(c, reset_ends, (void *)(uintptr_t)r->at);
   later(c, now & 1 ? 100 * US : 10 * US, reset_ends, (void *)(uintptr_t)r->at);
@@ -290,6 +290,15 @@ void gt_new(struct card *c) {
   // The caches.
   reg(c, 0x4194, "XE2_GAMREQSTRM_CTRL", 0, ONES);
   reg(c, 0x47e4, "XE2_GAMWALK_CTRL", 0, ONES);
+  reg(c, MEDIA_GT + 0x4148, "STATELESS_COMPRESSION_CTRL (media)", 0xf, ONES);
+  for (u32 i = 0; i < 4; i++) {
+    static const u32 bases[4] = {0x1c0000, 0x1d0000, 0x1c8000, 0x1d8000};
+    static const struct {
+      u32 off;
+      const char *name;
+    } gates[4] = {{0x3f08, "VDBOX_CGCTL3F08"}, {0x3f10, "VDBOX_CGCTL3F10"}, {0x3f18, "VDBOX_CGCTL3F18"}, {0x3f1c, "VDBOX_CGCTL3F1C"}};
+    for (u32 j = 0; j < 4; j++) reg(c, bases[i] + gates[j].off, gates[j].name, 0, ONES);
+  }
   reg(c, MEDIA_GT + 0x4194, "XE2_GAMREQSTRM_CTRL (media)", 0, ONES);
   reg(c, MEDIA_GT + 0x47e4, "XE2_GAMWALK_CTRL (media)", 0, ONES);
   for (u32 i = 0; i < 4; i++) {

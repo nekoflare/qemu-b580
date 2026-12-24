@@ -39,6 +39,8 @@ static const struct line {
     [VECS0] = {"vecs0", 1, 31, 2, 0, {0x190034, false}, {0x1900d0, true}},
     [VECS1] = {"vecs1", 1, 30, 2, 1, {0x190034, false}, {0x1900d0, false}},
     [FROM_GUC] = {"GuC", 0, 25, 4, 0, {0x190038, true}, {0x1900e8, true}},
+    [FROM_MEDIA_GUC] = {"the media GT's GuC", 0, 24, 4, 16, {0x190038, true}, {0x1900e8, false}},
+    [FROM_GSC] = {"the GSC", 0, 31, 4, 6, {0x190044, false}, {0x1900f4, false}},
 };
 struct irq {
   /** Reasons nobody has asked for yet. */

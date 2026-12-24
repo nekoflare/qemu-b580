@@ -29,7 +29,7 @@ struct engine_info {
 extern const struct engine_info ENGINE[ENGINES];
 
 /** Who can interrupt: an engine, GuC, or a pipe of the display's. */
-enum source { FROM_ENGINE = 0, FROM_GUC = ENGINES, FROM_DISPLAY };
+enum source { FROM_ENGINE = 0, FROM_GUC = ENGINES, FROM_MEDIA_GUC, FROM_GSC, FROM_DISPLAY };
 void irq_new(struct card *c);
 void irq_reset(struct card *c);
 /** It has these reasons (GT_RENDER_USER_INTERRUPT...); an MSI comes of it if the enables and masks let it. */
@@ -42,6 +42,8 @@ void irq_display(struct card *c, bool pending);
 /** It defines the engines' registers too (RING_...: ENGINE[e].base + offset, gt_ring.c), which whoever runs them reads and sets by peek() and poke(). */
 void gt_new(struct card *c);
 void gt_reset(struct card *c);
+/** For whoever has an engine run: whether all is set up for it that has to be; what isn't is said. Once for each engine, at its first context since a reset, is enough. */
+void gt_check_engine(struct card *c, enum engine e);
 /** What RING_TIMESTAMP says: 19.2 MHz, 64 bits. */
 u64 gt_ticks(struct card *c);
 /** The TLBs forget: the GGTT's; an address space's (asid; ONES: all of them) from va on. */

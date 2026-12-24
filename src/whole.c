@@ -10,6 +10,26 @@ static u32 error_write(struct card *c, struct reg *r, u32 now, u32 old) {
   irq_errors(c);
   return r->value;
 }
+static u32 cleared_write(struct card *c, struct reg *r, u32 now, u32 old) { return old & ~now; }
+/** Not kept: a guess that grows as long as the GT sleeps. */
+static u32 slept_read(struct card *c, struct reg *r) {
+  return awake(c, r->at == 0x138048 ? MEDIA : GT) ? r->value : (r->value = (u32)(now_ns(c) / 1280));
+}
+
+/** GU_CNTL's bit 31, a reset by the driver (xe_device.c, __xe_driver_flr()): all but PCI's own. GU_DEBUG's bit 31 says when it's done. */
+static void driver_reset(struct card *c, void *arg) {
+  card_reset_inside(c);
+  vram_wipe(c);
+  poke(c, 0x101018, BIT(31));
+}
+static u32 gu_write(struct card *c, struct reg *r, u32 now, u32 old) {
+  if ((now & ~old) & BIT(31)) {
+    say(c, NOTE, "GU_CNTL's bit 31 resets the card but for PCI, and makes video memory all zeroes");
+    never(c, driver_reset, NULL);
+    later(c, 5 * MS, driver_reset, NULL);
+  }
+  return now | old;
+}
 /** What the CPU wrote to video memory before this is there (xe_device.c, xe_device_wmb()), GGTT entries too. */
 static u32 posted_read(struct card *c, struct reg *r) {
   ggtt_drained(c, false);
@@ -82,6 +102,10 @@ static u32 pcode_data_write(struct card *c, struct reg *r, u32 now, u32 old) {
   return now;
 }
 
+void whole_reset(struct card *c) {
+  never(c, pcode_done, NULL);
+  never(c, driver_reset, NULL);
+}
 void whole_new(struct card *c) {
   struct reg *r;
   // Display 14.01 B0. (GMD_ID and the media GT's are gt.c's.)
@@ -90,9 +114,10 @@ void whole_new(struct card *c) {
   r->read = posted_read;
   r->write = posted_write;
   // Bit 7: video memory is there.
-  reg(c, 0x101010, "GU_CNTL", 0x180, 0);
+  r = reg(c, 0x101010, "GU_CNTL", 0x180, BIT(31));
+  r->write = gu_write;
   reg(c, 0x10100c, "GU_CNTL_PROTECTED", 0x00020721, 0);
-  reg(c, 0x101018, "GU_DEBUG", 0, ONES);
+  reg(c, 0x101018, "GU_DEBUG", 0, ONES)->write = cleared_write;
   // How the card's boot went: 3:1 are 4 or 7 if it failed.
   reg(c, 0x138320, "PCODE_SCRATCH(0)", 0x2001ae06, 0);
   // (The firmware leaves one, of the SoC's, each time: bit 16.)
@@ -129,6 +154,14 @@ void whole_new(struct card *c) {
   reg(c, 0x138008, "MTL_GT_RPA_FREQUENCY", 171, 0);
   reg(c, 0x13800c, "MTL_GT_RPE_FREQUENCY", 24, 0);
   reg(c, 0x1381a8, "GT0_PERF_LIMIT_REASONS", 0, 0);
+  reg(c, 0x138030, "MTL_MEDIA_PERF_LIMIT_REASONS", 0, 0);
+  // The media GT's: 400 to 2000 MHz. (A guess.)
+  reg(c, 0x138020, "MTL_MEDIAP_STATE_CAP", 24 << 16 | 120, 0);
+  reg(c, 0x138028, "MTL_MPA_FREQUENCY", 120, 0);
+  reg(c, 0x13802c, "MTL_MPE_FREQUENCY", 24, 0);
+  // How long the GTs have slept, in 1.28 us.
+  reg(c, 0x138108, "GT_GFX_RC6", 0, 0)->read = slept_read;
+  reg(c, 0x138048, "MTL_MEDIA_MC6", 0, 0)->read = slept_read;
 
   reg(c, 0x138124, "PCODE_MAILBOX", 0, ONES)->write = pcode_write;
   reg(c, 0x138128, "PCODE_DATA0", 1, ONES)->write = pcode_data_write;
