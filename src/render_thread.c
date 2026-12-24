@@ -112,7 +112,10 @@ bool thread_run(struct worker *w, struct thread *t, bool *waits) {
   for (;;) {
     if (!pool_goes_on(w)) return false;
     switch (eu_run(w->x->c, t, TURN)) {
-    case ENDED: return !w->reach.faulted || pool_goes_on(w);
+    case ENDED:
+      w->x->c->threads++;
+      w->x->c->instructions += t->ran;
+      return !w->reach.faulted || pool_goes_on(w);
     case WAITS:
       if (waits != NULL) {
         *waits = true;

@@ -554,6 +554,7 @@ static struct draw *draw_new(void) {
 static bool draw_one(struct worker *w, struct draw *d) {
   if (d->count == 0 || d->instances == 0) return true;
   if (!index_state(d)) return true;
+  d->x->c->draws++;
   d->vertices += (u64)d->count * d->instances;
   for (u32 i = 0; i < d->instances; i++)
     if (!assemble(w, d, i)) return false;

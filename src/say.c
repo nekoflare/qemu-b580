@@ -73,6 +73,9 @@ void say(struct card *c, enum kind kind, const char *fmt, ...) {
 }
 
 void say_summary(struct card *c, bool always) {
+  if (c->threads > 0)
+    fprintf(stderr, "it drew %llu times, and ran %llu threads of shaders, %llu instructions in all\n", (unsigned long long)c->draws,
+            (unsigned long long)c->threads, (unsigned long long)c->instructions);
   struct said *s = c->said;
   if (s == NULL || s->n == 0) {
     if (always) fprintf(stderr, "nothing was wrong\n");
@@ -88,6 +91,7 @@ void say_summary(struct card *c, bool always) {
   if (s->more > 0) fprintf(stderr, "  and %llu more\n", (unsigned long long)s->more);
 }
 void say_forget(struct card *c) {
+  c->draws = c->threads = c->instructions = 0;
   struct said *s = c->said;
   if (s == NULL) return;
   for (int i = 0; i < s->n; i++) free(s->all[i].words);

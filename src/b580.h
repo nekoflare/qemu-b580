@@ -268,6 +268,8 @@ void whole_new(struct card *c);
 void whole_reset(struct card *c);
 
 struct card {
+  /** What it has drawn and calculated since it was switched on: said in the end (say_summary). */
+  _Atomic u64 draws, threads, instructions;
   struct options o;
   struct vfu *vfu;
   struct pci *pci;
