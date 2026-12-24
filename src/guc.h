@@ -197,6 +197,8 @@ struct uc {
   u32 gucrc;
   /** With --ucode; else NULL. */
   struct ucode *ucode;
+  /** What's loaded is run by it. */
+  bool own;
 };
 
 struct guc {
@@ -279,7 +281,7 @@ void log_capture(struct uc *u, const struct slot *s, const struct ctx *x);
 
 // guc_ucode.c
 void ucode_new(struct uc *u);
-/** What was moved to WOPCM: the header and the code. */
+/** What was moved to WOPCM: the header and the code, of a file that's known. */
 void ucode_loaded(struct uc *u, const u8 *image, u32 n);
 /** The boot ROM jumps to it. */
 void ucode_start(struct uc *u);

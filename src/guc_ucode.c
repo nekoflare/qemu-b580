@@ -16,7 +16,7 @@
 // interrupt is line 12, its cause c590's bit 0; it interrupts the host by
 // 190000: the reasons, its class from bit 16 on, its instance from bit 20 on.
 //
-// It's a beginning. Registers the card knows are the card's; any other holds
+// Only that file is run (guc.c knows it by its hash). It's a beginning. Registers the card knows are the card's; any other holds
 // what was written. No engine's interrupt gets to it, nor a timer's.
 #include "guc.h"
 #include "xtensa.h"
@@ -123,6 +123,13 @@ void ucode_new(struct uc *u) {
 void ucode_loaded(struct uc *u, const u8 *image, u32 n) {
   struct ucode *k = u->ucode;
   const u32 bytes = u->wopcm_size & 0xfffff000;
+  // (The boot ROM's check leaves 24 KiB for what's not the file's; here it begins 40 KiB in.)
+  if (bytes < WOPCM_AT + KERNEL_AT + n) {
+    say(u->c, UNKNOWN, "%s's part of WOPCM is %u bytes, too few for --ucode, which needs %u: what it does is done here in its place",
+        uc_name(u), bytes, WOPCM_AT + KERNEL_AT + n);
+    u->own = false;
+    return;
+  }
   if (k->wopcm != NULL) {
     xt_map(k->x, WOPCM_AT, k->wopcm_bytes, NULL, false);
     free(k->wopcm);

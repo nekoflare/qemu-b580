@@ -255,7 +255,11 @@ static void guc_moved(struct uc *u) {
     good = there ? signed_right(u, what, header, size, hash, sig, what_follows(u, from + size, after) ? after : NULL) : 0;
     if (!good) rom = ROM_RSA_FAILED;
   }
-  if (rom == 0 && u->ucode != NULL) ucode_loaded(u, image, size);
+  // Only a file that's known is run: what's not known isn't let near the translator, and its code may begin elsewhere.
+  u->own = rom == 0 && u->ucode != NULL && good == 1;
+  if (u->own) ucode_loaded(u, image, size);
+  else if (rom == 0 && u->ucode != NULL)
+    say(c, UNKNOWN, "%s isn't the one --ucode can run (70.72.1): what it does is done here in its place", what);
   free(image);
   memcpy(u->header, header, sizeof header);
   u->loaded_from = from;
@@ -269,7 +273,7 @@ static void guc_moved(struct uc *u) {
     return;
   }
   uc_later(u, uc_scaled(u, 33 * MS), rom_at, 0x00000086);
-  if (u->ucode != NULL) {
+  if (u->own) {
     uc_later(u, uc_scaled(u, 35 * MS), ucode_starts, 0);
     return;
   }
@@ -412,7 +416,7 @@ static u32 host_interrupt_write(struct card *c, struct reg *r, u32 now, u32 old)
         r->name);
     return 0;
   }
-  if (u->ucode != NULL) ucode_rung(u);
+  if (u->own) ucode_rung(u);
   else talk_look(u);
   return 0;
 }

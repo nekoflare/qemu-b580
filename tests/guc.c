@@ -7,6 +7,10 @@
 // it, as in the file), which is taken on trust; or it's the real one, if a
 // path to it is given (guc.test.sh unpacks /usr/lib/firmware's): its code's
 // hash and its signature's are known. With --ucode behind it, its own code is run.
+// (Its parts, for how WOPCM is split, which is locked for everybody else. It has an ask() of its own.)
+#define ask asked_by_guc
+#include "../src/guc.h"
+#undef ask
 #include "../src/parts.h"
 #include "client.h"
 #include <stdio.h>
@@ -603,6 +607,26 @@ static u32 asks(u32 a, u32 b, u32 d, u32 e) {
   return wait_for(0x190240, BIT(31), BIT(31), 200) ? mmio_read(c, 0x190240) : 0;
 }
 #define answers(want, ...) do { const u32 got = asks(__VA_ARGS__); check(got == (want), "%s: %08x", #__VA_ARGS__, got); } while (0)
+/** As large as the boot ROM takes it: 24 KiB less than WOPCM's part, while its own memory begins 40 KiB in. */
+static void too_large(void) {
+  const u32 there = firmware, bytes = 0xd0000 - 0x6000;
+  u32 *w;
+  firmware = take(bytes + 384);
+  w = at32(firmware);
+  memcpy(w, at32(there), 128);
+  w[16] = 70 << 16 | 99 << 8, w[6] = w[1] + (bytes - 128) / 4;
+  for (u32 i = 0; i < 384; i++) ((u8 *)at32(firmware + bytes))[i] = (u8)(i * 7 + 1);
+  const u32 s = load((struct load){bytes, 0x2000, firmware + bytes, {log | 0x3f7, 0x800, 0x14, 0x40, ads / PAGE << 1, 0xe20b0000}});
+  check(s == 0x8002f034, "it's done as without --ucode: %08x", s);
+  firmware = there;
+}
+static void narrow(void) {
+  const u32 was = uc_of(c, 0)->wopcm_size;
+  uc_of(c, 0)->wopcm_size = ((128 + code_bytes + 0x6000 + 0xfff) & 0xfffff000) | 1;
+  const u32 s = load(right());
+  check(s == 0x8002f034, "in a narrow WOPCM it's done as without --ucode: %08x", s);
+  uc_of(c, 0)->wopcm_size = was;
+}
 /** The real firmware's code, run: what it says is Intel's doing, and as a real card has it. */
 static void own_code(void) {
   const u32 s = load(right());
@@ -634,6 +658,10 @@ static void own_code(void) {
     if (checks_failed != 0) return;
   }
   check(at32(h2g_desc)[0] == 200 && at32(h2g_desc)[2] == 0, "its head is %u, its status %x", at32(h2g_desc)[0], at32(h2g_desc)[2]);
+  // One whose code isn't known and which only just fits, by what the boot ROM goes by: it has to fit where it's run, too.
+  too_large();
+  // The one that's known, in a part of WOPCM that's large enough for the boot ROM, and not for this.
+  narrow();
   // Another device's id, which its own code refuses.
   struct load l = right();
   l.params[5] = 0x56a00000;
