@@ -270,16 +270,19 @@ int main(void) {
   if (cat != NULL) show(cat);
   const char *test = argument("test");
   if (test != NULL) {
-    char kind[32];
-    snprintf(kind, sizeof kind, "%s", test);
+    // (Several, one after the other: "gl,vulkan".)
+    char kinds[64], *rest = kinds;
+    snprintf(kinds, sizeof kinds, "%s", test);
     // (Nothing's kept between two boots, so that each shader is compiled.)
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
-    char program[40];
-    snprintf(program, sizeof program, "/%s", kind);
-    if (strcmp(kind, "gl") == 0) draw(NULL);
-    else if (strcmp(kind, "zink") == 0) draw("zink");
-    else if (strcmp(kind, "vulkan") == 0) run((const char *const[]){"/compute", "/tmp/compute.ppm", NULL});
-    else run((const char *const[]){program, argument("hangs") != NULL ? "hangs" : NULL, NULL});
+    for (const char *kind; (kind = strsep(&rest, ",")) != NULL;) {
+      char program[40];
+      snprintf(program, sizeof program, "/%s", kind);
+      if (strcmp(kind, "gl") == 0) draw(NULL);
+      else if (strcmp(kind, "zink") == 0) draw("zink");
+      else if (strcmp(kind, "vulkan") == 0) run((const char *const[]){"/compute", "/tmp/compute.ppm", NULL});
+      else run((const char *const[]){program, argument("hangs") != NULL ? "hangs" : NULL, NULL});
+    }
     send();
   }
   // (xe switches the display off when the machine goes: tests/linux.sh takes its picture now.)
