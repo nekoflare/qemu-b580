@@ -357,6 +357,11 @@ bool surface_of(struct card *c, struct surface *s, const u32 *w, who_t who) {
   if (s->samples > 1 && (s->first_level != 0 || s->levels != 1)) wrong = "it has several samples, and levels too";
   if (s->tile == TILE64 && (s->bytes & (s->bytes - 1)) != 0) wrong = "texels of 3, 6 or 12 bytes aren't there in tiles of 64 KiB";
   if (s->type == TYPE_CUBE && FIELD(w[0], 5, 0) != 0x3f) wrong = "not all six faces of a cube are enabled";
+  if (s->first_level + s->levels > LEVELS) {
+    wrong = "it has a level past the fifteenth, and the largest has no more";
+    s->first_level = least(s->first_level, LEVELS - 1);
+    s->levels = least(s->levels, LEVELS - s->first_level);
+  }
   if (s->type != TYPE_CUBE && FIELD(w[0], 5, 0) != 0) wrong = "faces of a cube are enabled, and it's none (the card is strict there)";
   const u64 tile = s->tile == TILE64 ? 65536 : s->tile == LINEAR ? 1 : 4096;
   if (s->base % tile != 0) wrong = "its address isn't a multiple of its tiles' size";
