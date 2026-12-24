@@ -128,6 +128,10 @@ struct ask {
   const struct surface *s;
   struct sampler how;
   const struct message_kind *kind;
+  /** Nothing about it is out of the ordinary: a flat picture of whole texels, that's neither compared nor reduced. */
+  bool quick;
+  /** Its texels are of four bytes, normalized: 1, or 2 if red and blue are exchanged. */
+  u8 eights;
   /** sRGB as it is, not made linear. */
   struct format raw;
   const struct format *format;
@@ -154,8 +158,7 @@ static bool texel(struct ask *a, i32 x, i32 y, i32 z, u32 level, u32 sample, uni
   return true;
 }
 /** A coordinate that's outside of a picture. -1: the border's there. */
-static i32 wrapped(u32 mode, i32 x, i32 n) {
-  if (x >= 0 && x < n) return x;
+static i32 wrapped_out(u32 mode, i32 x, i32 n) {
   switch (mode) {
   case 0:
     x %= n;
@@ -179,6 +182,8 @@ static i32 wrapped(u32 mode, i32 x, i32 n) {
   default: return x < 0 ? 0 : n - 1;
   }
 }
+
+static inline i32 wrapped(u32 mode, i32 x, i32 n) { return x >= 0 && x < n ? x : wrapped_out(mode, x, n); }
 
 /** Which face of a cube a direction goes through (+x, -x, +y, -y, +z, -z), and where: 0 to 1. */
 static u32 face_of(const float *p, float *u, float *v) {
@@ -262,8 +267,79 @@ struct spot {
   i32 layer;
   i32 move[3];
 };
+typedef float four __attribute__((vector_size(16)));
+typedef u8 bytes4 __attribute__((vector_size(4)));
+/** What a texel's column adds to an address, and what its row does: they're apart from each other in every tiling. */
+static inline u64 column(const struct surface *s, u32 x) {
+  const u32 at = x * s->bytes;
+  const struct tiling *t = s->tiling;
+  return t == NULL ? at : ((u64)(at >> t->u) << (t->u + t->v + t->r + t->s)) + t->across[at & ((1u << t->u) - 1)];
+}
+static inline u64 row_of(const struct surface *s, u32 y, u32 z) {
+  const struct tiling *t = s->tiling;
+  const u64 row = (u64)z * s->layer + y;
+  return t == NULL ? row * s->pitch : (row >> t->v) * ((u64)s->pitch << (t->v + t->r + t->s)) + t->down[row & ((1u << t->v) - 1)];
+}
+static inline four decoded(const struct ask *a, const u8 *p) {
+  four t;
+  if (a->eights) {
+    bytes4 k;
+    memcpy(&k, p, 4);
+    if (a->eights == 2) k = __builtin_shufflevector(k, k, 2, 1, 0, 3);
+    return __builtin_convertvector(k, four) / 255.0f;
+  }
+  texel_decode(a->format, p, (union texel *)&t);
+  return t;
+}
+/** Texels that are all there. What it gives is what level_at() does, only sooner. false: it can't. */
+static bool quick_at(struct ask *a, const struct spot *p, u32 level, bool linear, union texel *out) {
+  const struct surface *s = a->s;
+  const i32 w = (i32)minified(s->width, level), h = (i32)minified(s->height, level);
+  const float u = a->how.texels ? p->u : p->u * (float)w, v = a->how.texels ? p->v : p->v * (float)h;
+  if (!(u >= -100000 && v >= -100000 && u < 100000 && v < 100000)) return false;
+  const u32 z = (u32)p->layer + s->first_layer;
+  const u64 base = s->base + (s->tiling != NULL && s->tiling->s > 0 ? s->tiling->deep[0] : 0);
+  if (!linear) {
+    const i32 x = wrapped(a->how.wrap[0], (i32)floorf(u) + p->move[0], w), y = wrapped(a->how.wrap[1], (i32)floorf(v) + p->move[1], h);
+    if (x < 0 || y < 0) return false;
+    const u8 *from = reach_at(&a->w->reach, base + column(s, (u32)x + s->at[level].x) + row_of(s, (u32)y + s->at[level].y, z), false);
+    if (from == NULL) return false;
+    const four t = decoded(a, from);
+    memcpy(out, &t, 16);
+    return true;
+  }
+  // (In 1/256 of a texel; moved up, so that nothing's rounded towards 0 from below.)
+  enum { UP = 200000 };
+  const i32 fu = (i32)(((double)u - 0.5 + UP) * 256 + 0.5) - UP * 256, fv = (i32)(((double)v - 0.5 + UP) * 256 + 0.5) - UP * 256;
+  const i32 x = wrapped(a->how.wrap[0], (fu >> 8) + p->move[0], w), y = wrapped(a->how.wrap[1], (fv >> 8) + p->move[1], h),
+            x1 = wrapped(a->how.wrap[0], (fu >> 8) + p->move[0] + 1, w), y1 = wrapped(a->how.wrap[1], (fv >> 8) + p->move[1] + 1, h);
+  if (x < 0 || y < 0 || x1 < 0 || y1 < 0) return false;
+  const float px = (float)(fu & 255) / 256, py = (float)(fv & 255) / 256;
+  const u64 c0 = column(s, (u32)x + s->at[level].x), c1 = column(s, (u32)x1 + s->at[level].x), r0 = base + row_of(s, (u32)y + s->at[level].y, z),
+            r1 = base + row_of(s, (u32)y1 + s->at[level].y, z);
+  const u8 *from[4];
+  if (((r0 + c0) ^ (r1 + c1)) / PAGE == 0 && ((r0 + c1) ^ (r1 + c0)) / PAGE == 0 && ((r0 + c0) ^ (r0 + c1)) / PAGE == 0) {
+    // (All in one page, as is usual.)
+    const u8 *page = reach_at(&a->w->reach, (r0 + c0) & ~(u64)(PAGE - 1), false);
+    if (page == NULL) return false;
+    from[0] = page + (r0 + c0) % PAGE;
+    from[1] = page + (r0 + c1) % PAGE;
+    from[2] = page + (r1 + c0) % PAGE;
+    from[3] = page + (r1 + c1) % PAGE;
+  } else {
+    from[0] = reach_at(&a->w->reach, r0 + c0, false);
+    from[1] = reach_at(&a->w->reach, r0 + c1, false);
+    from[2] = reach_at(&a->w->reach, r1 + c0, false);
+    from[3] = reach_at(&a->w->reach, r1 + c1, false);
+    if (from[0] == NULL || from[1] == NULL || from[2] == NULL || from[3] == NULL) return false;
+  }
+  const four sum = (decoded(a, from[0]) * (1 - px) + decoded(a, from[1]) * px) * (1 - py) + (decoded(a, from[2]) * (1 - px) + decoded(a, from[3]) * px) * py;
+  memcpy(out, &sum, 16);
+  return true;
+}
 /** One level at a place, by a filter: 0 the nearest texel, else those around it. */
 static bool level_at(struct ask *a, const struct spot *p, u32 level, bool linear, union texel *out) {
+  if (a->quick && quick_at(a, p, level, linear, out)) return true;
   const struct surface *s = a->s;
   const struct sampler *how = &a->how;
   const bool deep = s->type == TYPE_3D, cube = s->type == TYPE_CUBE;
@@ -422,6 +498,11 @@ bool sampler_message(struct card *c, struct thread *t, const struct message *m) 
     }
   }
 
+  a.quick = there && uses && s->type == TYPE_2D && a.format->codec == PLAIN && s->samples == 1 && s->floats && (s->bytes & (s->bytes - 1)) == 0 && s->bytes <= 16 &&
+            !k->compares && !(a.how.reduces && a.how.reduction >= 2) && s->first_level + s->levels <= LEVELS &&
+            (s->tiling != NULL || (s->pitch % s->bytes == 0 && s->base % s->bytes == 0));
+  if (a.quick) a.eights = a.format->number == 199 ? 1 : a.format->number == 192 ? 2 : 0;
+
   // Each lane's parameters, as words: also those of lanes that don't run, for how things change from pixel to pixel.
   u32 p[PARAMETERS][LANES];
   memset(p, 0, sizeof p);
@@ -437,6 +518,10 @@ bool sampler_message(struct card *c, struct thread *t, const struct message *m) 
       continue;
     }
     if (k->kind == SAMPLE && type == 20 && s != NULL && s->array && s->type == TYPE_2D && name == R) name = MLOD_R;
+    if (!small && name < OFFUVR4) {
+      memcpy(p[name], at[i], lanes * 4);
+      continue;
+    }
     for (u32 l = 0; l < lanes; l++) {
       u32 v;
       if (small) {

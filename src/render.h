@@ -120,6 +120,15 @@ extern const u32 FORMATS_COUNT;
 
 enum surface_type { TYPE_1D, TYPE_2D, TYPE_3D, TYPE_CUBE, TYPE_BUFFER, TYPE_SCRATCH = 6, TYPE_NULL };
 enum tile_mode { LINEAR, TILE64, TILE_X, TILE4 };
+/** Which bit of a place each bit of an address within a tile is, from the lowest on: of the column (in bytes), the row, the slice or the
+ *  sample. Bits of each come in their order. (isl.c's swizzles, which name Bspec 58767 and 58786.) */
+struct tiling {
+  const char *bits;
+  /** Bits of each: made of the above. */
+  u8 u, v, r, s;
+  /** What each part of a place comes to in an address. */
+  u16 across[1024], down[256], deep[32];
+};
 enum { LEVELS = 15 };
 /** Four components: floats, or whole numbers, as the format has it. */
 union texel {
@@ -170,7 +179,36 @@ bool surface_of(struct card *c, struct surface *s, const u32 *state, who_t who);
 /** Works out what's in it of a level's layout; width and so on, the pitches, tile, format, type and samples are filled in. */
 void surface_lay(struct surface *s, u32 halign_bytes, u32 valign);
 /** Where a texel (or block of them) of a level is; z is a layer or a slice. All have to be inside. `byte` of its bytes. */
-u64 surface_at(const struct surface *s, u32 x, u32 y, u32 z, u32 level, u32 sample, u32 byte);
+static inline u64 surface_at(const struct surface *s, u32 x, u32 y, u32 z, u32 level, u32 sample, u32 byte) {
+  if (s->interleaved && s->samples > 1) {
+    // (blorp_nir_encode_msaa().)
+    const u32 n = s->samples, sx = x & ~1u, sy = y & ~1u;
+    x = (n >= 8 ? sx << 2 | (sample & 4) : sx << 1) | (sample & 1) << 1 | (x & 1);
+    if (n == 16) y = sy << 2 | (sample & 8) >> 1 | (sample & 2) | (y & 1);
+    else if (n >= 4) y = sy << 1 | (sample & 2) | (y & 1);
+    sample = 0;
+  }
+  x += s->at[level].x;
+  y += s->at[level].y;
+  z += s->at[level].z;
+  const struct tiling *t = s->tiling;
+  if (t == NULL) {
+    if (s->type == TYPE_1D) return s->base + ((u64)z * s->layer + x) * s->bytes + byte;
+    return s->base + ((u64)z * s->layer + y) * s->pitch + (u64)x * s->bytes + byte;
+  }
+  const u32 at = x * s->bytes + byte;
+  u32 in = 0;
+  if (t->r > 0) {
+    in = t->deep[z & ((1u << t->r) - 1)];
+    z >>= t->r;
+  } else if (t->s > 0)
+    in = t->deep[sample & ((1u << t->s) - 1)];
+  const u64 row = (u64)z * s->layer + y;
+  const u32 bits = t->u + t->v + t->r + t->s;
+  // Rows of tiles are `pitch` bytes for each row of texels in them.
+  const u64 tile = (row >> t->v) * ((u64)s->pitch << (bits - t->u)) + ((u64)(at >> t->u) << bits);
+  return s->base + tile + (in | t->across[at & ((1u << t->u) - 1)] | t->down[row & ((1u << t->v) - 1)]);
+}
 /** The size of a level, in texels. */
 static inline u32 minified(u32 size, u32 level) { return most(1, size >> level); }
 /** The bytes of a texel or block; false: they aren't there. */
