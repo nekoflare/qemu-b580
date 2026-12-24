@@ -213,9 +213,17 @@ enum { CR_ROUND = 4, CR_KEEP_DF = BIT(6), CR_KEEP_F = BIT(7), CR_KEEP_HF = BIT(1
 // --------------------------------------------------------------- arithmetic
 
 struct step;
+struct sending;
 /** A lane at a time, for lanes in mask. */
 void eu_slow(struct thread *t, const struct step *s, u32 mask);
 typedef void step_fn(struct thread *t, const struct step *s, u32 mask);
+/**
+ * Carries out a send, for lanes in mask: bit 0 is the first of the instruction's, and there's one at least, unless it's the thread's last
+ * message. Whoever calls it has t->ip at the instruction (what's said tells it), all registers where they belong in *t, and goes on to the
+ * next by itself. The CPU's float modes may be any, and are the same afterwards. Nothing changes but the registers that the answer goes to,
+ * and memory. false: it can't be (a fault, or what was said), and the thread is stuck.
+ */
+typedef bool send_fn(struct card *c, struct thread *t, struct step *s, u32 mask);
 /** Makes one ready for sixteen lanes at once: false if eu_slow() has to do it. */
 bool eu_fast(struct step *s, u32 grfs);
 /** The two there are: for any CPU, and for x86-64 ones with AVX2, FMA and halves. */
@@ -265,6 +273,10 @@ struct step {
   u8 said;
   /** Threads that began with it. */
   u32 threads;
+  /** Of a send, for threads that aren't looked at closely: eu_send(), or one that's quicker as it knows what the descriptor says. */
+  send_fn *send;
+  /** What that one knows: eu_mem.c's. */
+  const struct sending *sending;
   // eu_fast.c's.
   void (*kernel)(void *to, const void *const *from, u32 rows, u32 pick);
   /** Which lanes' results hold for the condition; NULL: nobody asks. */
@@ -290,8 +302,12 @@ void eu_leave(u32 was);
 /** Says something of an instruction: whose thread, where, the instruction, and then this. */
 void eu_say(struct card *c, struct thread *t, struct step *s, enum kind kind, const char *fmt, ...)
     __attribute__((format(printf, 5, 6)));
+/** One of any kind: takes it apart, and asks the unit it's for. */
+send_fn eu_send;
 /** One to UGM, SLM or the URB. false: it can't be, and has been said. */
 bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct message *m);
+/** Works out what a send to memory says, once: gives it s->send and s->sending, if it's one of those that there's a quicker way for. */
+void eu_memory_ready(struct step *s, u32 grfs);
 /** Whatever was found by addresses is to be looked for again: tables and surfaces may have changed. For the host's thread that calls it. */
 void eu_memory_forget(void);
 

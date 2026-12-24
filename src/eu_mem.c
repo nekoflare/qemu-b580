@@ -532,3 +532,5 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
         if (m->lanes >> n & 1) memcpy(m->to + (turned ? k * room : k * step + n * room), answer + (turned ? k * room : k * step + n * room), room);
   return true;
 }
+
+void eu_memory_ready(struct step *s, u32 grfs) {}
