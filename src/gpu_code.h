@@ -86,6 +86,8 @@ struct gc {
   /** For tests: whoever stops leaves all registers that any instruction writes: these. */
   bool keep_all;
   u8 named[GC_BYTES];
+  /** It writes to scratch memory. */
+  bool saves;
   /** It can't be: m->why says so. */
   bool failed;
   /** For eu_lane() and its like, which look at how many registers there are. */

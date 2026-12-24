@@ -377,7 +377,8 @@ static void read_state(struct gc *g, const struct gc_buffer *v, u32 which) {
   spv_store(s, v->base, spv_select(s, T(U64_), scratch, mine, base));
   spv_store(s, v->size, spv_select(s, T(U64_), scratch, room, spv_select(s, T(U64_), buffer, size, L(0))));
   // (7 is none. Others aren't buffers, which is to be said.)
-  const u32 known = spv_either(s, spv_either(s, scratch, buffer), spv_compare(s, OpIEqual, type, N(7)));
+  // (And if it's how scratch memory is written to, it has to be that: who has written elsewhere can't begin anew.)
+  const u32 known = spv_either(s, v->how == STATE_AT && g->saves ? scratch : spv_either(s, scratch, buffer), spv_compare(s, OpIEqual, type, N(7)));
   spv_store(s, v->bad, spv_select(s, T(U32_), known, N(ONES), N(GPU_ODD)));
   spv_fi(s, good);
   if (slots != 0) spv_fi(s, slots);

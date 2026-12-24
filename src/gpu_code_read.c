@@ -655,8 +655,17 @@ static void find_keeps(struct gc *g) {
     }
   }
 }
+/**
+ * A store to where a surface's state itself is named: that's how scratch memory is reached, which is the thread's own, and nobody minds if that's
+ * written again. (gpu_code_mem.c's read_state() sees to it that it's nothing else.)
+ */
+static bool saves(const struct inst *i) {
+  const u32 op = i->descriptor & 63;
+  return i->function == TO_UGM && !i->descriptor_in_a0 && FIELD(i->descriptor, 30, 29) == 2 && (op == 4 || op == 6);
+}
 /** Whether memory was never written to, on any way to a step: the thread may be done anew then. */
 static void find_fresh(struct gc *g) {
+  for (u32 k = 0; k < g->steps_n; k++) g->saves |= g->steps[k].i.form == FORM_SEND && saves(&g->steps[k].i);
   bool *const wrote = room(g->blocks_n);
   for (bool more = true; more;) {
     more = false;
@@ -667,8 +676,8 @@ static void find_fresh(struct gc *g) {
         struct gc_step *const s = &g->steps[b->first + k];
         s->fresh = !now;
         const u32 op = s->i.descriptor & 63;
-        // (Loads are 0, 2 and 3; 31 is a fence.)
-        now |= s->i.form == FORM_SEND && (s->i.descriptor_in_a0 || (op != 0 && op != 2 && op != 3 && op != 31));
+        // (Loads are 0, 2 and 3; 31 is a fence. The sampler writes nothing.)
+        now |= s->i.form == FORM_SEND && s->i.function != TO_SAMPLER && !saves(&s->i) && (s->i.descriptor_in_a0 || (op != 0 && op != 2 && op != 3 && op != 31));
       }
       const u32 to[3] = {b->next, b->jip, b->uip};
       for (u32 k = 0; k < 3; k++)
