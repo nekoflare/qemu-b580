@@ -3,7 +3,9 @@
 // queue whose batch stores a number, in video memory and in the machine's,
 // and has the copy engine take a page from the one to the other. It's for the
 // VM of tests/linux.sh, whose init runs it with test=store, and runs nowhere
-// else.
+// else. With hangs=1 each engine is given a batch that never ends, too, and
+// one that writes where nothing is: xe has to give these up, and the engine
+// has to run the next.
 #include <drm/drm.h>
 #include <drm/xe_drm.h>
 #include <errno.h>
@@ -55,17 +57,23 @@ static u32 sync_new(void) {
   step(ask(DRM_IOCTL_SYNCOBJ_CREATE, &s) == 0, "a syncobj");
   return s.handle;
 }
-/** Until it's signalled, or two seconds have passed. */
-static bool sync_wait(u32 handle) {
+/** Until it's signalled, or so many seconds have passed. */
+static bool sync_wait_for(u32 handle, int seconds) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   struct drm_syncobj_wait w = {.handles = (u64)(uintptr_t)&handle,
                                .count_handles = 1,
-                               .timeout_nsec = (t.tv_sec + 2) * 1000000000ll + t.tv_nsec,
+                               .timeout_nsec = (t.tv_sec + seconds) * 1000000000ll + t.tv_nsec,
                                .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT};
   if (ask(DRM_IOCTL_SYNCOBJ_WAIT, &w) != 0) return false;
   struct drm_syncobj_array a = {.handles = (u64)(uintptr_t)&handle, .count_handles = 1};
   return ask(DRM_IOCTL_SYNCOBJ_RESET, &a) == 0;
+}
+static bool sync_wait(u32 handle) { return sync_wait_for(handle, 2); }
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 /** A buffer of that kind of memory, at that address of ours and of the CPU's. */
 static u32 *buffer(u32 region, bool cards, u64 at, u32 sync, const char *what) {
@@ -90,7 +98,93 @@ static u32 *buffer(u32 region, bool cards, u64 at, u32 sync, const char *what) {
   return cpu == MAP_FAILED ? NULL : cpu;
 }
 
-int main(void) {
+// ------------------------------------------------------- what goes wrong
+
+static const char *const CLASSES[] = {"render", "copy", "decode", "enhance", "compute"};
+static u32 queue_new(struct drm_xe_engine_class_instance *e) {
+  struct drm_xe_exec_queue_create q = {.width = 1, .num_placements = 1, .vm_id = vm, .instances = (u64)(uintptr_t)e};
+  return ask(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q) == 0 ? q.exec_queue_id : 0;
+}
+static bool run(u32 queue, u64 at, u32 sync) {
+  struct drm_xe_sync done = {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = sync};
+  struct drm_xe_exec x = {.exec_queue_id = queue, .num_syncs = 1, .syncs = (u64)(uintptr_t)&done, .address = at, .num_batch_buffer = 1};
+  return ask(DRM_IOCTL_XE_EXEC, &x) == 0;
+}
+static bool banned(u32 queue) {
+  struct drm_xe_exec_queue_get_property p = {.exec_queue_id = queue, .property = DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN};
+  return ask(DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, &p) == 0 && p.value != 0;
+}
+/** A queue of both engines of a class (a parallel context), which has a batch run on each at once. */
+static void both(const struct drm_xe_query_engines *engines, u32 class, u32 *batch, u64 batch_at, volatile u32 *out, u64 out_at, u32 sync) {
+  struct drm_xe_engine_class_instance two[2];
+  u64 at[2] = {batch_at, batch_at + 256};
+  u32 n = 0;
+  for (u32 i = 0; i < engines->num_engines && n < 2; i++)
+    if (engines->engines[i].instance.engine_class == class) two[n++] = engines->engines[i].instance;
+  if (n < 2) return;
+  for (u32 i = 0; i < 2; i++) {
+    u32 *b = batch + i * 64;
+    b[0] = 0x10000002, b[1] = (u32)out_at + i * 4, b[2] = (u32)(out_at >> 32), b[3] = 0xb0b0 + i, b[4] = 0x05000000;
+    out[i] = 0;
+  }
+  char name[100];
+  struct drm_xe_exec_queue_create q = {.width = 2, .num_placements = 1, .vm_id = vm, .instances = (u64)(uintptr_t)two};
+  struct drm_xe_sync done = {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = sync};
+  struct drm_xe_exec x = {.num_syncs = 1, .syncs = (u64)(uintptr_t)&done, .address = (u64)(uintptr_t)at, .num_batch_buffer = 2};
+  bool ran = ask(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q) == 0;
+  x.exec_queue_id = q.exec_queue_id;
+  ran = ran && ask(DRM_IOCTL_XE_EXEC, &x) == 0 && sync_wait(sync);
+  snprintf(name, sizeof name, "%s, two at once: both batches end (%x, %x)", CLASSES[class], out[0], out[1]);
+  step(ran && out[0] == 0xb0b0 && out[1] == 0xb0b1, name);
+  if (q.exec_queue_id != 0) ask(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &(struct drm_xe_exec_queue_destroy){.exec_queue_id = q.exec_queue_id});
+}
+/** A batch that's given up, and one after it, of a queue of its own, that has to run. */
+static void hang(struct drm_xe_engine_class_instance e, u32 *batch, u64 batch_at, volatile u32 *out, u64 out_at, u32 sync, bool lost) {
+  char name[120], who[40];
+  snprintf(who, sizeof who, "%s %u", CLASSES[e.engine_class], e.engine_instance);
+  u32 *b = batch, n = 0;
+  if (lost) {
+    // Where nothing is.
+    b[n++] = 0x10000002, b[n++] = 0x7f000000, b[n++] = 0x12, b[n++] = 1;
+    b[n++] = 0x05000000;
+  } else
+    b[n++] = 0x18800101, b[n++] = (u32)batch_at, b[n++] = (u32)(batch_at >> 32);
+  const u32 queue = queue_new(&e);
+  const double began = now();
+  snprintf(name, sizeof name, "%s: is given a batch that %s", who, lost ? "writes where nothing is" : "never ends");
+  step(queue != 0 && run(queue, batch_at, sync), name);
+  const bool gone = sync_wait_for(sync, 20);
+  snprintf(name, sizeof name, "%s: it's given up, after %.2f s", who, now() - began);
+  step(gone, name);
+  snprintf(name, sizeof name, "%s: its queue is banned", who);
+  errno = 0;
+  step(banned(queue), name);
+  // The next.
+  const u32 next = queue_new(&e), number = 0x600d0000 | (u32)(lost ? 1 : 0) << 8 | e.engine_class << 4 | e.engine_instance;
+  *out = 0;
+  b = batch + 64, n = 0;
+  b[n++] = 0x10000002, b[n++] = (u32)out_at, b[n++] = (u32)(out_at >> 32), b[n++] = number, b[n++] = 0x05000000;
+  const double then = now();
+  const bool ran = next != 0 && run(next, batch_at + 256, sync) && sync_wait_for(sync, 10);
+  snprintf(name, sizeof name, "%s: the next one runs, in %.0f ms (%08x)", who, (now() - then) * 1000, *out);
+  errno = 0;
+  step(ran && *out == number, name);
+  for (u32 i = 0; i < 2; i++) ask(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &(struct drm_xe_exec_queue_destroy){.exec_queue_id = i ? next : queue});
+}
+/** Jobs are given up after a second: xe has five by itself. */
+static void less_patience(void) {
+  static const char *const engines[] = {"tile0/gt0/engines/rcs", "tile0/gt0/engines/bcs", "tile0/gt0/engines/ccs", "tile0/gt1/engines/vcs",
+                                        "tile0/gt1/engines/vecs"};
+  for (u32 i = 0; i < 5; i++) {
+    char path[160];
+    snprintf(path, sizeof path, "/sys/bus/pci/devices/0000:01:00.0/%s/job_timeout_ms", engines[i]);
+    const int f = open(path, O_WRONLY | O_CLOEXEC);
+    if (f < 0 || write(f, "1000", 4) != 4) printf("store: %s stays as it is: %s\n", path, strerror(errno));
+    if (f >= 0) close(f);
+  }
+}
+
+int main(int argc, char **argv) {
   // (It would be this computer's own card anywhere else.)
   if (access("/modules/order", F_OK) != 0 || getppid() != 1)
     return fprintf(stderr, "this is for the VM of tests/linux.sh\n"), 2;
@@ -127,11 +221,10 @@ int main(void) {
   if (batch == NULL || in_ours == NULL || in_cards == NULL) return 1;
 
   for (u32 i = 0; i < engines->num_engines; i++) {
-    static const char *const classes[] = {"render", "copy", "decode", "enhance", "compute"};
     struct drm_xe_engine_class_instance e = engines->engines[i].instance;
     char name[100];
     if (e.engine_class >= 5) continue;
-    snprintf(name, sizeof name, "%s %u of GT %u: a queue", classes[e.engine_class], e.engine_instance, e.gt_id);
+    snprintf(name, sizeof name, "%s %u of GT %u: a queue", CLASSES[e.engine_class], e.engine_instance, e.gt_id);
     struct drm_xe_exec_queue_create q = {.width = 1, .num_placements = 1, .vm_id = vm, .instances = (u64)(uintptr_t)&e};
     const bool made = ask(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q) == 0;
     step(made, name);
@@ -156,9 +249,9 @@ int main(void) {
     struct drm_xe_sync done = {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = sync};
     struct drm_xe_exec x = {.exec_queue_id = q.exec_queue_id, .num_syncs = 1, .syncs = (u64)(uintptr_t)&done,
                             .address = BATCH_AT + i * 1024, .num_batch_buffer = 1};
-    snprintf(name, sizeof name, "%s %u: its batch ends", classes[e.engine_class], e.engine_instance);
+    snprintf(name, sizeof name, "%s %u: its batch ends", CLASSES[e.engine_class], e.engine_instance);
     step(ask(DRM_IOCTL_XE_EXEC, &x) == 0 && sync_wait(sync), name);
-    snprintf(name, sizeof name, "%s %u: the numbers are there (%08x, %08x)", classes[e.engine_class], e.engine_instance,
+    snprintf(name, sizeof name, "%s %u: the numbers are there (%08x, %08x)", CLASSES[e.engine_class], e.engine_instance,
              in_ours[i], in_cards[i]);
     errno = 0;
     step(in_ours[i] == number && in_cards[i] == ~number, name);
@@ -171,6 +264,14 @@ int main(void) {
     }
     struct drm_xe_exec_queue_destroy d = {.exec_queue_id = q.exec_queue_id};
     ask(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &d);
+  }
+  for (u32 class = 0; class < 5; class++) both(engines, class, batch + 8192, BATCH_AT + 32768, in_ours + 4096, OURS_AT + 16384, sync);
+  if (argc > 1 && strcmp(argv[1], "hangs") == 0) {
+    less_patience();
+    for (int lost = 0; lost < 2; lost++)
+      for (u32 i = 0; i < engines->num_engines; i++)
+        if (engines->engines[i].instance.engine_class < 5)
+          hang(engines->engines[i].instance, batch + 8192, BATCH_AT + 32768, in_ours + 4096, OURS_AT + 16384, sync, lost);
   }
   struct drm_xe_vm_destroy gone = {.vm_id = vm};
   step(ask(DRM_IOCTL_XE_VM_DESTROY, &gone) == 0, "all of it goes");
