@@ -49,12 +49,12 @@ depend on the monitor, the time, and addresses: `info`, `i915_display_info`,
 `test=gl`, `test=zink` and `test=vulkan` have this computer's own Mesa in the VM,
 as it's installed, without windows. The pictures are in `tmp/NAME-files` then.
 
-- `gl`: the 351 pictures of `tests/mesa/gl.c` (128x96 each) by iris, and by
+- `gl`: the 352 pictures of `tests/mesa/gl.c` (128x96 each) by iris, and by
   llvmpipe to compare with; `only=clears,triangles,textures` draws those alone.
-  349 are the same. The other two are an outline's colors and alpha to coverage,
+  350 are the same. The other two are an outline's colors and alpha to coverage,
   which each does its own way; they're the same two without Linux
   (`tests/mesa.sh`). iris takes 9 s for all, llvmpipe 10 s.
-- `zink`: the same pictures by OpenGL on Vulkan, which is anv: the same 349.
+- `zink`: the same pictures by OpenGL on Vulkan, which is anv: the same 350.
 - `vulkan`: `tests/linux/compute.c`, a compute shader on anv that works out
   Mandelbrot's set in whole numbers, 256x256. The CPU works out the same, and all
   65536 numbers are equal.
