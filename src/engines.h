@@ -65,6 +65,8 @@ struct engine_state {
   bool arbitrates, leaves, point;
   /** Something it can't go on from was met: it stands until it's reset. */
   bool stuck;
+  /** Asked to be ready for its reset (RING_RESET_CTL): it does nothing until that's taken back, or done. */
+  bool halted;
   /** MI_SET_PREDICATE has commands passed over. */
   bool passes;
   /** What's written to a batch ahead of where it's read may not be seen (MI_ARB_CHECK's bit 0 switches that off). */

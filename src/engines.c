@@ -444,7 +444,7 @@ static void wake_in(struct card *c, u64 ns) {
 }
 void engines_wake(struct card *c) { wake_in(c, 0); }
 
-static bool runs(struct engine_state *e) { return e->descriptor != 0 && !e->stuck; }
+static bool runs(struct engine_state *e) { return e->descriptor != 0 && !e->stuck && !e->halted; }
 static bool work(struct card *c) {
   if (c->stopped) return false;
   u32 n = 0;
@@ -522,6 +522,8 @@ void engine_kill(struct card *c, enum engine id) {
   }
   render_stop(c, id);
   let_go(e);
+  e->halted = false;
+  memset(e->next, 0, sizeof e->next);
   e->rests = 0;
   // Its own registers are as after a reset, but those GuC sets again.
   const u32 base = e->info->base;
@@ -533,6 +535,18 @@ void engine_kill(struct card *c, enum engine id) {
 }
 u64 engine_running(struct card *c, enum engine id) { return state_of(c, id)->descriptor; }
 
+/**
+ * RING_RESET_CTL, as i915's gen8_engine_reset_prepare() uses it, and GuC's own code: bit 0 asks the engine to get ready for a reset, and bit 1
+ * says it is. (Bit 2, that it met a catastrophic error, isn't set here.)
+ */
+static u32 reset_asked(struct card *c, struct reg *r, u32 now, u32 old) {
+  struct engine_state *e = r->arg;
+  e->halted = now & 1;
+  if (!e->halted) engines_wake(c);
+  engine_show(c, e);
+  return (now & ~2u) | (e->halted ? 2 : 0);
+}
+
 void engines_new(struct card *c) {
   c->engines = calloc(1, sizeof *c->engines);
   if (c->engines == NULL) bug("no memory");
@@ -540,6 +554,11 @@ void engines_new(struct card *c) {
     struct engine_state *e = state_of(c, id);
     e->id = id;
     e->info = &ENGINE[id];
+    struct reg *r = reg(c, e->info->base + 0xd0, "RING_RESET_CTL", 0, 0xffff);
+    r->masked = true;
+    r->domain = e->info->domain;
+    r->write = reset_asked;
+    r->arg = e;
   }
   image_new(c);
   engine_ports_new(c);

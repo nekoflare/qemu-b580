@@ -146,7 +146,7 @@ static u32 make_ads(void) {
     w[(4508 + owner * 4) / 4] = ads + CAPTURE;
   }
   // The PF's: GUC_STATUS of all; nothing of the copy class; RING_TAIL and RING_HEAD of each of its engines.
-  w[4508 / 4] = ads + CAPTURE + 0x100, w[(CAPTURE + 0x100) / 4] = 1, w[(CAPTURE + 0x104) / 4] = 0xc000;
+  w[4508 / 4] = ads + CAPTURE + 0x100, w[(CAPTURE + 0x100) / 4] = 1, w[(CAPTURE + 0x104) / 4] = 0xa188;
   w[(4252 + 3 * 4) / 4] = ads + CAPTURE + 0x200, w[(CAPTURE + 0x200) / 4] = 2;
   w[(CAPTURE + 0x204) / 4] = 0x30, w[(CAPTURE + 0x214) / 4] = 0x34;
   const u32 queues = take(3 * 65536);
@@ -740,6 +740,9 @@ static void step(const char *w) {
   } else if (sscanf(w, "rcs:%u", &a) == 1) {
     many[a] = engine_context(a, 0x2000);
     TELL(0, 0x4502, 1, a, 0, 1, 0, 0, 0, 0, 0, many[a].descriptor, 0);
+  } else if (sscanf(w, "ccs:%u:%u", &a, &b) == 2) {
+    many[a] = engine_context(a, b ? 0x1c000 : 0x1a000);
+    TELL(0, 0x4502, 1, a, 4, 1 << b, 0, 0, 0, 0, 0, many[a].descriptor, 0);
   } else if (sscanf(w, "vm:%u", &a) == 1) { // an address space with nothing in it
     const u32 top = take(PAGE); many[a] = engine_context(a, 0x22000); many[a].descriptor |= 0x100;
     at32(many[a].page + PAGE)[0x33] = top | 0x1b, at32(many[a].page + PAGE)[0x2f] = 42;

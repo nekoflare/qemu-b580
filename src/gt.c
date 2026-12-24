@@ -129,11 +129,23 @@ bool gt_first_since_reset(struct card *c, enum engine e) {
   return first;
 }
 
+/** GDRST's bit for an engine (i915's get_reset_domain()): render's and compute's have one between them. GuC's own code goes by the same. */
+static const u8 RESETS[ENGINES] = {[RCS0] = 1, [CCS0] = 1, [CCS1] = 1, [BCS0] = 2, [BCS8] = 31, [VCS0] = 5, [VCS2] = 7, [VECS0] = 13, [VECS1] = 14};
+/** The bits that are known: the GT, GuC, engines, and the media engines' scalers (SFC0, SFC1), which do nothing here. */
+static u32 resets_known(int gt) {
+  u32 v = 9 | (gt == 1 ? BIT(17) | BIT(18) : 0);
+  for (enum engine e = 0; e < ENGINES; e++)
+    if ((ENGINE[e].domain >= MEDIA) == (gt == 1)) v |= BIT(RESETS[e]);
+  return v;
+}
+
 static void reset_ends(struct card *c, void *arg) { poke(c, (u32)(uintptr_t)arg, 0); }
 static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
   const int gt = gt_of(r->at) == 1;
   if (old != 0) say(c, WRONG, "GDRST (%x) is written while a reset is under way (%x): wait until its bits are 0", r->at, old);
-  if (now & ~9u) say(c, UNKNOWN, "GDRST (%x) is written %x: bit 0 is the whole GT, bit 3 GuC, others aren't known", r->at, now);
+  if (now & ~resets_known(gt))
+    say(c, UNKNOWN, "GDRST (%x) is written %x: bit 0 is the whole GT, bit 3 GuC, and %x its engines; others aren't known", r->at, now,
+        resets_known(gt) & ~9u);
   if (now & 1) {
     for (enum engine e = 0; e < ENGINES; e++)
       if ((ENGINE[e].domain >= MEDIA) == (gt == 1)) c->gt->looked_at &= ~BIT(e);
@@ -145,10 +157,13 @@ static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
       tlb_forget(c, ONES, 0, ~0ull);
     }
   }
+  else
+    for (enum engine e = 0; e < ENGINES; e++)
+      if ((ENGINE[e].domain >= MEDIA) == (gt == 1) && (now >> RESETS[e] & 1)) engine_kill(c, e);
   if ((now & 9) != 0) (gt == 0 ? guc_reset : guc_reset_media)(c, (now & 1) != 0);
   never(c, reset_ends, (void *)(uintptr_t)r->at);
   later(c, now & 1 ? 100 * US : 10 * US, reset_ends, (void *)(uintptr_t)r->at);
-  return (now | old) & 0xffff;
+  return now | old;
 }
 /** XE2_GLOBAL_INVAL, and XE2_TDF_CTRL for what's transient only: bit 0 goes off once it's done. */
 static void flush_ends(struct card *c, void *arg) {

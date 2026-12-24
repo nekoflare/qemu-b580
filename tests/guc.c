@@ -156,8 +156,8 @@ static u32 make_ads(void) {
       w[(4252 + (owner * 16 + class) * 4) / 4] = w[(4380 + (owner * 16 + class) * 4) / 4] = ads + CAPTURE;
     w[(4508 + owner * 4) / 4] = ads + CAPTURE;
   }
-  // The PF's: GUC_STATUS of all; nothing of the copy class; RING_TAIL and RING_HEAD of each of its engines.
-  w[4508 / 4] = ads + CAPTURE + 0x100, w[(CAPTURE + 0x100) / 4] = 1, w[(CAPTURE + 0x104) / 4] = 0xc000;
+  // The PF's: FORCEWAKE_GT of all, as Linux has it (its own code doesn't capture GUC_STATUS); nothing of the copy class; RING_TAIL and RING_HEAD of each of its engines.
+  w[4508 / 4] = ads + CAPTURE + 0x100, w[(CAPTURE + 0x100) / 4] = 1, w[(CAPTURE + 0x104) / 4] = 0xa188;
   w[(4252 + 3 * 4) / 4] = ads + CAPTURE + 0x200, w[(CAPTURE + 0x200) / 4] = 2;
   w[(CAPTURE + 0x204) / 4] = 0x30, w[(CAPTURE + 0x214) / 4] = 0x34;
   const u32 queues = take(3 * 65536);
@@ -495,14 +495,15 @@ static void hangs(void) {
   TELL(2, 0x1001, 7, 1);
   // What it captured of bcs0 comes first: in the capture part of the log (after 4 KiB, 64 KiB of events and 16 of a
   // crash's dump), as xe_guc_capture.c reads it.
-  const u32 tail = mmio_read(c, 0x22030), status = mmio_read(c, GUC_STATUS);
+  // (Of what isn't of an engine, or not of one alone, its own code says that it's of class or instance f: 11:8, 7:4.)
+  const u32 tail = mmio_read(c, 0x22030), wake = mmio_read(c, 0xa188);
   check(hear(0x8002, 0, w, 2, 1000) && w[1] == 0, "there's no capture");
   const u32 *state = at32(log + 72), *g = at32(log + 0x15000);
   check(state[2] == 0 && state[3] == 8 + 60 + 48 && state[5] == state[3] && (state[7] & 1), "the capture's state is %x %x %x %x",
         state[2], state[3], state[5], state[7]);
-  check(g[1] == 3 && g[3] == 0 && g[6] == 1 && g[7] == 0xc000 && g[8] == status, "its global capture is %x %x %x %x %x",
+  check(g[1] == 3 && g[3] == either(0, 0xff0) && g[6] == 1 && g[7] == 0xa188 && g[8] == wake, "its global capture is %x %x %x %x %x",
         g[1], g[3], g[6], g[7], g[8]);
-  check(g[12] == (1 | 3 << 4) && g[15] == 0, "its class' capture is %x %x", g[12], g[15]);
+  check(g[12] == (1 | 3 << 4 | either(0, 0xf00)) && g[15] == 0, "its class' capture is %x %x", g[12], g[15]);
   check(g[17] == (2 | 3 << 4) && g[18] == (y.descriptor & 0xfffff000) && g[19] == 6 && g[20] == 2, "its instance's is %x %x %x %x",
         g[17], g[18], g[19], g[20]);
   check(g[21] == 0x30 && g[22] == tail && g[25] == 0x34, "its registers are %x %x, %x", g[21], g[22], g[25]);
@@ -716,6 +717,7 @@ int main(int argc, char **argv) {
     c->o.guc_log = false;
     registers();
     contexts();
+    hangs();
     time_slices();
     if (checks_failed == 0) printf("GuC's own code runs as it should\n");
     return checks_failed != 0;
