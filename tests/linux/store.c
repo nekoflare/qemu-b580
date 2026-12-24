@@ -138,6 +138,18 @@ static void both(const struct drm_xe_query_engines *engines, u32 class, u32 *bat
   step(ran && out[0] == 0xb0b0 && out[1] == 0xb0b1, name);
   if (q.exec_queue_id != 0) ask(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &(struct drm_xe_exec_queue_destroy){.exec_queue_id = q.exec_queue_id});
 }
+/** Whether the kernel's log says something of the kind from now on, or from where `log` was opened, within so many seconds. */
+static bool kernel_says(int log, const char *what, double seconds) {
+  char line[2048];
+  const double until = now() + seconds;
+  do {
+    const ssize_t n = read(log, line, sizeof line - 1);
+    if (n > 0) line[n] = 0;
+    if (n > 0 && strstr(line, what) != NULL) return true;
+    if (n < 0 && errno != EPIPE) usleep(1000);
+  } while (now() < until);
+  return false;
+}
 /** A batch that's given up, and one after it, of a queue of its own, that has to run. */
 static void hang(struct drm_xe_engine_class_instance e, u32 *batch, u64 batch_at, volatile u32 *out, u64 out_at, u32 sync, bool lost) {
   char name[120], who[40];
@@ -150,14 +162,23 @@ static void hang(struct drm_xe_engine_class_instance e, u32 *batch, u64 batch_at
   } else
     b[n++] = 0x18800101, b[n++] = (u32)batch_at, b[n++] = (u32)(batch_at >> 32);
   const u32 queue = queue_new(&e);
+  const int log = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (log >= 0) lseek(log, 0, SEEK_END);
   const double began = now();
   snprintf(name, sizeof name, "%s: is given a batch that %s", who, lost ? "writes where nothing is" : "never ends");
   step(queue != 0 && run(queue, batch_at, sync), name);
+  if (lost) {
+    // GuC tells of it (6000), long before the job's timeout. (How long xe takes from there on isn't asked: its handle_sched_done() wakes who
+    // waits for the queue to be off before it says that it is, and who looks in between sleeps for five seconds.)
+    const bool told = kernel_says(log, "CAT error", 0.5);
+    snprintf(name, sizeof name, "%s: xe is told of the error, after %.0f ms", who, (now() - began) * 1000);
+    errno = 0;
+    step(told, name);
+  }
+  if (log >= 0) close(log);
   const bool gone = sync_wait_for(sync, 20);
-  const double took = now() - began;
-  snprintf(name, sizeof name, "%s: it's given up%s, after %.2f s", who, lost ? " at once" : "", took);
-  // (What meets nothing GuC tells of, so that's not the job's timeout, less_patience().)
-  step(gone && (!lost || took < 0.5), name);
+  snprintf(name, sizeof name, "%s: it's given up, after %.2f s", who, now() - began);
+  step(gone, name);
   snprintf(name, sizeof name, "%s: its queue is banned", who);
   errno = 0;
   step(banned(queue), name);
