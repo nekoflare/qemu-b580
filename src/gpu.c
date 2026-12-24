@@ -52,12 +52,14 @@ static struct gpu_pipeline *module_of(struct gpu *g, struct gpu_program *p, u32 
   return made;
 }
 /** Where it's likely that threads come back, and what's wanted of them there. */
-static void find_finals(struct gpu_program *p, const u32 targets[2]) {
+static void find_finals(struct gpu_program *p) {
   for (int n = 0; n < 2; n++) {
     struct gpu_final *const f = &p->finals[n];
     f->ip = ONES;
+    const struct gpu_target *const t = &p->targets[n];
     u64 regs[4];
-    if (targets[n] == ONES || !gpu_code_wants(&p->ask, targets[n], regs)) continue;
+    memcpy(regs, t->reads, sizeof regs);
+    if (t->ip == ONES || (!t->ends && !gpu_code_wants(&p->ask, t->ip, regs))) continue;
     u32 many = 0, place = 0;
     bool there = true;
     for (u32 r = 0; r < GRFS; r++) {
@@ -69,7 +71,7 @@ static void find_finals(struct gpu_program *p, const u32 targets[2]) {
       place += kept;
     }
     if (!there) continue;
-    f->ip = targets[n];
+    f->ip = t->ip;
     f->many = many;
     if (many > p->packed) p->packed = many;
   }
@@ -79,7 +81,7 @@ static void make(struct gpu *g, struct gpu_program *p) {
   p->pipeline = module_of(g, p, 0, &p->made);
   p->kept = 0;
   for (int i = 0; i < 4; i++) p->kept += (u32)__builtin_popcountll(p->made.kept[i]);
-  if (p->pipeline != NULL) find_finals(p, p->targets);
+  if (p->pipeline != NULL) find_finals(p);
   // What it asks the sampler is done for all threads at once, by a pipeline that isn't the program's; and then they go on.
   if (p->pipeline != NULL && p->messages_n != 0) p->links = calloc(p->messages_n, sizeof *p->links);
   for (u32 i = 0; p->links != NULL && i < p->messages_n; i++) {

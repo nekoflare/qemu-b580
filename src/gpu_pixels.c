@@ -63,7 +63,10 @@ bool pixels_room(struct worker *w, struct draw *d) {
   const u32 want = most(a->most, SOME);
   *at = *end = 0;
   const u32 from = atomic_fetch_add(&a->taken, want);
-  if (from > a->room || want > a->room - from) return false;
+  if (from > a->room || want > a->room - from) {
+    for (u32 i = from; i < a->room; i++) a->batch.starts[i].lanes = 0;
+    return false;
+  }
   *at = from;
   *end = from + want;
   return true;

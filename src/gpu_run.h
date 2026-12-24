@@ -68,7 +68,8 @@ struct gpu_program {
   u32 turns, turned;
   /** Where threads are likely to come back; and the most registers that any of these places wants. */
   struct gpu_final finals[2];
-  u32 packed, targets[2];
+  u32 packed;
+  struct gpu_target targets[2];
   /** It changes memory by atomics, which the CPU's and the GPU's don't agree on: only one of the two may be at it at a time. */
   bool atomics;
   /** Backward jumps a thread may do before it has to stop. */
