@@ -788,6 +788,7 @@ static struct step *there(struct run *r, struct step *s, u32 from) {
   return next;
 }
 
+struct jit *eu_jit_mine(void) { return own()->jit; }
 u64 eu_special(void *run, struct step *s, u32 active) {
   struct run *const r = run;
   const struct inst *const i = &s->i;

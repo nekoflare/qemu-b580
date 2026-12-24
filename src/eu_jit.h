@@ -70,8 +70,7 @@ struct jit {
   u8 *leave;
   struct going going;
   struct building *building;
-  /** For who's curious. */
-  u64 instructions, programs, bytes, ns;
+  struct eu_jit_counts counts;
 
   // What's translated now.
   u32 cr0;
@@ -208,6 +207,8 @@ enum {
   VP_PACK = VEX(1, 2, 0, 0x2b), VP_PACK_SIGN = VEX(1, 1, 0, 0x6b), VP_SHUFFLE = VEX(1, 1, 0, 0x70),
   VP_MUL64 = VEX(1, 1, 0, 0xf4), VP_MUL64_SIGN = VEX(1, 2, 0, 0x28),
   VP_TEST = VEX(1, 2, 0, 0x17),
+  // Doubles, four at a time: out of 16 bytes of floats, and back.
+  VD_FROM_F = VEX(0, 1, 0, 0x5a), VD_TO_F = VEX(1, 1, 0, 0x5a), VD_SQRT = VEX(1, 1, 0, 0x51), VD_DIV = VEX(1, 1, 0, 0x5e),
 };
 /** wide: 256 bits. v: the second register (or 0). */
 static inline void vm(struct jit *j, u32 wide, u32 op, u32 r, u32 v, struct rm m, u32 immediate) {
@@ -246,6 +247,8 @@ enum how {
   H_WORDS, H_BYTES, H_DWORDS,
   /** A part of each of 32 bits; 32 bits that are anywhere in the same chunk for all eight. */
   H_PART, H_PICK,
+  /** The same for each eight, wherever those are. */
+  H_EACH,
   /** The only lane's. */
   H_LANE,
   /** Of a result: nowhere. */

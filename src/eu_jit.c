@@ -486,6 +486,8 @@ static void leave_at(struct jit *j, u32 ip) {
 /** What C does of an instruction. undone: how many of its block are behind it. */
 static void by_c(struct jit *j, const struct plan *p, u32 ip, u32 undone) {
   const struct inst *const i = &p->s->i;
+  // (Each block is there twice; and messages are always C's.)
+  j->counts.calls += j->all && p->what != P_SEND;
   jit_flush(j, false);
   if (p->what == P_SEND && i->ends && !j->all) {
     // Lanes that wait elsewhere never come here any more: that's eu.c's to say.
@@ -698,10 +700,10 @@ enum built eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 roo
     *l = (struct landing){.program = p, .ip = at->ip, .n = at->n, .code = {at->code[ALL], at->code[SOME]}};
     at->s->landing = l;
   }
-  j->programs++;
-  j->instructions += many;
-  j->bytes += (u64)(j->at - code);
-  j->ns += clock_ns() - began;
+  j->counts.programs++;
+  j->counts.instructions += many;
+  j->counts.bytes += (u64)(j->at - code);
+  j->counts.ns += clock_ns() - began;
   return BUILT;
 }
 
@@ -750,6 +752,7 @@ bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct la
   j->enter(t, g, l->code[g->active == g->full ? ALL : SOME]);
   *ran = g->ran;
   t->ran += (u64)(budget - g->budget);
+  j->counts.done += (u64)(budget - g->budget);
   w->active = g->active;
   w->waiting = total & ~g->active;
   w->left = 0;
@@ -765,8 +768,11 @@ bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct la
   return true;
 }
 
+struct eu_jit_counts eu_jit_counts(const struct jit *j) { return j == NULL ? (struct eu_jit_counts){0} : j->counts; }
+
 #else // Another host: nothing's translated.
 
+struct eu_jit_counts eu_jit_counts(const struct jit *j) { return (struct eu_jit_counts){0}; }
 struct jit *eu_jit_new(void) { return NULL; }
 void eu_jit_forget(struct jit *j) {}
 enum built eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 root, u32 ran, u32 *known) { return NEVER; }
