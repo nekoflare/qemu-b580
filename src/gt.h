@@ -35,3 +35,9 @@ void irq_errors(struct card *c);
 void ggtt_drained(struct card *c, bool by_gmd_id);
 /** Video memory all zeroes. */
 void vram_wipe(struct card *c);
+
+// ------------------------------------------------------------------- soc.c
+
+void soc_new(struct card *c);
+/** Commands of the power controller's that soc.c knows; false: this is none of them. */
+bool soc_command(struct card *c, u32 command, u32 sub, u32 what, u32 *data, u32 *error);

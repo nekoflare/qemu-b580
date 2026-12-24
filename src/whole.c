@@ -51,10 +51,13 @@ static u32 pcode_command(struct card *c, u32 command, u32 sub, u32 what, u32 *da
     data[0] = 1;
     data[1] = 0;
     return 0;
-  default:
+  default: {
+    u32 error;
+    if (soc_command(c, command, sub, what, data, &error)) return error;
     say(c, UNKNOWN, "the power controller is given command %x, %x, %x, which isn't known here: it says that it's illegal", command, sub,
         what);
     return 1;
+  }
   }
 }
 static void pcode_done(struct card *c, void *arg) {
@@ -128,4 +131,5 @@ void whole_new(struct card *c) {
   reg(c, 0x138124, "PCODE_MAILBOX", 0, ONES)->write = pcode_write;
   reg(c, 0x138128, "PCODE_DATA0", 1, ONES)->write = pcode_data_write;
   reg(c, 0x13812c, "PCODE_DATA1", 0, ONES)->write = pcode_data_write;
+  soc_new(c);
 }
