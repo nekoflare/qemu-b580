@@ -411,7 +411,7 @@ static struct context engine_context(u32 id, u32 base) {
   static const u16 first[] = {0x244, 0x34,  0x30,  0x38,  0x3c,  0x168, 0x140, 0x110,
                               0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
   static const u16 second[] = {0x3a8, 0x3ac, 0x108, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270};
-  struct context x = {.id = id, .ring = take(RING), .page = take(2 * PAGE)};
+  struct context x = {.id = id, .ring = take(RING), .page = take(5 * PAGE)};
   x.descriptor = x.page | 0x19;
   u32 *w = at32(x.page + PAGE);
   w[1] = 0x1108101d;
