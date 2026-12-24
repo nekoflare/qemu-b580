@@ -148,7 +148,10 @@ static u32 program(u8 *m) {
     }
     memcpy(m + literals + 4, &(u32){ELF + SCRATCH + 512}, 4);
     for (u32 i = 1; i < 16; i++) PUT((((literals + i * 4 - ((at + 3) & ~3u)) / 4) & 0xffff) << 8 | i << 4 | 1, 3);
-    PUT(0x400000 | (2 + below(14)) << 8 | below(2) << 12, 3); // SSR, SSL
+    // SSR or SSL. (After SSL or SSA8B QEMU 11.1.4 has SRL and SRA shift by SAR's lower five bits: by 0 if it's 32, which takes all
+    // of a register out. So those aren't compared there.)
+    bool by_left = below(2);
+    PUT(0x400000 | (2 + below(14)) << 8 | (u32)by_left << 12, 3);
     for (int k = 0; k < 12;) {
       const u32 w = chance();
       struct xt_insn i;
@@ -159,8 +162,11 @@ static u32 program(u8 *m) {
                         i.op == X_CLAMPS || i.op == X_SSA8B;
       const bool memory = i.op >= X_L8UI && i.op <= X_S32I, branches = i.op >= X_BEQZ && i.op <= X_BBSI && i.n == 3;
       if (!(sums || memory || branches) || (i.op == X_SLLI && i.imm == 32)) continue;
+      if (by_left && (i.op == X_SRL || i.op == X_SRA)) continue;
       // a1 stays where the memory is.
       if (i.r == 1 || i.t == 1) continue;
+      if (i.op >= X_SSL && i.op <= X_SSAI) by_left = i.op == X_SSL;
+      if (i.op == X_SSA8B) by_left = true;
       if (memory) {
         const u32 size = i.op == X_L8UI || i.op == X_S8I ? 1 : i.op == X_L32I || i.op == X_S32I ? 4 : 2;
         if (i.imm % size != 0) continue;
