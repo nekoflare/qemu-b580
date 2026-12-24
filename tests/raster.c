@@ -765,7 +765,7 @@ static bool round_of(struct scene *s, u64 round, u64 *pixels, FILE *said) {
     printf("round %llu comes to %016llx\n", (unsigned long long)round, (unsigned long long)sum);
   }
   if (told[0][0] != 0 && getenv("VERBOSE") != NULL) printf("round %llu says:\n%s\n", (unsigned long long)round, told[0]);
-  if (!good) describe(s);
+  if (!good || getenv("VERBOSE") != NULL) describe(s);
   return good;
 }
 
