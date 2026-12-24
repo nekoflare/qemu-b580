@@ -128,6 +128,9 @@ enum gpu_how {
   GPU_STOPPED,
   /** The same, and it's a sync.bar that it waits at for the others, who haven't all sent their message to the gateway. */
   GPU_WAITS,
+  /** As GPU_LOST, for want of a page: `why`, `address` and `more` of `lefts` say of which, and it's done again on the GPU, with that page. (Of a
+   *  group either all threads are GPU_LOST or GPU_AGAIN, or none is.) A program that writes nothing before its end can always do this. */
+  GPU_AGAIN,
 };
 /** Why it stopped, for who counts that, and to tell the runtime of pages it should have had. */
 enum gpu_why {

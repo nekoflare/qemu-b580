@@ -95,6 +95,13 @@ void vram_compressed(struct card *c, u64 at, u64 n, bool is) {
   }
 }
 bool vram_is_compressed(struct card *c, u64 at) { return at < VRAM && (c->tables->compressed[at / PAGE] >> at % PAGE / 256 & 1) != 0; }
+bool vram_any_compressed(struct card *c, u64 at, u64 n) {
+  const u16 *all = c->tables->compressed;
+  if (at >= VRAM || n > VRAM - at) return true;
+  u32 any = 0;
+  for (u64 p = at / PAGE; p < (at + n) / PAGE; p++) any |= __atomic_load_n(&all[p], __ATOMIC_RELAXED);
+  return any != 0;
+}
 /** An engine writes n bytes there, by a PAT entry of that value. (0: some, at most to the end of the page.) */
 static void wrote(struct card *c, u64 at, u64 n, u32 pat) {
   struct tables *m = c->tables;
@@ -313,6 +320,9 @@ static const char *odd_leaf(struct card *c, const struct way *w) {
     return "it says that it's one of 16 that make 64 KiB (bit 8), and it isn't at its place there";
   return NULL;
 }
+static u8 pat_index(u64 e, int level) {
+  return (u8)(FIELD(e, 4, 3) + (level == 0 ? FIELD(e, 7, 7) : FIELD(e, 12, 12)) * 4 + FIELD(e, 62, 62) * 8 + FIELD(e, 61, 61) * 16);
+}
 /** By the tables, as they are now. */
 static bool walk(struct card *c, u64 root, u64 page, struct way *w, who_t who) {
   u64 table = root & 0xffffffffff000ull;
@@ -340,11 +350,47 @@ static bool walk(struct card *c, u64 root, u64 page, struct way *w, who_t who) {
     }
     w->level = (u8)level;
     w->entry = e;
-    w->pat = (u8)(FIELD(e, 4, 3) + (level == 0 ? FIELD(e, 7, 7) : FIELD(e, 12, 12)) * 4 + FIELD(e, 62, 62) * 8 + FIELD(e, 61, 61) * 16);
+    w->pat = pat_index(e, level);
     w->pat_value = pat_entry(c, w->pat);
     return w->there = true;
   }
   return false;
+}
+void space_look(struct card *c, const struct space *s, u64 va, struct region_look *l) {
+  u64 table = s->root & 0xffffffffff000ull;
+  memset(l, 0, sizeof *l);
+  for (int level = 4; level > 0; level--) {
+    if (table + PAGE > VRAM_CCS) return;
+    const u64 *const at = (const u64 *)(const void *)vram(c, table, PAGE, "a look") + (va >> (12 + 9 * level)) % 512;
+    const u64 e = __atomic_load_n(at, __ATOMIC_RELAXED);
+    l->above[l->above_n] = at;
+    l->was[l->above_n++] = e;
+    if (!(e & 1)) return;
+    if (e & 0x80) {
+      // (Of 1 GiB: not told apart, as nobody makes them.)
+      if (level == 1) l->large = e;
+      return;
+    }
+    table = e & 0xffffffffff000ull;
+  }
+  if (table + PAGE <= VRAM_CCS) l->pages = (const u64 *)(const void *)vram(c, table, PAGE, "a look");
+}
+u8 *entry_look(struct card *c, u64 entry, u64 va, bool large, bool *writable, bool *plain) {
+  // (A null page is the CPU's, too: what's written there is lost.)
+  if (!(entry & 1) || (entry & 0x200)) return NULL;
+  const struct way w = {.page = va & ~(u64)(PAGE - 1), .level = large, .entry = entry, .pat_value = pat_entry(c, pat_index(entry, large))};
+  if (odd_leaf(c, &w) != NULL) return NULL;
+  const u64 to = (entry & 0xffffffffff000ull) + (large ? va % (2 * MIB) & ~(u64)(PAGE - 1) : 0);
+  *writable = true;
+  *plain = false;
+  u8 *p;
+  if (!(entry & 0x800)) p = guest_look(c, to, PAGE, writable);
+  else {
+    *plain = !(w.pat_value & BIT(9));
+    p = to + PAGE > VRAM || (*plain && vram_any_compressed(c, to, PAGE)) ? NULL : vram(c, to, PAGE, "a look");
+  }
+  *writable &= (entry & 2) != 0;
+  return p;
 }
 static struct way *way(struct card *c, const struct space *s, u64 va, who_t who) {
   const u64 page = va & ~(u64)(PAGE - 1);

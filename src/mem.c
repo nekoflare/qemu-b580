@@ -28,6 +28,8 @@ struct memory {
   struct piece *pieces;
   int n;
   volatile sig_atomic_t gone;
+  /** Counted up when something of the guest's isn't mapped any more. */
+  u32 age;
   /** The largest piece's file, until it was looked into; -1. */
   int file;
   u64 file_size;
@@ -79,6 +81,21 @@ static void on_bus(int s, siginfo_t *info, void *context) {
   raise(SIGBUS);
 }
 bool guest_gone(struct card *c) { return c->mem->gone; }
+u32 guest_age(struct card *c) { return c->mem->age; }
+u8 *mem_mapping(struct card *c, const u8 *at, u64 *bytes) {
+  const struct memory *m = c->mem;
+  if (at >= m->vram && at < m->vram + VRAM) {
+    *bytes = VRAM;
+    return m->vram;
+  }
+  for (int i = 0; i < m->n; i++) {
+    const struct piece *p = &m->pieces[i];
+    if (p->mapping == NULL || !p->writable || at < (u8 *)p->mapping || at >= (u8 *)p->mapping + p->length) continue;
+    *bytes = p->length;
+    return p->mapping;
+  }
+  return NULL;
+}
 
 /** The first piece that ends after this address. */
 static int piece_after(const struct memory *m, u64 at) {
@@ -154,6 +171,7 @@ int guest_unmap(struct card *c, u64 iova, u64 size, bool all) {
   int to = from;
   for (; to < m->n && m->pieces[to].iova <= last; to++)
     if (m->pieces[to].iova < iova || m->pieces[to].iova + (m->pieces[to].size - 1) > last) return EINVAL;
+  if (to > from) m->age++;
   for (int i = from; i < to; i++)
     if (m->pieces[i].mapping != NULL) munmap(m->pieces[i].mapping, m->pieces[i].length);
   memmove(m->pieces + from, m->pieces + to, (size_t)(m->n - to) * sizeof *m->pieces);
@@ -193,4 +211,12 @@ u8 *guest(struct card *c, u64 at, u64 n, bool write, who_t who) {
   say(c, WRONG, "%s %s the machine's memory at %llx, where there's none for it", who, write ? "writes" : "reads",
       (unsigned long long)at);
   return NULL;
+}
+u8 *guest_look(struct card *c, u64 at, u64 n, bool *writable) {
+  const struct memory *m = c->mem;
+  if (m->gone || !bus_master(c)) return NULL;
+  const int i = piece_after(m, at);
+  if (i >= m->n || at < m->pieces[i].iova || n > m->pieces[i].size - (at - m->pieces[i].iova) || m->pieces[i].at == NULL) return NULL;
+  *writable = m->pieces[i].writable;
+  return m->pieces[i].at + (at - m->pieces[i].iova);
 }

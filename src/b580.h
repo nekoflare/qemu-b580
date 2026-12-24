@@ -162,6 +162,12 @@ int guest_map(struct card *c, u64 iova, u64 size, u64 offset, int fd, bool writa
 int guest_unmap(struct card *c, u64 iova, u64 size, bool all);
 /** A file the guest's memory is in has become shorter: what's missing reads as 0 since. */
 bool guest_gone(struct card *c);
+/** For whoever gives the card's or the guest's memory on, as it's mapped here: the mapping that `at` is in, which can be read and written;
+ *  NULL: none such. Those of the guest's are gone once guest_age() is another number. */
+u8 *mem_mapping(struct card *c, const u8 *at, u64 *bytes);
+u32 guest_age(struct card *c);
+/** As guest(), but it's only a question: nothing's said, and NULL is an answer. */
+u8 *guest_look(struct card *c, u64 at, u64 n, bool *writable);
 
 /** The GGTT: 4 GiB of addresses, a u64 for each page, at BAR 0 + 8 MiB. */
 u64 ggtt_entry_read(struct card *c, u32 page);
@@ -191,11 +197,28 @@ bool space_write(struct card *c, const struct space *s, u64 va, const void *from
 /** What's at va, and how much from there on is in one piece; NULL if there's nothing. pat: its entry's index. Several threads may call these. */
 u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who);
 
+/** What the tables have of 2 MiB, for whoever looks without using it: nothing's said, and no TLB has to do with it. */
+struct region_look {
+  /** The entries above, from the root's on, and what they are now: if they and those at `pages` stay, so does all this. */
+  const u64 *above[4];
+  u64 was[4];
+  u32 above_n;
+  /** The 512 entries of its pages; NULL: `large` is one for all of it. Neither: nothing's there. */
+  const u64 *pages;
+  u64 large;
+};
+void space_look(struct card *c, const struct space *s, u64 va, struct region_look *l);
+/** Where va's page is by such an entry. NULL: nowhere, or there's something about it that's to be said when it's used. `plain`: its PAT entry
+ *  doesn't say that it may be compressed, so that it's wrong to use it once it is. */
+u8 *entry_look(struct card *c, u64 entry, u64 va, bool large, bool *writable, bool *plain);
+
 /** What engines wrote is out of the L2, where the display doesn't look: all of it, or only what's cached as transient (PAT's L3 policy 1). By a flush at the end of a batch, or GuC's of the TLBs with its cache bit. */
 void l2_flushed(struct card *c, bool all);
 /** Whether pages of video memory have what compression made of them. Writing by a PAT entry that says "compressed" makes them so, a whole page by another undoes it; a resolve is the renderer's to say. */
 void vram_compressed(struct card *c, u64 at, u64 n, bool is);
 bool vram_is_compressed(struct card *c, u64 at);
+/** Whether anything of those whole pages is. */
+bool vram_any_compressed(struct card *c, u64 at, u64 n);
 
 // ------------------------------------------------------------------- pci.c
 
