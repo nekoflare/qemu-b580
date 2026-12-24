@@ -44,8 +44,7 @@ static struct gpu_pipeline *module_of(struct gpu *g, struct gpu_program *p, u32 
   *m = (struct gpu_made){0};
   struct gpu_pipeline *made = NULL;
   if (gpu_translate(&a, m)) {
-    if (m->from != from) snprintf(m->why, sizeof m->why, "there's no going on");
-    else if ((made = gpu_pipeline_new(g->d, m->words, m->count, m->subgroup, NULL, 0)) == NULL)
+    if ((made = gpu_pipeline_new(g->d, m->words, m->count, m->subgroup, NULL, 0)) == NULL)
       snprintf(m->why, sizeof m->why, "the host's driver doesn't take what was made of it");
   }
   free(m->words);
@@ -59,7 +58,6 @@ static void make(struct gpu *g, struct gpu_program *p) {
   for (int i = 0; i < 4; i++) p->kept += (u32)__builtin_popcountll(p->made.kept[i]);
   // What it asks the sampler is done for all threads at once, by a pipeline that isn't the program's; and then they go on.
   if (p->pipeline != NULL && p->messages_n != 0) p->links = calloc(p->messages_n, sizeof *p->links);
-  bool goes_on = true;
   for (u32 i = 0; p->links != NULL && i < p->messages_n; i++) {
     struct gpu_link *const l = &p->links[p->links_n];
     l->sampler = gpu_sampling_of(g->samplers, &p->messages[i], p->made.kept, &l->sampling);
@@ -67,9 +65,8 @@ static void make(struct gpu *g, struct gpu_program *p) {
     if (l->sampler == NULL) continue;
     p->links_n++;
     struct gpu_made m = {0};
-    if (goes_on) l->goes_on = module_of(g, p, p->messages[i].next, &m);
+    l->goes_on = module_of(g, p, p->messages[i].next, &m);
     if (l->goes_on != NULL && memcmp(m.kept, p->made.kept, sizeof m.kept) != 0) bug("a program's modules don't leave the same registers");
-    if (l->goes_on == NULL && m.from == 0) goes_on = false;
     if (says && l->goes_on == NULL) fprintf(stderr, "  behind it: %s\n", m.why);
   }
   if (says) fprintf(stderr, "a program of %u bytes for the GPU: %s\n", p->ask.bytes, p->pipeline != NULL ? "made" : p->made.why);

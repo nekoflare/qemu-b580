@@ -7,6 +7,8 @@
 
 /** Sets a shader's constants (OpSpecConstant), which OpDecorate SpecId numbers, as common.glsl has them. */
 static inline bool stand_in(const struct gpu_ask *a, struct gpu_made *m, const u32 *words, u32 n) {
+  // (There's no going on with these.)
+  if (a->from != 0) return false;
   m->invocations = a->group != 0 ? a->group : 64;
   m->of_thread = 1;
   const u32 v[7] = {m->invocations, a->given[0].count, a->given[1].count, a->given[2].count, a->given[0].per, a->given[1].per, a->given[2].per};

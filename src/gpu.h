@@ -240,8 +240,6 @@ struct gpu_made {
   /** Registers that come back of a thread that stopped: a bit each. The same for all `from` of a program: whatever may be wanted at any place
    *  a thread can stop at or go on from. */
   u64 kept[4];
-  /** As it was asked: a translator that has nothing but threads from their start on leaves it 0, and isn't asked again. */
-  u32 from;
   /** What the code needs that `can` may lack is its own to look at; what it can't do at all is said here, for the log. */
   char why[160];
 };
