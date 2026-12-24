@@ -338,6 +338,17 @@ static void copies(void) {
   for (int turn = 0; turn < 4; turn++)
     for (u32 i = (u32)turn; i < N; i += 5000) from[i] -= 0x01010101;
 }
+/** The GPU goes away in the middle: the CPU does it all, and that's all that's to be seen of it. */
+static void lost(void) {
+  struct gpu *const g = open_gpu(stops);
+  for (u32 k = 0; k < KERNELS; k++) {
+    if (k == 1) gpu_device_lose(g->d, "the test says so");
+    memset(to_words(), 0xee, N * 4);
+    const u32 lanes = KERNEL[k].lanes;
+    OK(run(k, lanes / 16) && wrong(k, lanes) == 0, "lost: %s isn't right", KERNEL[k].name);
+    OK((gpu_of(c) != NULL) == (k == 0), "lost: it isn't known that it is");
+  }
+}
 /** Without being told to always, whatever it decides. */
 static void rule(void) {
   struct gpu *const g = open_gpu(adds);
@@ -384,6 +395,7 @@ int main(int n, char **args) {
   guests();
   copies();
   rule();
+  lost();
   all("translated", gpu_code, KERNELS, false);
   close_gpu();
   printf("gpu: %d checks, %d failed\n", checks, failures);

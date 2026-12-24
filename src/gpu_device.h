@@ -12,6 +12,8 @@ const char *gpu_device_name(const struct gpu_device *d);
 const struct gpu_can *gpu_device_can(const struct gpu_device *d);
 /** It was lost, or did something it can't be trusted after: nothing's to be asked of it any more. Why; NULL: all's well. */
 const char *gpu_device_lost(const struct gpu_device *d);
+/** Has it count as lost. */
+void gpu_device_lose(struct gpu_device *d, const char *why);
 /** Mistakes the validation layer told of, if $GPU_VALIDATE is set (and the layer there). */
 u32 gpu_device_mistakes(const struct gpu_device *d);
 /** The CPU is this device, too (llvmpipe). */

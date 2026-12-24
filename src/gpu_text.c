@@ -36,11 +36,25 @@ static bool more_code(struct card *c, const struct space *s, u64 at, u8 **bytes,
   *n += part;
   return true;
 }
+/** Whether an instruction may read r0.5, bytes 20 to 23 of the first register. (Messages with r0 for a header don't count.) */
+static bool reads_scratch(const struct inst *i) {
+  if (i->form == FORM_SEND || i->form == FORM_BRANCH) return false;
+  for (u32 k = 0; k < i->sources; k++) {
+    const struct operand *const o = &i->src[k];
+    if (o->file != GRF) continue;
+    // (Registers by address: any.)
+    if (o->indirect) return true;
+    if (o->nr != 0 || o->sub >= 24) continue;
+    const bool one = i->lanes == 1 || (o->vstride == 0 && o->hstride == 0);
+    if (!one || o->sub + type_size(o->type) > 20) return true;
+  }
+  return false;
+}
 /** How long a program is: to its last message, or past the furthest that's jumped to. 0: it isn't one that ends, or it's not known where it goes. */
 static u32 length_of(struct card *c, const struct space *s, struct gpu_text *k) {
   u32 furthest = 0;
   k->n = 0;
-  k->atomics = false;
+  k->atomics = k->scratch = false;
   for (u32 at = 0;;) {
     while (at + 16 > k->n)
       if (!more_code(c, s, k->at, &k->bytes, &k->n)) return 0;
@@ -48,6 +62,7 @@ static u32 length_of(struct card *c, const struct space *s, struct gpu_text *k) 
     struct inst i;
     memcpy(words, k->bytes + at, 16);
     if (eu_decode(words, &i) != NULL) return 0;
+    k->scratch |= reads_scratch(&i);
     if (i.form == FORM_BRANCH) {
       if (i.op == OP_CALL || i.op == OP_CALLA || i.op == OP_RET || i.src[0].file != IMM) return 0;
       const i64 to[2] = {(i64)at + i.jip, (i64)at + i.uip};

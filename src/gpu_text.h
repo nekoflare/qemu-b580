@@ -10,6 +10,8 @@ struct gpu_text {
   bool good;
   /** It has messages that change memory by atomics (or may have). */
   bool atomics;
+  /** It looks at r0.5: which part of scratch memory is a thread's own. There are fewer parts than threads on the host's GPU at once. */
+  bool scratch;
 };
 struct gpu_texts;
 struct gpu_texts *gpu_texts_new(void);

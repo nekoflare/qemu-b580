@@ -14,9 +14,9 @@
 enum {
   /** How long a dispatch is to take, in ns, and how much larger one may be than the one before. */
   WANTED = 4000000,
-  GROWS = 8,
+  GROWS = 4,
   /** Threads of a program's first dispatch. */
-  SCOUTS = 256,
+  SCOUTS = 512,
   THREADS_MOST = 1 << 18,
   NEAR_MOST = 64 << 20,
   FAR_MOST = 192 << 20,

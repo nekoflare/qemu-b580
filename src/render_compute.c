@@ -388,8 +388,7 @@ static void to_gpu(struct worker *w, struct dispatch *d) {
   atomic_store(&d->alone, false);
   atomic_store(&d->rest_n, 0);
   d->gpu = gpu_of(w->x->c);
-  // (Memory of its own for each thread is told apart by numbers of which there are fewer than threads here.)
-  if (d->gpu == NULL || w->x->c->o.shaders == SHADERS_ALL || d->shader.r0_5 != 0 || d->all * d->threads > ONES) return;
+  if (d->gpu == NULL || w->x->c->o.shaders == SHADERS_ALL || d->all * d->threads > ONES) return;
   const u32 *const b = d->body;
   const u32 emits = (u32)__builtin_popcount((u32)get(b, CWB_EmitLocal));
   struct gpu_ask a = {.grfs = GRFS, .lanes = d->lanes, .cr0 = d->shader.cr0, .group = d->threads, .slm = d->slm, .barriers = on(&b[18], ID_NumberOfBarriers),

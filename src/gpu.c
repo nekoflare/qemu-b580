@@ -82,7 +82,7 @@ static bool same_ask(const struct gpu_ask *a, const struct gpu_ask *b) {
 struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct shader *s, struct gpu_ask *a) {
   struct gpu_programs *const all = g->programs;
   const struct gpu_text *const k = gpu_text_at(g->programs->texts, g->c, &w->x->job.space, s->instructions);
-  if (k == NULL) return NULL;
+  if (k == NULL || (k->scratch && s->r0_5 != 0)) return NULL;
   a->code = k->bytes;
   a->bytes = k->n;
   a->can = gpu_device_can(g->d);
@@ -160,7 +160,11 @@ bool gpu_program_was(struct gpu *g, struct gpu_program *p, u32 threads, u64 ns) 
 
 struct gpu *gpu_of(struct card *c) {
   if (!c->o.gpu || c->gpu_none) return NULL;
-  if (c->gpu != NULL) return c->gpu;
+  if (c->gpu != NULL) {
+    if (gpu_device_lost(c->gpu->d) == NULL) return c->gpu;
+    gpu_is_lost(c->gpu);
+    return NULL;
+  }
   struct gpu *const g = calloc(1, sizeof *g);
   char why[200] = "there's no memory";
   c->gpu_none = true;
