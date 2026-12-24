@@ -545,10 +545,13 @@ static void wanted_after(struct gc *g, const struct gc_block *b, u8 *live) {
   if (b->jip != GC_NONE) joins(live, g->blocks[b->jip].live);
   if (b->uip != GC_NONE) joins(live, g->blocks[b->uip].live);
 }
-void gc_wanted(struct gc *g, const struct gc_block *b, u32 k, u8 *live) {
+void gc_wanted_there(struct gc *g, const struct gc_block *b, u32 k, u8 *live) {
   wanted_after(g, b, live);
   // (Also of what's behind an instruction that every thread stops at: the CPU does that.)
   for (u32 n = b->count; n > k; n--) back_over(g, &g->steps[b->first + n - 1], live);
+}
+void gc_wanted(struct gc *g, const struct gc_block *b, u32 k, u8 *live) {
+  gc_wanted_there(g, b, k, live);
   for (u32 n = 0; n < g->blocks_n; n++) {
     if (gc_waits(b, n)) joins(live, g->blocks[n].live);
     if (gc_waits(b, g->blocks_n + n) && g->blocks[n].next != GC_NONE) joins(live, g->blocks[g->blocks[n].next].live);

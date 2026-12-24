@@ -21,7 +21,7 @@ bool gpu_code_wants(const struct gpu_ask *a, u32 ip, u64 regs[4]) {
       for (u32 k = 0; k < b->count && !found; k++) {
         if (!b->seen || g->steps[b->first + k].ip != ip) continue;
         static _Thread_local u8 live[GC_BYTES];
-        gc_wanted(g, b, k, live);
+        gc_wanted_there(g, b, k, live);
         for (u32 i = 0; i < GRFS * GRF_BYTES; i++)
           if (live[i] != 0) regs[i / GRF_BYTES / 64] |= BIT64(i / GRF_BYTES % 64);
         // (Of what isn't a register only flags come back.)

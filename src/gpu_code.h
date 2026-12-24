@@ -207,6 +207,8 @@ const struct gc_step *gc_first_of_block(const struct gc *g, const struct gc_step
 void gc_forget(struct gc *g);
 /** What's still wanted right before step k of a block, for those who run and those who wait: GC_BYTES of them, nobody's but 0. */
 void gc_wanted(struct gc *g, const struct gc_block *b, u32 k, u8 *live);
+/** The same, but for those alone who run then: as if nobody waited anywhere. */
+void gc_wanted_there(struct gc *g, const struct gc_block *b, u32 k, u8 *live);
 bool gc_waits(const struct gc_block *b, u32 at);
 bool gc_sets_flags(const struct inst *i);
 bool gc_nobody_waits(const struct gc *g, const struct gc_block *b);

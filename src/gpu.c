@@ -79,6 +79,7 @@ static void find_finals(struct gpu_program *p) {
       }
       place += kept;
     }
+    if (getenv("GPU_SAYS") != NULL) fprintf(stderr, "  at its message to render targets at byte %x %u registers are wanted%s\n", t->ip, many, there ? "" : ", or more: too many");
     if (!there) continue;
     f->ip = t->ip;
     f->many = many;
