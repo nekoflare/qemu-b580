@@ -52,6 +52,7 @@ void __wrap_guc_fault(struct card *k, enum engine e, u64 va, bool write, const c
   faulted = true;
   fprintf(stderr, "xe: %s faults: %s (%llx)\n", ENGINE[e].name, why, (unsigned long long)va);
 }
+void __wrap_guc_page_fault(struct card *k, enum engine e, u32 asid, u64 va, bool write) { __wrap_guc_fault(k, e, va, write, "a page that isn't there"); }
 void __wrap_guc_idle(struct card *k, enum engine e) {}
 void __wrap_guc_off(struct card *k, enum engine e) {}
 
