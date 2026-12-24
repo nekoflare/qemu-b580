@@ -38,7 +38,8 @@ struct tables {
   u32 *written;
   /** By how it's cached: as anything (0), or as what's for the display (1, "transient"). They change when the L2 is flushed. */
   u32 dirty[2];
-  u8 *compressed;
+  /** A bit for each 256 bytes of a page, which is as much as is compressed at a time. */
+  u16 *compressed;
 };
 
 /** Memory that takes some only where it's used. */
@@ -58,7 +59,7 @@ void tables_new(struct card *c) {
   m->written = zeroes(VRAM / PAGE * sizeof(u32));
   m->dirty[0] = 2;
   m->dirty[1] = 3;
-  m->compressed = zeroes(VRAM / PAGE);
+  m->compressed = zeroes(VRAM / PAGE * sizeof(u16));
 }
 
 // ------------------------------------------------- the L2, and compression
@@ -75,28 +76,35 @@ void l2_flushed(struct card *c, bool all) {
   if (all) m->dirty[0] += 2;
   m->dirty[1] += 2;
 }
-/** An engine writes there, by a PAT entry of that value. */
+/** Blocks of 256 bytes of [at, at + n) that are in that page. */
+static u16 blocks(u64 page, u64 at, u64 n) {
+  const u64 from = at > page * PAGE ? at - page * PAGE : 0, last = at + n - 1 - page * PAGE;
+  return (u16)((0xffffu << (from / 256)) & (0xffffu >> (15 - (last < PAGE ? last / 256 : 15))));
+}
+void vram_compressed(struct card *c, u64 at, u64 n, bool is) {
+  u16 *all = c->tables->compressed;
+  if (at >= VRAM || n > VRAM - at || n == 0) return;
+  if (!is && at == 0 && n == VRAM) {
+    madvise(all, VRAM / PAGE * sizeof *all, MADV_DONTNEED);
+    return;
+  }
+  for (u64 p = at / PAGE; p <= (at + n - 1) / PAGE; p++) {
+    const u16 old = __atomic_load_n(&all[p], __ATOMIC_RELAXED), those = blocks(p, at, n);
+    const u16 now = is ? old | those : old & (u16)~those;
+    if (now != old) __atomic_store_n(&all[p], now, __ATOMIC_RELAXED);
+  }
+}
+bool vram_is_compressed(struct card *c, u64 at) { return at < VRAM && (c->tables->compressed[at / PAGE] >> at % PAGE / 256 & 1) != 0; }
+/** An engine writes n bytes there, by a PAT entry of that value. (0: some, at most to the end of the page.) */
 static void wrote(struct card *c, u64 at, u64 n, u32 pat) {
   struct tables *m = c->tables;
   const u32 policy = FIELD(pat, 5, 4);
   const u32 mark = policy == POLICY_UC ? 0 : m->dirty[policy == POLICY_XD];
-  const bool packed = FIELD(pat, 9, 9);
-  for (u64 p = at / PAGE; p <= (at + n - 1) / PAGE; p++) {
-    __atomic_store_n(&m->written[p], mark, __ATOMIC_RELAXED);
-    if (packed)
-      m->compressed[p] = 1;
-    else if (at <= p * PAGE && at + n >= (p + 1) * PAGE)
-      m->compressed[p] = 0;
-  }
+  for (u64 p = at / PAGE; p <= (at + (n != 0 ? n - 1 : 0)) / PAGE; p++) __atomic_store_n(&m->written[p], mark, __ATOMIC_RELAXED);
+  // (Whoever is told of a mistake wants it to be one: of what may have been written, only what's sure counts as compressed.)
+  if (FIELD(pat, 9, 9)) vram_compressed(c, at, n != 0 ? n : 1, true);
+  else vram_compressed(c, at, n != 0 ? n : PAGE - at % PAGE, false);
 }
-void vram_compressed(struct card *c, u64 at, u64 n, bool is) {
-  u8 *all = c->tables->compressed;
-  if (!is && at == 0 && n == VRAM)
-    madvise(all, VRAM / PAGE, MADV_DONTNEED);
-  else if (at < VRAM && n <= VRAM - at && n > 0)
-    memset(all + at / PAGE, is, (at + n - 1) / PAGE - at / PAGE + 1);
-}
-bool vram_is_compressed(struct card *c, u64 at) { return at < VRAM && c->tables->compressed[at / PAGE] != 0; }
 
 // ----------------------------------------------------------------- the GGTT
 
@@ -180,7 +188,7 @@ u8 *ggtt_page(struct card *c, u32 at, bool write, who_t who) {
   }
   u8 *p = ggtt_lead(c, at, e, write, who);
   // (Which L3 policy its PAT entry has, 53:52, is the first four's.)
-  if (p != NULL && write && (e & 2)) wrote(c, e & 0xffffffffff000ull, PAGE, pat_entry(c, FIELD(e, 53, 52)) & ~BIT(9));
+  if (p != NULL && write && (e & 2)) wrote(c, (e & 0xffffffffff000ull) + at % PAGE, 0, pat_entry(c, FIELD(e, 53, 52)) & ~BIT(9));
   return p;
 }
 const u8 *ggtt_shown(struct card *c, u32 at, who_t who) {
@@ -354,7 +362,8 @@ static struct way *way(struct card *c, const struct space *s, u64 va, who_t who)
   return w;
 }
 
-u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who) {
+/** n: how much there is to do; 0: not known. */
+static u8 *lead(struct card *c, const struct space *s, u64 va, u64 n, u64 *left, u32 *pat, bool write, who_t who) {
   // (A null page's: what's read there is 0, and what's written is lost.)
   static _Thread_local u8 nothing[PAGE];
   va = plain(va);
@@ -376,8 +385,8 @@ u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat,
   u8 *p = vram(c, to, *left, who);
   if (p == NULL) return NULL;
   if (write)
-    wrote(c, to, *left, w->pat_value);
-  else if (c->tables->compressed[to / PAGE] != 0 && !(w->pat_value & BIT(9)) && !w->told) {
+    wrote(c, to, n < *left ? n : *left, w->pat_value);
+  else if (!(w->pat_value & BIT(9)) && vram_is_compressed(c, to) && !w->told) {
     say(c, WRONG,
         "%s reads %llx by PAT entry %u, which doesn't say that it may be compressed, and it was written by one that does: it reads what "
         "compression made of it", who, (unsigned long long)va, w->pat);
@@ -385,10 +394,13 @@ u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat,
   }
   return p;
 }
+u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who) {
+  return lead(c, s, va, 0, left, pat, write, who);
+}
 static bool space_copy(struct card *c, const struct space *s, u64 va, u8 *bytes, u64 n, bool write, who_t who, u64 *fault) {
   while (n > 0) {
     u64 left;
-    u8 *p = space_at(c, s, va, &left, NULL, write, who);
+    u8 *p = lead(c, s, va, n, &left, NULL, write, who);
     if (p == NULL) {
       if (fault != NULL) *fault = va;
       return false;
