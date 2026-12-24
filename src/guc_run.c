@@ -230,6 +230,31 @@ static void left(struct card *c, enum engine e, bool taken_off) {
 void guc_idle(struct card *c, enum engine e) { left(c, e, false); }
 void guc_off(struct card *c, enum engine e) { left(c, e, true); }
 
+/**
+ * A CAT error of the context (6000), with its type if that was opted in (4001), which a B580's doesn't say
+ * (XE_GUC_CAT_ERR_TYPE_INVALID). GuC resets the engine; Linux takes the error as that reset's notice
+ * (xe_guc_exec_queue_memory_cat_error_handler: "Treat the same as engine reset").
+ */
+static void cat_error(struct uc *u, struct slot *s) {
+  struct ctx *x = s->on;
+  s->faulted = false;
+  if (x == NULL) return;
+  const u32 d[2] = {x->id, 0xdeadbeef};
+  talk_event(u, 0, 0x6000, d, u->opt_in & BIT(1) ? 2 : 1);
+  x->banned = true;
+  reset_off(u, x);
+  slpc_busy(u, any_busy(u));
+  run_schedule(u);
+}
+
+static void fault_unanswered(struct uc *u, u32 i) {
+  struct slot *s = &u->slots[i];
+  if (!s->faulted || now_ns(u->c) - s->fault_since < (u64)u->fault_patience * US) return;
+  say(u->c, NOTE, "%s has no answer to %s's page fault at %llx in %u µs (the ADS's page fault timeout): it's a CAT error",
+      uc_name(u), ENGINE[s->e].name, (unsigned long long)s->fault_va, u->fault_patience);
+  cat_error(u, s);
+}
+
 void guc_fault(struct card *c, enum engine e, u64 va, bool write, const char *why) {
   struct slot *s;
   struct uc *u = uc_with(c, e, &s);
@@ -238,15 +263,49 @@ void guc_fault(struct card *c, enum engine e, u64 va, bool write, const char *wh
   // A command the engine can't carry out hangs it: GuC finds that out when it wants it to let go (its preemption's
   // timeout), or the driver does (its job's timeout, xe_guc_submit.c guc_exec_queue_timedout_job).
   if (strstr(why, "command") != NULL || strstr(why, "tail") != NULL) return;
-  // Memory that isn't there is a CAT error, of the context (6000), with its type if that was opted in (4001), which a
-  // B580's doesn't say (XE_GUC_CAT_ERR_TYPE_INVALID). GuC resets the engine; Linux takes the error as that reset's
-  // notice (xe_guc_exec_queue_memory_cat_error_handler: "Treat the same as engine reset").
-  const u32 d[2] = {x->id, 0xdeadbeef};
-  talk_event(u, 0, 0x6000, d, u->opt_in & BIT(1) ? 2 : 1);
-  x->banned = true;
-  reset_off(u, x);
-  slpc_busy(u, any_busy(u));
-  run_schedule(u);
+  // Its own image isn't there (by the GGTT): nothing to ask about.
+  if (strstr(why, "isn't mapped") == NULL) return cat_error(u, s);
+  // Memory that isn't there is a page fault, which GuC tells the host of (6002, struct xe_guc_pagefault_desc: level,
+  // engine's class and instance, ASID, access, type 0 "not present", address), and waits for its answer (6003). The
+  // engine waits meanwhile. (xe_guc_pagefault.c; a VM that isn't in fault mode is refused, and that's a CAT error.)
+  struct space sp = {0};
+  space_of(u, x, &sp);
+  const u32 d[4] = {(u32)ENGINE[e].irq_instance << 19 | (u32)ENGINE[e].irq_class << 25, sp.asid << 12,
+                    (write ? 1u : 0u) | ((u32)va & 0xfffff000u), (u32)(va >> 32)};
+  *s = (struct slot){.e = s->e, .class = s->class, .instance = s->instance, .logical = s->logical, .there = s->there,
+                     .on = s->on, .leaving = s->leaving, .leaving_since = s->leaving_since, .since = s->since,
+                     .faulted = true, .fault_va = va & ~0xfffull, .fault_since = now_ns(c), .fault_asid = sp.asid,
+                     .fault_write = write, .kept = s->kept};
+  talk_event(u, 0, 0x6002, d, 4);
+  if (u->fault_patience != ONES) uc_later(u, (u64)u->fault_patience * US, fault_unanswered, (u32)(s - u->slots));
+}
+
+void run_fault_answer(const struct asked *a) {
+  struct uc *u = a->u;
+  if (!asked_words(a, 4, 4)) return;
+  const u32 w0 = a->w[1], w1 = a->w[2];
+  // struct xe_guc_pagefault_reply: valid 0, "success" 1 (set when it failed: xe_guc_pagefault.c guc_ack_fault), reply
+  // 4:2 (1: access), its type 11:10 (1: a fault's), ASID 31:12; then the engine's instance 12:7 and class 15:13.
+  if (!(w0 & 1) || FIELD(w0, 11, 10) != 1)
+    return asked_no(a, E_PARAMETER, "word 1 is %08x: bit 0 says it's valid, 11:10 are 1 (FAULT_RESPONSE_DESC)", w0);
+  struct slot *s = NULL;
+  for (int i = 0; i < u->slots_there; i++) {
+    struct slot *o = &u->slots[i];
+    if (o->faulted && ENGINE[o->e].irq_class == FIELD(w1, 15, 13) && ENGINE[o->e].irq_instance == FIELD(w1, 12, 7))
+      s = o;
+  }
+  if (s == NULL)
+    return asked_no(a, E_INVALID_STATE, "it answers a page fault of engine %u:%u (word 2 %08x), which has none told "
+                    "(6002)", FIELD(w1, 15, 13), FIELD(w1, 12, 7), w1);
+  if (FIELD(w0, 31, 12) != s->fault_asid)
+    say(u->c, WRONG, "%s is answered a page fault of ASID %u, and %s's was of %u: it's taken as its answer all the same",
+        uc_name(u), FIELD(w0, 31, 12), ENGINE[s->e].name, s->fault_asid);
+  asked_ok(a, 0);
+  if (w0 & 2) return cat_error(u, s);
+  s->faulted = false;
+  // (engines.c can't go on from a fault yet: what it stands at stays undone.)
+  say(u->c, UNKNOWN, "%s's page fault at %llx is answered: its page is there now, and the engine would go on; here it "
+      "stays where it is, until it's reset", ENGINE[s->e].name, (unsigned long long)s->fault_va);
 }
 
 // ---------------------------------------------------------------- choosing

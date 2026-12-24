@@ -110,17 +110,11 @@ static void parameters(struct reader *r, const u32 *p) {
         features, features & ~FEATURES);
     fails(r, KERNEL_FEATURE_FLAG);
   }
-  if (!(features & BIT(2)))
-    say(c, NOTE, "%s starts without SLPC (GUC_CTL_FEATURE bit 2): the GT's clock is the driver's (RPNSWREQ)", uc_name(u));
   if (features & DISABLE_SCHEDULER)
     say(c, NOTE, "%s starts without its scheduler (GUC_CTL_FEATURE bit 14): no context it's given runs", uc_name(u));
   if (wa & ~WORKAROUNDS)
     say(c, UNKNOWN, "%s's workarounds (GUC_CTL_WA) are %08x, of which %08x xe_guc_fwif.h doesn't have", uc_name(u), wa,
         wa & ~WORKAROUNDS);
-  if (u->gt == 0 && !(wa & DUAL_QUEUE))
-    say(c, NOTE, "GuC starts without GUC_WA_DUAL_QUEUE (GUC_CTL_WA bit 11): render's and compute's contexts of different "
-        "address spaces stall each other in the hardware, and GuC may take one that waits for hung (xe_guc.c "
-        "needs_wa_dual_queue)");
   if (debug & ~0xf3u)
     say(c, UNKNOWN, "%s's GUC_CTL_DEBUG is %08x, of which %08x xe_guc_fwif.h doesn't have", uc_name(u), debug, debug & ~0xf3u);
   if (device >> 16 != 0xe20b) {
@@ -332,6 +326,7 @@ static void fault_queues(struct reader *r, u32 at) {
   struct card *c = u->c;
   u32 q[32];
   if (!get(u, at, q, sizeof q, "its page faults' queues")) return;
+  u->fault_patience = q[0];
   if (q[0] != ONES || q[1] != ONES)
     say(c, NOTE, "%s's page faults have a time limit of %u µs: Linux has none (xe_guc_ads.c GUC_PAGE_RES_TIMEOUT_US)",
         uc_name(u), q[0]);
@@ -381,6 +376,7 @@ u32 start_kernel(struct uc *u) {
           policies[19]);
   }
   u->global_flags = u->policies_flags;
+  u->fault_patience = ONES;
 
   // The system's description: which engines there are.
   u8 info[CLASSES * INSTANCES + 2 * CLASSES * 4];
@@ -391,6 +387,13 @@ u32 start_kernel(struct uc *u) {
     return r.error;
   }
   engines(&r, info);
+  // (Of a load that's only for the hardware's table, with no engines, nothing of the rest matters: Linux's first.)
+  if (u->slots_there > 0 && !(u->features & BIT(2)))
+    say(c, NOTE, "%s starts without SLPC (GUC_CTL_FEATURE bit 2): the GT's clock is the driver's (RPNSWREQ)", uc_name(u));
+  if (u->slots_there > 0 && u->gt == 0 && !(u->workarounds & DUAL_QUEUE))
+    say(c, NOTE, "GuC starts without GUC_WA_DUAL_QUEUE (GUC_CTL_WA bit 11): render's and compute's contexts of different "
+        "address spaces stall each other in the hardware, and GuC may take one that waits for hung (xe_guc.c "
+        "needs_wa_dual_queue)");
 
   // Its own memory, as big as its header says.
   const u32 private = w[ADS_PRIVATE / 4], bytes = u->header[30];

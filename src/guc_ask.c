@@ -306,8 +306,7 @@ void ask(struct uc *u, u16 fence, const u32 *w, u32 n) {
   case 0x302: return asked_ok(&a, 0);
   case 0x501:
   case 0x502: return asked_ok(&a, 0);
-  case 0x6003:
-    return asked_no(&a, E_INVALID_STATE, "it answers a page fault (6003), and none was reported (6002)");
+  case 0x6003: return run_fault_answer(&a);
   case 0x5507:
     client_soft_reset(u);
     return asked_ok(&a, 0);

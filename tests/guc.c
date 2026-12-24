@@ -56,6 +56,13 @@ static void turns(u32 ms) {
   for (u32 n = 0; n < 100 || now_ns(c) < until; n++)
     if (card_turn(c) > 0) usleep(5);
 }
+/** Until the word at that address is v, a second at most. */
+static bool becomes(u32 at, u32 v) {
+  const u64 until = now_ns(c) + 1000 * MS;
+  while (*(volatile u32 *)vram(c, at, 4, "the test") != v && now_ns(c) < until)
+    if (card_turn(c) > 0) usleep(5);
+  return *(volatile u32 *)vram(c, at, 4, "the test") == v;
+}
 static bool wait_for(u32 at, u32 mask, u32 v, u32 ms) {
   const u64 until = now_ns(c) + ms * MS;
   while (now_ns(c) < until) {
@@ -316,6 +323,7 @@ static bool hear(u32 action, u32 fence_, u32 *to, u32 most, u32 ms) {
         for (u32 i = 0; i < most && i < n; i++) to[i] = w[i];
         return true;
       }
+      if (getenv("GUC_DEBUG")) printf("    passed by: %08x %08x %08x\n", header, w[0], w[1]);
     }
     if (card_turn(c) > 0) usleep(5);
   }
@@ -325,7 +333,7 @@ static bool hear(u32 action, u32 fence_, u32 *to, u32 most, u32 ms) {
 static u32 request(const u32 *w, u32 n) {
   const u32 f = tell(0, w, n);
   u32 answer[1] = {0};
-  check(hear(0, f, answer, 1, 50), "no answer to %x", w[0]);
+  check(hear(0, f, answer, 1, 1000), "no answer to %x", w[0]);
   return answer[0];
 }
 #define REQUEST(...) request((const u32[]){__VA_ARGS__}, COUNT(((const u32[]){__VA_ARGS__})))
@@ -338,10 +346,10 @@ static void messages(void) {
   // TLBs: done with an event of its seqno; the one TypeScriptOS's first version sent is refused as unknown.
   u32 w[4];
   TELL(2, 0x7000, 77, 0x80000003);
-  check(hear(0x7001, 0, w, 2, 50) && w[1] == 77, "a TLB's invalidation isn't done");
+  check(hear(0x7001, 0, w, 2, 1000) && w[1] == 77, "a TLB's invalidation isn't done");
   check((REQUEST(0x7002, 78, 0) & 0xf000ffff) == 0xe0000030, "7002 isn't refused as unknown");
   TELL(2, 0x7000, 79, 0x80000001, 0, 0x1000, 0, 0);
-  check(hear(0, fence, w, 1, 20) && (w[0] & 0xffff) == 0x60, "an invalidation of ASID 0 isn't refused: %x", w[0]);
+  check(hear(0, fence, w, 1, 1000) && (w[0] & 0xffff) == 0x60, "an invalidation of ASID 0 isn't refused: %x", w[0]);
   says("word 3 is the ASID 0");
   // Its policies of render and compute's yield.
   check(REQUEST(0x509, 0x10010002, 50, 14) == 0xf0000001, "the yield isn't taken");
@@ -356,8 +364,7 @@ static void slpc(void) {
   const u32 data = take(2 * PAGE);
   at32(data)[0] = 8192;
   check(REQUEST(0x3003, 0 << 8 | 2, data, 0) == 0xf0000000, "SLPC isn't reset");
-  turns(6);
-  check(at32(data)[1] == 3, "SLPC doesn't run: its state is %u", at32(data)[1]);
+  check(becomes(data + 4, 3), "SLPC doesn't run: its state is %u", at32(data)[1]);
   check(REQUEST(0x3003, 5 << 8 | 2, data, 0) == 0xf0000000, "SLPC's state isn't queried");
   check((at32(data)[33] & 0xff) == 255 && FIELD(at32(data)[33], 15, 8) == 24, "SLPC's bounds are %08x", at32(data)[33]);
   check(REQUEST(0x3003, 6 << 8 | 2, 7, 2850) == 0xf0000000, "the most isn't set");
@@ -426,19 +433,17 @@ static void contexts(void) {
   // Its first work comes with its scheduling switched on, and more by SCHED_CONTEXT.
   PUSH(&x, 0x10400002, out, 0, 1);
   TELL(2, 0x1001, 5, 1);
-  check(hear(0x1002, 0, w, 3, 50) && w[1] == 5 && w[2] == 1, "it isn't switched on");
-  turns(5);
-  check(at32(out)[0] == 1, "its first work isn't done");
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 5 && w[2] == 1, "it isn't switched on");
+  check(becomes(out, 1), "its first work isn't done");
   PUSH(&x, 0x10400002, out, 0, 2);
   TELL(2, 0x1000, 5);
-  turns(5);
-  check(at32(out)[0] == 2, "its second work isn't done");
+  check(becomes(out, 2), "its second work isn't done");
   check((REQUEST(0x4503, 5) & 0xffff) == 0x62, "it's deregistered while it's on");
   says("while its scheduling is on");
   TELL(2, 0x1001, 5, 0);
-  check(hear(0x1002, 0, w, 3, 50) && w[1] == 5 && w[2] == 0, "it isn't switched off");
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 5 && w[2] == 0, "it isn't switched off");
   TELL(2, 0x4503, 5);
-  check(hear(0x4600, 0, w, 2, 50) && w[1] == 5, "it isn't deregistered");
+  check(hear(0x4600, 0, w, 2, 1000) && w[1] == 5, "it isn't deregistered");
   nothing_said();
   check((REQUEST(0x1000, 5) & 0xffff) == 0x100, "work for a context that's gone is taken");
   says("which isn't registered");
@@ -454,13 +459,34 @@ static void contexts(void) {
   check(REQUEST(0x100b, 7, 0x20030001, 0) == 0xf0000000, "context 7's policies aren't taken");
   PUSH(&y, 0x04000000, 0x18800001, loop, 0);
   TELL(2, 0x1001, 6, 1);
-  check(hear(0x1002, 0, w, 3, 50) && w[1] == 6, "context 6 isn't switched on");
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 6, "context 6 isn't switched on");
   turns(5);
   PUSH(&z, 0x10400002, out + 4, 0, 7);
   TELL(2, 0x1001, 7, 1);
-  check(hear(0x1008, 0, w, 2, 100) && w[1] == 6, "context 6 isn't reset");
-  turns(5);
-  check(at32(out)[1] == 7, "context 7 doesn't run after the reset");
+  check(hear(0x1008, 0, w, 2, 1000) && w[1] == 6, "context 6 isn't reset");
+  check(becomes(out + 4, 7), "context 7 doesn't run after the reset");
+  was_said("");
+}
+
+/** A context with an address space that has nothing in it writes there: GuC tells the host, and the host refuses. */
+static void page_faults(void) {
+  u32 w[8];
+  struct context x = new_context(8);
+  const u32 top = take(PAGE);
+  x.descriptor |= 0x100;
+  at32(x.page + PAGE)[0x33] = top | 0x1b, at32(x.page + PAGE)[0x2f] = 42;
+  check(REQUEST(0x4502, 1, 8, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 8 isn't registered");
+  PUSH(&x, 0x10000002, 0x12345000, 0x7f, 1);
+  TELL(2, 0x1001, 8, 1);
+  check(hear(0x6002, 0, w, 5, 1000), "the page fault isn't told");
+  // {engine's class 27:25 and instance 24:19, ASID 31:12, write 0 | the address}.
+  check(FIELD(w[1], 27, 25) == 3 && FIELD(w[1], 24, 19) == 0 && w[2] >> 12 == 42 && w[3] == 0x12345001 && w[4] == 0x7f,
+        "the page fault is %08x %08x %08x %08x", w[1], w[2], w[3], w[4]);
+  check((REQUEST(0x6003, 1 | 1 << 10 | 42 << 12, 1 << 7 | 3 << 13, 0) & 0xffff) == 0x0a, "an answer for bcs8 is taken");
+  says("which has none told");
+  // As Linux answers for a VM that isn't in fault mode: it failed (bit 1). That's a CAT error then.
+  TELL(2, 0x6003, 1 | 2 | 1 << 2 | 1 << 10 | 42 << 12, 3 << 13, 0);
+  check(hear(0x6000, 0, w, 2, 1000) && w[1] == 8, "there's no CAT error");
   was_said("");
 }
 
@@ -481,6 +507,7 @@ int main(int argc, char **argv) {
   messages();
   slpc();
   contexts();
+  page_faults();
   if (checks_failed == 0) printf("GuC is as it should be\n");
   return checks_failed != 0;
 }

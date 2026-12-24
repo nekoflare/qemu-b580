@@ -89,6 +89,11 @@ struct slot {
   u64 leaving_since;
   /** Since when it's busy, by GuC's clock (engine activity's ticks); 0: it isn't. */
   u32 since;
+  /** A page fault it waits at, told to the host (6002) and not yet answered (6003): where, its ASID, since when. */
+  bool faulted;
+  u64 fault_va, fault_since;
+  u32 fault_asid;
+  bool fault_write;
   /** What GuC keeps of it (the ADS's list), and their values as they were when it started. */
   u32 kept, kept_at[64], kept_value[64];
   u8 kept_flags[64];
@@ -163,6 +168,8 @@ struct uc {
   u32 activity_meta, activity_at, function_activity_at, function_activity_n;
   /** 0x506's global flags (bit 0: no engine resets). */
   u32 global_flags;
+  /** How long a page fault waits for the host's answer (the ADS's guc_um_init_params), µs; ONES: for ever. */
+  u32 fault_patience;
 
   // Contexts.
   struct ctx **ctx;
@@ -247,6 +254,8 @@ bool run_message(const struct asked *a);
 void run_schedule(struct uc *u);
 /** TLB invalidation by context (type 2): the context's address space. */
 bool run_context_space(struct uc *u, u32 id, struct space *s);
+/** PAGE_FAULT_RES_DESC (6003): the host's answer to a page fault. */
+void run_fault_answer(const struct asked *a);
 
 // guc_slpc.c
 void slpc_reset(struct uc *u);
