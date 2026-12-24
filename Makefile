@@ -2,6 +2,7 @@
 CC = clang
 CFLAGS = -O2 -g -pipe
 WARN = -std=gnu17 -Wall -Wextra -Wshadow -Wvla -Wno-unused-parameter
+LDLIBS = -lm -lpthread
 ifdef SAN
 O = obj-san
 B580 = b580-san
@@ -19,10 +20,10 @@ $(B580): $(OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 $(O)/%.o: src/%.c Makefile
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(WARN) -MMD -c -o $@ $<
+	$(CC) $(CFLAGS) $(WARN) -MMD -MP -c -o $@ $<
 $(O)/tests/%.o: tests/%.c Makefile
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) $(WARN) -MMD -c -o $@ $<
+	$(CC) $(CFLAGS) $(WARN) -MMD -MP -c -o $@ $<
 $(O)/parts.a: $(filter-out $(O)/main.o,$(OBJ))
 	@rm -f $@
 	ar rcs $@ $^
