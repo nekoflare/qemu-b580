@@ -55,9 +55,9 @@ static u64 aligned(u64 n) { return (n + 63) & ~63ull; }
 enum { EVEN = 65536 };
 static u64 evenly(u64 n) { return (n + EVEN - 1) & ~(u64)(EVEN - 1); }
 /** Copies a part of `middle` to the same place in `far`, and what's beside it. */
-static void take(struct gpu *g, u64 at, u64 bytes) {
+static void take(struct gpu *g, const struct gpu_batch *b, u64 at, u64 bytes) {
   const u64 from = at & ~(u64)(EVEN - 1);
-  if (bytes != 0) gpu_copy(g->d, &g->middle, from, &g->far, from, evenly(at + bytes) - from);
+  if (bytes != 0) gpu_copy(g->d, &b->room->middle, from, &b->room->far, from, evenly(at + bytes) - from);
 }
 /** What the buffers have to have, with where everything is in them, if b isn't NULL. */
 static void sizes(const struct gpu *g, const struct gpu_program *p, struct gpu_batch *b, u32 threads, u64 *near, u64 *far) {
@@ -65,23 +65,24 @@ static void sizes(const struct gpu *g, const struct gpu_program *p, struct gpu_b
   const u32 group = a->group != 0 ? a->group : 1;
   u64 n = 0, f = 0;
   struct gpu_push *const push = b != NULL ? &b->push : NULL;
-  u8 *const near_map = g->near.map, *const far_map = g->far.map;
+  const struct gpu_room none = {0}, *const r = b != NULL ? b->room : &none;
+  u8 *const near_map = r->near.map, *const far_map = r->far.map;
   if (b != NULL) {
-    push->starts = g->near.at + n;
+    push->starts = r->near.at + n;
     b->starts = (struct gpu_start *)(void *)(near_map + n);
   }
   n = aligned(n + threads * sizeof(struct gpu_start));
   for (int i = 0; i < GPU_GIVEN; i++) {
     const struct gpu_given *const v = &a->given[i];
     if (b != NULL) {
-      push->given[i] = v->count != 0 ? g->near.at + n : 0;
+      push->given[i] = v->count != 0 ? r->near.at + n : 0;
       b->given[i] = v->count != 0 ? near_map + n : NULL;
     }
     n += (u64)v->count * GRF_BYTES * (v->per == GPU_THREAD ? threads : v->per == GPU_PLACE ? group : 1);
   }
   // What the CPU gets of all batches, and then what only some want. (Both buffers have the same places.)
   if (b != NULL) {
-    push->hows = g->middle.at + f;
+    push->hows = r->middle.at + f;
     b->hows = (const u32 *)(void *)(far_map + f);
   }
   f = aligned(f + threads * 4ull);
@@ -90,25 +91,25 @@ static void sizes(const struct gpu *g, const struct gpu_program *p, struct gpu_b
   if (b != NULL) b->wanted = far_map + f;
   f += (u64)threads * p->packed * GRF_BYTES;
   if (b != NULL) {
-    push->lefts = g->middle.at + f;
+    push->lefts = r->middle.at + f;
     b->lefts = (const struct gpu_left *)(void *)(far_map + f);
   }
   f = aligned(f + threads * sizeof(struct gpu_left));
   if (b != NULL) {
-    push->registers = g->middle.at + f;
+    push->registers = r->middle.at + f;
     b->registers = far_map + f;
   }
   // (It's written there by shaders: no copy may come over it.)
   f = evenly(f + (u64)threads * p->kept * GRF_BYTES);
   if (b != NULL) {
-    push->slm = g->far.at + f;
+    push->slm = r->far.at + f;
     b->slm = far_map + f;
   }
   if (a->slm != 0) f += (u64)(threads / group) * a->slm;
   *near = n;
   *far = evenly(f);
 }
-static bool room(struct gpu *g, struct gpu_buffer *b, u64 size, enum gpu_home home) {
+static bool larger(struct gpu *g, struct gpu_buffer *b, u64 size, enum gpu_home home) {
   if (b->size >= size) return true;
   u64 n = MIB;
   while (n < size) n *= 2;
@@ -131,7 +132,9 @@ u32 gpu_batch_most(const struct gpu *g, const struct gpu_program *p) {
 bool gpu_batch_new(struct gpu *g, struct gpu_batch *b) {
   u64 near, far;
   sizes(g, b->program, NULL, b->threads, &near, &far);
-  if (!room(g, &g->near, near, GPU_NEAR) || !room(g, &g->far, far, GPU_FAR) || !room(g, &g->middle, far, GPU_NEAR)) {
+  struct gpu_room *const r = b->room = &g->rooms[b->which];
+  b->number = 0;
+  if (!larger(g, &r->near, near, GPU_NEAR) || !larger(g, &r->far, far, GPU_FAR) || !larger(g, &r->middle, far, GPU_NEAR)) {
     gpu_is_lost(g);
     return false;
   }
@@ -211,38 +214,44 @@ static void chain(struct gpu *g, const struct gpu_batch *b, u32 groups) {
       gpu_dispatch(g->d, l->goes_on, &push, sizeof push, groups - push.first < 65535 ? groups - push.first : 65535);
   }
 }
-/** One submission: threads from their start (`begins`), then the links. false: the GPU's lost, or there can't be a table. */
-static bool go(struct gpu *g, struct gpu_batch *b, struct worker *w, u32 groups, bool begins, u64 *ns) {
+/** One submission: threads from their start (`begins`), then the links. Its number is 0 if the GPU's lost, or there can't be a table. */
+static void send(struct gpu *g, struct gpu_batch *b, struct worker *w, bool begins) {
   struct gpu_program *const p = b->program;
   struct gpu_push *const push = &b->push;
-  if (!gpu_table_ready(g->table, w, &w->x->job.space, push)) return false;
+  const u32 group = p->ask.group != 0 ? p->ask.group : p->made.invocations / (p->made.of_thread != 0 ? p->made.of_thread : 1);
+  const u32 groups = (b->threads + group - 1) / group;
+  b->number = 0;
+  if (!gpu_table_ready(g->table, w, &w->x->job.space, push)) return;
   gpu_surfaces_ready(g->surfaces, w, push);
   for (u32 i = 0; i < p->links_n; i++)
     if (p->links[i].wanted && p->links[i].slot < 240) gpu_surface_want_slot(g->surfaces, w, b->shader, p->links[i].slot);
-  bool good = gpu_begin(g->d);
-  if (good) {
-    gpu_together(g->d);
-    for (push->first = 0; begins && push->first < groups; push->first += 65535)
-      gpu_dispatch(g->d, p->pipeline, push, sizeof *push, groups - push->first < 65535 ? groups - push->first : 65535);
-    for (u32 n = 0; n <= p->turns && p->links_n != 0; n++) chain(g, b, groups);
-    const u8 *const map = g->far.map;
-    struct packing k = {push->starts, push->hows, push->lefts, push->registers, g->middle.at + (u64)((const u8 *)b->briefs - map), g->middle.at + (u64)(b->wanted - map),
-                        b->threads, p->kept, p->packed, {p->finals[0].ip, p->finals[1].ip}, {p->finals[0].many, p->finals[1].many}, {{0}}};
-    for (int n = 0; n < 2; n++) memcpy(k.places[n], p->finals[n].places, sizeof k.places[n]);
-    gpu_in_turn(g->d);
-    gpu_together(g->d);
-    gpu_dispatch(g->d, g->pack, &k, sizeof k, (b->threads + 63) / 64);
-    gpu_in_turn(g->d);
-    gpu_together(g->d);
-    take(g, push->hows - g->middle.at, b->threads * 4ull);
-    take(g, k.briefs - g->middle.at, b->threads * sizeof(struct gpu_brief));
-    take(g, k.wanted - g->middle.at, (u64)b->threads * p->packed * GRF_BYTES);
-    gpu_in_turn(g->d);
-    gpu_table_after(g->table);
-    good = gpu_wait(g->d, gpu_submit(g->d), ns);
-  }
-  if (!good) {
-    gpu_is_lost(g);
+  if (!gpu_begin(g->d)) return;
+  gpu_together(g->d);
+  for (push->first = 0; begins && push->first < groups; push->first += 65535)
+    gpu_dispatch(g->d, p->pipeline, push, sizeof *push, groups - push->first < 65535 ? groups - push->first : 65535);
+  for (u32 n = 0; n <= p->turns && p->links_n != 0; n++) chain(g, b, groups);
+  const u8 *const map = b->room->far.map;
+  struct packing k = {push->starts, push->hows, push->lefts, push->registers, b->room->middle.at + (u64)((const u8 *)b->briefs - map), b->room->middle.at + (u64)(b->wanted - map),
+                      b->threads, p->kept, p->packed, {p->finals[0].ip, p->finals[1].ip}, {p->finals[0].many, p->finals[1].many}, {{0}}};
+  for (int n = 0; n < 2; n++) memcpy(k.places[n], p->finals[n].places, sizeof k.places[n]);
+  gpu_in_turn(g->d);
+  gpu_together(g->d);
+  gpu_dispatch(g->d, g->pack, &k, sizeof k, (b->threads + 63) / 64);
+  gpu_in_turn(g->d);
+  gpu_together(g->d);
+  take(g, b, push->hows - b->room->middle.at, b->threads * 4ull);
+  take(g, b, k.briefs - b->room->middle.at, b->threads * sizeof(struct gpu_brief));
+  take(g, b, k.wanted - b->room->middle.at, (u64)b->threads * p->packed * GRF_BYTES);
+  gpu_in_turn(g->d);
+  gpu_table_after(g->table);
+  b->number = gpu_submit(g->d);
+}
+/** It's waited for. false: it's lost, or there was none. */
+static bool landed(struct gpu *g, struct gpu_batch *b, struct worker *w, u64 *ns) {
+  const u64 number = b->number;
+  b->number = 0;
+  if (number == 0 || !gpu_wait(g->d, number, ns)) {
+    if (gpu_device_lost(g->d) != NULL) gpu_is_lost(g);
     return false;
   }
   gpu_table_written(g->table, w->x->job.who);
@@ -266,12 +275,12 @@ static bool get_others(struct gpu *g, const struct gpu_batch *b) {
   u32 last = b->threads - 1;
   while ((b->hows[last] != GPU_STOPPED && b->hows[last] != GPU_WAITS) || final_of(b, last) != NULL) last--;
   const u64 each = p->kept * (u64)GRF_BYTES, many = last + 1 - n;
-  const u64 lefts = b->push.lefts - g->middle.at + n * sizeof(struct gpu_left), registers = b->push.registers - g->middle.at + n * each;
+  const u64 lefts = b->push.lefts - b->room->middle.at + n * sizeof(struct gpu_left), registers = b->push.registers - b->room->middle.at + n * each;
   u64 ns = 0;
   if (gpu_begin(g->d)) {
     gpu_together(g->d);
-    take(g, lefts, many * sizeof(struct gpu_left));
-    take(g, registers, many * each);
+    take(g, b, lefts, many * sizeof(struct gpu_left));
+    take(g, b, registers, many * each);
     if (gpu_wait(g->d, gpu_submit(g->d), &ns)) {
       g->ns += ns;
       return true;
@@ -280,13 +289,16 @@ static bool get_others(struct gpu *g, const struct gpu_batch *b) {
   gpu_is_lost(g);
   return false;
 }
-bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
-  struct gpu_program *const p = b->program;
-  const u32 group = p->ask.group != 0 ? p->ask.group : p->made.invocations / (p->made.of_thread != 0 ? p->made.of_thread : 1);
-  const u32 groups = (b->threads + group - 1) / group;
+/** Nobody has what those that stopped left: they're to be done from their start. */
+static void give_up(struct gpu_batch *b) {
+  u32 *const hows = (u32 *)(uintptr_t)b->hows;
+  for (u32 n = 0; n < b->threads; n++)
+    if (hows[n] != GPU_ENDED) hows[n] = GPU_LOST;
+}
+void gpu_batch_begin(struct gpu *g, struct gpu_batch *b, struct worker *w) {
   struct gpu_push *const push = &b->push;
   push->threads = b->threads;
-  push->budget = p->budget;
+  push->budget = b->program->budget;
   push->surfaces = b->shader->surfaces;
   push->bindless = b->shader->bindless;
   push->binding_table = b->shader->binding_table;
@@ -295,14 +307,20 @@ bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
   push->dynamic = b->shader->dynamic;
   push->samplers = b->shader->samplers;
   memset((void *)(uintptr_t)b->hows, 0, b->threads * 4ull);
-  memset((u8 *)g->middle.map + (push->hows - g->middle.at), 0, b->threads * 4ull);
+  memset((u8 *)b->room->middle.map + (push->hows - b->room->middle.at), 0, b->threads * 4ull);
+  send(g, b, w, true);
+}
+bool gpu_batch_end(struct gpu *g, struct gpu_batch *b, struct worker *w) {
+  struct gpu_program *const p = b->program;
   u64 all = 0;
   u32 *lanes = NULL, begun = b->threads;
   bool begins = true;
   for (u32 round = 0;; round++) {
     u64 ns = 0;
-    if (!go(g, b, w, groups, begins, &ns)) {
+    if (round > 0) send(g, b, w, begins);
+    if (!landed(g, b, w, &ns)) {
       free(lanes);
+      give_up(b);
       return false;
     }
     all += ns;
@@ -333,7 +351,10 @@ bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
   }
   free(lanes);
   if (p->turns > 0 && ++p->turned == TURNS_KEPT) p->turns--, p->turned = 0;
-  if (!get_others(g, b)) return false;
+  if (!get_others(g, b)) {
+    give_up(b);
+    return false;
+  }
   u32 ended = 0, stopped = 0, longs = 0;
   for (u32 n = 0; n < b->threads; n++) {
     const u32 how = b->hows[n];

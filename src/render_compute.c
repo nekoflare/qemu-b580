@@ -290,7 +290,8 @@ static void batches_run(struct worker *w, struct group *g) {
     d->batch_first = n;
     const bool there = gpu_batch_new(d->gpu, &d->batch);
     if (there) batch_fill(d, n, (u32)many);
-    const bool good = there && gpu_batch_run(d->gpu, &d->batch, w);
+    if (there) gpu_batch_begin(d->gpu, &d->batch, w);
+    const bool good = there && gpu_batch_end(d->gpu, &d->batch, w);
     // What's left of them is everybody's.
     u32 left = 0;
     u32 *const larger = realloc(d->rest, many * sizeof *d->rest);

@@ -304,7 +304,8 @@ static void one(struct worker *w, struct trial *t, struct gpu_program *p) {
     b.starts[n] = (struct gpu_start){.lanes = any(3) != 0 ? (u32)((1ull << lanes) - 1) : any(1 << 16) | 1, .number = n};
     memcpy(b.given[0] + (size_t)n * GIVEN * GRF_BYTES, begun[n], sizeof begun[n]);
   }
-  OK(gpu_batch_run(g, &b, w), "the GPU's lost");
+  gpu_batch_begin(g, &b, w);
+  OK(gpu_batch_end(g, &b, w), "the GPU's lost");
   static struct thread by_gpu, by_cpu;
   u32 went = 0;
   for (u32 n = 0; n < THREADS; n++) {

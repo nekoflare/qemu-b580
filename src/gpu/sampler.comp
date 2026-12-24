@@ -35,11 +35,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Wor
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Rows { uint64_t e[512]; };
 struct Region { uint region, unused; uint64_t pages, to, marks; };
 layout(buffer_reference, scalar, buffer_reference_align = 32) readonly buffer Table { Region r[]; };
-/** struct tiling's: what each part of a place comes to in an address. */
-layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Tiling { uint16_t across[1024], down[256], deep[32]; };
-/** struct gpu_surface (gpu_surface.h). */
 struct Surface {
-  uint64_t base, tiling;
+  uint64_t base;
   uint width, height, depth, layers;
   uint first_layer, first_level, levels, bytes;
   uint pitch, layer, type, flags;
@@ -48,6 +45,7 @@ struct Surface {
   float least_level;
   uint samples;
   uint at[15], z[15];
+  uint u[4], v[4], w[2];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Surfaces { Surface s; };
 struct Slot { uint64_t state, surface; };
@@ -93,6 +91,8 @@ const uint STOPPED = 2;
 uint64_t missing;
 uint missing_why;
 
+/** The last page and region that were looked up. */
+uint64_t seen_page, seen_at;
 uint64_t seen_region;
 uint64_t seen_to;
 bool seen_large;
@@ -112,6 +112,7 @@ uint64_t apart(uint64_t to) { return ON_CPU != 0 ? to + (uint(p.registers) & 1) 
 /** Where a guest's address leads; what's there after it that's in the same page. 0: missing. */
 uint64_t where(uint64_t va) {
   va &= 0xfffffffffffful;
+  if (seen_page == (va | 4095)) return seen_at + (va & 4095);
   uint region = uint(va >> 21) + 1;
   if (seen_region != region) {
     uint at = (region * 0x9e3779b1u) >> 12, n = 0;
@@ -128,7 +129,9 @@ uint64_t where(uint64_t va) {
   }
   uint64_t e = seen_large ? seen_to : Rows(apart(seen_to)).e[uint(va >> 12) & 511];
   if ((e & 1) == 0) return missed(va, WHY_PAGE);
-  return apart((e & ~4095ul) + (seen_large ? va & 0x1fffff : va & 4095));
+  seen_page = va | 4095;
+  seen_at = apart((e & ~4095ul) + (seen_large ? va & 0x1ff000 : 0));
+  return seen_at + (va & 4095);
 }
 uvec4 words4(uint64_t va) {
   if ((va & 3) != 0 || (va & 4095) > 4080) {
@@ -241,20 +244,21 @@ uint64_t address(Surfaces s, uint x, uint y, uint z, uint level, uint n) {
   x += at & 0xffff;
   y += at >> 16;
   z += s.s.z[level];
-  if (s.s.tiling == 0) {
+  uint bits = s.s.bits;
+  if (bits == 0) {
     if (s.s.type == TYPE_1D) return s.s.base + (uint64_t(z) * s.s.layer + x) * bytes;
     return s.s.base + (uint64_t(z) * s.s.layer + y) * s.s.pitch + uint64_t(x) * bytes;
   }
-  Tiling t = Tiling(s.s.tiling);
-  uint bits = s.s.bits, u = bits & 31, v = bits >> 5 & 31, r = bits >> 10 & 31, sb = bits >> 15 & 31, all = u + v + r + sb;
-  uint column = x * bytes, within = 0;
-  if (r > 0) {
-    within = uint(t.deep[z & ((1u << r) - 1)]);
-    z >>= r;
-  } else if (sb > 0) within = uint(t.deep[n & ((1u << sb) - 1)]);
+  // (How a place's bits are spread over an address's is worked out, not looked up: that would be three times what the texel is.)
+  uint u = bits & 31, v = bits >> 5 & 31, r = bits >> 10 & 31, sb = bits >> 15 & 31, all = u + v + r + sb;
+  uint column = x * bytes, within = 0, deep = r > 0 ? z : n;
+  if (r > 0) z >>= r;
   uint64_t row = uint64_t(z) * s.s.layer + y;
-  uint64_t tile = (row >> v) * (uint64_t(s.s.pitch) << (all - u)) + (uint64_t(column >> u) << all);
-  return s.s.base + tile + (within | uint(t.across[column & ((1u << u) - 1)]) | uint(t.down[uint(row) & ((1u << v) - 1)]));
+  uint low = uint(row);
+  for (uint i = 0; i < 4; i++) within |= (column << (s.s.u[i] >> 16) & s.s.u[i] & 0xffff) | (low << (s.s.v[i] >> 16) & s.s.v[i] & 0xffff);
+  if (r + sb > 0)
+    for (uint i = 0; i < 2; i++) within |= deep << (s.s.w[i] >> 16) & s.s.w[i] & 0xffff;
+  return s.s.base + (row >> v) * (uint64_t(s.s.pitch) << (all - u)) + (uint64_t(column >> u) << all) + within;
 }
 uvec4 raw_at(uint64_t va, uint bytes) {
   if ((va & 4095) + bytes > 4096) {
@@ -638,6 +642,7 @@ void main() {
   uint thread = gl_WorkGroupID.x + p.first, lane = gl_LocalInvocationIndex;
   missing = 0;
   seen_region = 0;
+  seen_page = 0;
   Lefts lefts = Lefts(p.lefts);
   bool here = thread < p.threads;
   if (here) here = Numbers(p.hows).v[thread] == STOPPED;

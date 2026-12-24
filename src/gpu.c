@@ -276,9 +276,11 @@ void gpu_free(struct gpu *g) {
   gpu_surfaces_free(g->surfaces);
   gpu_samplers_free(g->samplers);
   gpu_pipeline_free(g->d, g->pack);
-  gpu_buffer_free(g->d, &g->near);
-  gpu_buffer_free(g->d, &g->far);
-  gpu_buffer_free(g->d, &g->middle);
+  for (int n = 0; n < 2; n++) {
+    gpu_buffer_free(g->d, &g->rooms[n].near);
+    gpu_buffer_free(g->d, &g->rooms[n].middle);
+    gpu_buffer_free(g->d, &g->rooms[n].far);
+  }
   gpu_device_close(g->d);
   g->c->gpu = NULL;
   free(g);
