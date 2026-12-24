@@ -49,7 +49,7 @@ static bool bus_store(void *arg, u32 at, u32 n, u32 v) {
 static struct side *side(bool jit) {
   struct side *s = aligned_alloc(4096, (sizeof *s + 4095) & ~4095ull);
   memset(s, 0, sizeof *s);
-  s->x = xt_new(&XT_GUC, (struct xt_bus){bus_load, bus_store, s}, jit);
+  s->x = xt_new(&XT_GUC, (struct xt_bus){bus_load, bus_store, s, NULL}, jit);
   xt_map(s->x, AT, BYTES, s->memory, true);
   return s;
 }
@@ -223,7 +223,7 @@ static u32 against_qemu(void) {
   if (how != 0 || got != bytes) return 0;
   for (int jit = 0; jit < 2; jit++) {
     memcpy(mine[jit], m, sizeof m);
-    struct xt *x = xt_new(&XT_GUC, (struct xt_bus){no_load, no_store, NULL}, jit);
+    struct xt *x = xt_new(&XT_GUC, (struct xt_bus){no_load, no_store, NULL, NULL}, jit);
     xt_map(x, ELF, ELF_BYTES, mine[jit], true);
     xt_reset(x, ELF + 0x100);
     // (The system call is an exception, where it stops as it's in one already.)
