@@ -38,14 +38,25 @@ struct gpu_programs {
 // --------------------------------------------------------------- programs
 
 /** One module of a program: from its start, or from behind a message to the sampler. */
+/** Words of SPIR-V in a module at most. (Mesa takes 1 s for each 8 to 9 thousand on an Arc.) */
+enum { WORDS_MOST = 400000 };
 static struct gpu_pipeline *module_of(struct gpu *g, struct gpu_program *p, u32 from, struct gpu_made *m) {
   struct gpu_ask a = p->ask;
   a.from = from;
   *m = (struct gpu_made){0};
   struct gpu_pipeline *made = NULL;
-  if (gpu_translate(&a, m)) {
+  const u64 began = pool_clock();
+  bool good = gpu_translate(&a, m);
+  if (good && m->count > WORDS_MOST) {
+    snprintf(m->why, sizeof m->why, "it's %u words of SPIR-V, which would take a compiler minutes", m->count);
+    good = false;
+  }
+  if (good) {
+    const u64 compiles = pool_clock();
     if ((made = gpu_pipeline_new(g->d, m->words, m->count, m->subgroup, NULL, 0)) == NULL)
       snprintf(m->why, sizeof m->why, "the host's driver doesn't take what was made of it");
+    if (getenv("GPU_SAYS") != NULL)
+      fprintf(stderr, "  %u bytes from %x on: %u words of SPIR-V in %.0f ms, compiled in %.0f\n", a.bytes, from, m->count, (double)(compiles - began) / 1e6, (double)(pool_clock() - compiles) / 1e6);
   }
   free(m->words);
   m->words = NULL;
@@ -136,9 +147,9 @@ static bool scratch_of(struct worker *w, const struct shader *s, struct gpu_scra
   if (!space_read(w->x->c, space, s->surfaces + (s->r0_5 >> 10 << 6), state, sizeof state, NULL, &at) || state[0] >> 29 != TYPE_SCRATCH) return false;
   to->each = (state[3] & 0x3ffff) + 1;
   to->at = (state[8] | (u64)state[9] << 32) & 0xffffffffffffull;
-  // (Two TiB on.)
-  const u64 numbers = (2048ull * GIB / to->each) & ~1023ull;
-  if (to->each < 512 || numbers > ONES / 2 || to->at + 4096ull * GIB >= BIT64(47)) return false;
+  // (Two TiB on, or less if they're small: what's added to a number is still one.)
+  const u64 far = 2048ull * GIB / to->each & ~1023ull, numbers = far < BIT(30) ? far : BIT(30);
+  if (to->each < 64 || to->at + 4096ull * GIB >= BIT64(47)) return false;
   to->numbers = (u32)numbers;
   const u64 there = to->at + numbers * to->each;
   for (u64 n = 0; n <= GPU_SCRATCH_MOST; n += 2 * MIB) {

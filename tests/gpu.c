@@ -50,6 +50,24 @@ static const u32 PROGRAM_LOOP[] = {
     0x00101940, 0x07050220, 0x02100704, 0x00100804, 0x00100027, 0x00004000, 0x00000000, 0xffffffb0, //
     0x00100069, 0x09058220, 0x02100304, 0x00000002, 0x00101940, 0x09050220, 0x02100904, 0x00000214, //
     0x00132131, 0x00000000, 0xfa08090c, 0x0000070c, 0x800c0031, 0x00000004, 0x3020000c, 0x00000000};
+/**
+ * Each lane writes two numbers to its thread's part of scratch memory, i to memory (as nobody asked for that page before, threads stop there
+ * at first, and it's the CPU that has to find the numbers), and then what they add up to: to[i] = i * 2 + (i ^ 0x5555).
+ */
+static const u32 PROGRAM_SCRATCH[] = {
+    0x00100061, 0x03050120, 0x00100104, 0x00000000, 0x80000069, 0x04058220, 0x02000014, 0x00000006, //
+    0x00101940, 0x03050220, 0x02100304, 0x00000404, 0x80000065, 0x05058220, 0x02000054, 0xfffffc00, //
+    0x80001968, 0x10218220, 0x02000504, 0x00000004, 0x00100065, 0x06058220, 0x02100304, 0x0000000f, //
+    0x00101969, 0x06058220, 0x02100604, 0x00000002, 0x00101940, 0x07058220, 0x02100604, 0x00000040, //
+    0x00100069, 0x08058220, 0x02100304, 0x00000001, 0x00100067, 0x09058220, 0x02100304, 0x00005555, //
+    0x80000901, 0x00010000, 0x00000000, 0x00000000, 0x00112031, 0x00020200, 0xfa08060c, 0x0400080c, //
+    0x00112131, 0x00020200, 0xfa08070c, 0x0400090c, 0x00100069, 0x0a058220, 0x02100304, 0x00000002, //
+    0x00101940, 0x0a050220, 0x02100a04, 0x00000214, 0x80000001, 0x00010000, 0x20000000, 0x00000000, //
+    0x00132231, 0x00000000, 0xfa080a0c, 0x0000030c, 0x80000001, 0x00010000, 0x20000000, 0x00000000, //
+    0x00100061, 0x08054220, 0x00000000, 0x00000000, 0x00100061, 0x09054220, 0x00000000, 0x00000000, //
+    0x00132331, 0x080e0200, 0xfa00060c, 0x04000000, 0x00132431, 0x090e0200, 0xfa00070c, 0x04000000, //
+    0x80000001, 0x00010000, 0x30000000, 0x00000000, 0x00100040, 0x0b050220, 0x02100804, 0x00100904, //
+    0x00132531, 0x00000000, 0xfa080a0c, 0x00000b0c, 0x800c0031, 0x00000004, 0x3020000c, 0x00000000};
 
 static int checks, failures;
 #define OK(good, ...)            \
@@ -72,13 +90,18 @@ static bool command(const u32 *words, u32 n) {
   while (r == MORE) r = render_command(c, &job, words, n);
   return r == DONE;
 }
-enum { CODE = 0x100000, FROM = 0x10000000, TO = 0x20000000 };
+enum { CODE = 0x100000, STATES = 0x200000, FROM = 0x10000000, TO = 0x20000000, SCRATCH = 0x50000000 };
+/** The surface that scratch memory is, by its number, and each thread's part of it. */
+enum { SCRATCH_STATE = 2, SCRATCH_EACH = 1024 };
 static void state(void) {
   u32 w[22] = {OP_SBA << 16 | 20};
   put(w, SBA_InstructionBaseAddressModifyEnable, 1);
   put(w, SBA_InstructionBaseAddress, CODE);
+  put(w, SBA_SurfaceStateBaseAddressModifyEnable, 1);
+  put(w, SBA_SurfaceStateBaseAddress, STATES);
   command(w, 22);
   u32 p[4] = {OP_POOL << 16 | 2}, f[6] = {OP_CFE << 16 | 4};
+  put(f, CFE_ScratchSpaceBuffer, SCRATCH_STATE);
   command(p, 4);
   command(f, 6);
 }
@@ -132,7 +155,7 @@ static void close_gpu(void) {
   }
   c->o.gpu = false;
 }
-enum { N = 512 * 1024, KERNELS = 3 };
+enum { N = 512 * 1024, KERNELS = 4 };
 static const struct {
   const char *name;
   const u32 *words;
@@ -142,7 +165,8 @@ static const struct {
   u32 lanes;
 } KERNEL[KERNELS] = {{"add", PROGRAM_ADD, sizeof PROGRAM_ADD, false, N},
                      {"share", PROGRAM_SHARE, sizeof PROGRAM_SHARE, true, N},
-                     {"loop", PROGRAM_LOOP, sizeof PROGRAM_LOOP, false, N / 16}};
+                     {"loop", PROGRAM_LOOP, sizeof PROGRAM_LOOP, false, N / 16},
+                     {"scratch", PROGRAM_SCRATCH, sizeof PROGRAM_SCRATCH, false, N}};
 static u64 root, from_at, to_at;
 static u32 *to_words(void) { return (u32 *)(void *)vram(c, to_at, N * 4, "the test"); }
 static u32 *wanted[KERNELS];
@@ -173,7 +197,7 @@ static void by_the_cpu(void) {
     memcpy(wanted[k], to_words(), N * 4);
   }
   const u32 *const from = (const u32 *)(const void *)vram(c, from_at, 4, "the test");
-  OK(wanted[0][1000] == (from[1000] ^ 1007) && wanted[1][64 * 5 + 3] == 64 * 5 + 60, "the programs don't do what they should");
+  OK(wanted[0][1000] == (from[1000] ^ 1007) && wanted[1][64 * 5 + 3] == 64 * 5 + 60 && wanted[3][1000] == 2000 + (1000 ^ 0x5555), "the programs don't do what they should");
 }
 static void all(const char *what, bool (*translate)(const struct gpu_ask *, struct gpu_made *), u32 kernels, bool stop) {
   struct gpu *const g = open_gpu(translate);
@@ -318,6 +342,24 @@ static void lost(void) {
     OK((gpu_of(c) != NULL) == (k == 0), "lost: it isn't known that it is");
   }
 }
+/** Threads that stop have written to a scratch memory that isn't the guest's: whoever goes on with them needs what's in it. */
+static void scratch(void) {
+  struct gpu *const g = c->gpu;
+  const u64 ended = g->ended;
+  OK(run(3, 1024) && wrong(3, 1024 * 16) == 0, "scratch: it isn't right to begin with");
+  OK(g->ended > ended + 900, "scratch: the GPU left that to the CPU");
+  // (Pages it may write now, and couldn't: it stops there.)
+  for (int turn = 0; turn < 2; turn++) {
+    for (u32 p = 0; p < 16; p++) *entry(root, TO + p * PAGE, false) ^= WRITABLE;
+    tlb_forget(c, ONES, 0, ~0ull);
+    const u64 stopped = g->stopped;
+    memset(to_words(), 0xee, N * 4);
+    const bool good = run(3, 1024);
+    if (turn == 0) OK(!good, "scratch: no fault where nothing may be written");
+    else OK(good && wrong(3, 1024 * 16) == 0, "scratch: %u numbers are wrong of threads that went on here", wrong(3, 1024 * 16));
+    if (getenv("TIMES") != NULL) printf("scratch: %llu threads stopped\n", (unsigned long long)(g->stopped - stopped));
+  }
+}
 /** Without being told to always, whatever it decides. */
 static void rule(void) {
   struct gpu *const g = open_gpu(adds);
@@ -339,7 +381,7 @@ int main(int n, char **args) {
     return 0;
   }
   gpu_device_close(d);
-  c->o.monitor = MONITOR_NONE;
+  if (getenv("LOUD") == NULL) c->o.monitor = MONITOR_NONE;
   c->o.shaders = SHADERS_SOME;
   card_new(c);
   root = take(PAGE, PAGE);
@@ -352,6 +394,13 @@ int main(int n, char **args) {
   // What's read is of large pages, what's written of small ones.
   for (u64 at = 0; at < 4 * MIB; at += 2 * MIB) *entry(root, FROM + at, true) = (from_at + at) | 0x80 | NEAR;
   map(root, TO, to_at, 4 * MIB, NEAR | WRITABLE);
+  map(root, SCRATCH, take(MIB, PAGE), MIB, NEAR | WRITABLE);
+  const u64 states = take(PAGE, PAGE);
+  map(root, STATES, states, PAGE, NEAR);
+  u32 *const own = (u32 *)(void *)vram(c, states + SCRATCH_STATE * 64, 64, "the test");
+  own[0] = (u32)TYPE_SCRATCH << 29;
+  own[3] = SCRATCH_EACH - 1;
+  own[8] = SCRATCH;
   u32 *const from = (u32 *)(void *)vram(c, from_at, 4 * MIB, "the test");
   for (u32 i = 0, x = 1; i < MIB; i++) from[i] = x = x * 1664525 + 1013904223;
   state();
@@ -366,6 +415,7 @@ int main(int n, char **args) {
   rule();
   lost();
   all("translated", gpu_code, KERNELS, false);
+  scratch();
   close_gpu();
   printf("gpu: %d checks, %d failed\n", checks, failures);
   return failures == 0 ? 0 : 1;
