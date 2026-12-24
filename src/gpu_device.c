@@ -417,6 +417,7 @@ void gpu_device_close(struct gpu_device *d) {
 const char *gpu_device_name(const struct gpu_device *d) { return d->name; }
 const struct gpu_can *gpu_device_can(const struct gpu_device *d) { return &d->can; }
 const char *gpu_device_lost(const struct gpu_device *d) { return d->lost; }
+void gpu_device_lose(struct gpu_device *d, const char *why) { d->lost = why; }
 u32 gpu_device_mistakes(const struct gpu_device *d) { return d->mistakes; }
 bool gpu_device_is_cpu(const struct gpu_device *d) { return d->cpu; }
 
@@ -594,6 +595,7 @@ void gpu_device_close(struct gpu_device *d) {}
 const char *gpu_device_name(const struct gpu_device *d) { return ""; }
 const struct gpu_can *gpu_device_can(const struct gpu_device *d) { return NULL; }
 const char *gpu_device_lost(const struct gpu_device *d) { return "there's none"; }
+void gpu_device_lose(struct gpu_device *d, const char *why) {}
 u32 gpu_device_mistakes(const struct gpu_device *d) { return 0; }
 bool gpu_device_is_cpu(const struct gpu_device *d) { return false; }
 bool gpu_buffer_new(struct gpu_device *d, struct gpu_buffer *b, u64 size, enum gpu_home home) { return false; }

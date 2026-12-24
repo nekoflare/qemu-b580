@@ -335,7 +335,12 @@ static bool flush_batch(struct worker *w, struct draw *d) {
     stream_out(w, d);
     d->batch.ready = 0;
     if (!on(packet(d->state, OP_SO), SO_RenderingDisable))
-      for (u32 i = 0; i < d->batch.n; i++) raster_set_up(d, i);
+      for (u32 i = 0; i < d->batch.n; i++) {
+        raster_set_up(d, i);
+        if (d->batch.ready <= READY - EDGES) continue;
+        raster_draw(w, d);
+        d->batch.ready = 0;
+      }
     if (d->batch.ready > 0) raster_draw(w, d);
   }
   d->batch.n = d->batch.vertices = 0;
@@ -545,7 +550,7 @@ static struct draw *draw_new(void) {
   d->vs.push = malloc(PUSH_MOST);
   d->ps[0].push = malloc(PUSH_MOST);
   d->ps[1].push = malloc(PUSH_MOST);
-  d->batch.setup = malloc(PRIMS * sizeof *d->batch.setup);
+  d->batch.setup = malloc(READY * sizeof *d->batch.setup);
   if (d->urb == NULL || d->batch.setup == NULL) bug("no memory for a draw");
   return d;
 }
@@ -571,6 +576,7 @@ void draw_run(struct worker *w, void *arg) {
   struct draw *d = kept;
   d->x = x;
   d->state = &x->state;
+  d->fast = fast_there() && !pool_slowly(x->pool);
   d->passed = d->shaded = 0;
   d->batch.n = d->batch.vertices = 0;
   memset(d->batch.table, 0, sizeof d->batch.table);

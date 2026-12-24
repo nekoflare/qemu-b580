@@ -35,6 +35,7 @@ struct pool {
   u64 all_serial;
   int all_left;
   _Atomic bool still, off;
+  bool slowly;
   /** The first fault. */
   bool faulted, writing;
   u64 fault;
@@ -60,6 +61,11 @@ static void prepare(struct worker *w) {
   reach_new(&w->reach, w->pool->c, &w->x->job);
   surfaces_forget(w);
 }
+static void finish(struct worker *w) {
+  w->pool->c->threads += w->count.threads;
+  w->pool->c->instructions += w->count.instructions;
+  w->count.threads = w->count.instructions = 0;
+}
 static void *first(void *arg) {
   struct worker *w = arg;
   struct pool *p = w->pool;
@@ -70,6 +76,7 @@ static void *first(void *arg) {
     pthread_mutex_unlock(&p->lock);
     prepare(w);
     p->f(w, p->arg);
+    finish(w);
     pthread_mutex_lock(&p->lock);
     p->busy = false;
   }
@@ -87,6 +94,7 @@ static void *other(void *arg) {
     pthread_mutex_unlock(&p->lock);
     prepare(w);
     f(w, p->all_arg);
+    finish(w);
     pthread_mutex_lock(&p->lock);
     p->all_left--;
     pthread_cond_broadcast(&p->go);
@@ -107,6 +115,8 @@ struct pool *pool_new(struct card *c) {
   const char *said = getenv("B580_THREADS");
   long n = said != NULL ? atol(said) : sysconf(_SC_NPROCESSORS_ONLN) / 3;
   p->n = n < 1 ? 1 : n > WORKERS ? WORKERS : (int)n;
+  const char *how = getenv("B580_DRAW");
+  p->slowly = how != NULL && strcmp(how, "slow") == 0;
   p->still = true;
   p->running = p->n;
   // (Signals are the main loop's.)
@@ -130,6 +140,7 @@ struct pool *pool_new(struct card *c) {
   return p;
 }
 int pool_workers(const struct pool *p) { return p->n; }
+bool pool_slowly(const struct pool *p) { return p->slowly; }
 bool pool_busy(struct pool *p) { return p->busy; }
 
 enum result pool_more(struct pool *p) {

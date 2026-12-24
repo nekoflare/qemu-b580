@@ -1,0 +1,239 @@
+// The host's GPU for the card's shaders (--gpu): which programs it has. They're
+// translated and compiled on a thread of their own, as that takes the driver
+// tens of milliseconds, and until a program is there the CPU does its threads.
+// What can't be translated is the CPU's for good.
+#define _GNU_SOURCE
+#include "gpu_run.h"
+#include "gpu_text.h"
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+enum {
+  BUCKETS = 256,
+  /** As many programs as there are at most: then no new ones are made. */
+  PROGRAMS_MOST = 4096,
+  BUDGET_FIRST = 256,
+};
+bool (*gpu_translate)(const struct gpu_ask *a, struct gpu_made *m) = gpu_code;
+
+struct gpu_programs {
+  struct gpu_texts *texts;
+  struct gpu_program *buckets[BUCKETS];
+  u32 many;
+  /** Those that are to be made, in order. */
+  pthread_mutex_t lock;
+  pthread_cond_t changed;
+  pthread_t maker;
+  bool made, ends;
+  struct gpu_program *line[64];
+  u32 first, waiting;
+};
+
+// --------------------------------------------------------------- programs
+
+static void make(struct gpu *g, struct gpu_program *p) {
+  struct gpu_made *const m = &p->made;
+  bool good = gpu_translate(&p->ask, m);
+  if (good) {
+    p->pipeline = gpu_pipeline_new(g->d, m->words, m->count, m->subgroup);
+    if (p->pipeline == NULL) {
+      good = false;
+      snprintf(m->why, sizeof m->why, "the host's driver doesn't take what was made of it");
+    }
+  }
+  if (getenv("GPU_SAYS") != NULL)
+    fprintf(stderr, "a program of %u bytes for the GPU: %s\n", p->ask.bytes, good ? "made" : m->why);
+  free(m->words);
+  m->words = NULL;
+  p->kept = 0;
+  for (int i = 0; i < 4; i++) p->kept += (u32)__builtin_popcountll(m->kept[i]);
+  atomic_store(&p->state, good ? GPU_READY : GPU_NEVER);
+}
+static void *maker(void *arg) {
+  struct gpu *const g = arg;
+  struct gpu_programs *const a = g->programs;
+  // (It may take as long as it likes.)
+  setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+  pthread_mutex_lock(&a->lock);
+  for (;;) {
+    while (a->waiting == 0 && !a->ends) pthread_cond_wait(&a->changed, &a->lock);
+    if (a->ends) break;
+    struct gpu_program *const p = a->line[a->first];
+    pthread_mutex_unlock(&a->lock);
+    make(g, p);
+    pthread_mutex_lock(&a->lock);
+    a->first = (a->first + 1) % COUNT(a->line);
+    a->waiting--;
+    pthread_cond_broadcast(&a->changed);
+  }
+  pthread_mutex_unlock(&a->lock);
+  return NULL;
+}
+static bool same_ask(const struct gpu_ask *a, const struct gpu_ask *b) {
+  return a->bytes == b->bytes && a->grfs == b->grfs && a->lanes == b->lanes && a->cr0 == b->cr0 && a->group == b->group && a->slm == b->slm &&
+         a->barriers == b->barriers && memcmp(a->given, b->given, sizeof a->given) == 0 && memcmp(a->code, b->code, a->bytes) == 0;
+}
+struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct shader *s, struct gpu_ask *a) {
+  struct gpu_programs *const all = g->programs;
+  const struct gpu_text *const k = gpu_text_at(g->programs->texts, g->c, &w->x->job.space, s->instructions);
+  if (k == NULL || (k->scratch && s->r0_5 != 0)) return NULL;
+  a->code = k->bytes;
+  a->bytes = k->n;
+  a->can = gpu_device_can(g->d);
+  u32 hash = 2166136261u ^ a->lanes ^ a->cr0 << 8 ^ a->group << 16 ^ a->slm;
+  for (u32 i = 0; i + 4 <= k->n; i += 4) {
+    u32 word;
+    memcpy(&word, k->bytes + i, 4);
+    hash = (hash ^ word) * 16777619u;
+  }
+  struct gpu_program **const bucket = &all->buckets[(hash ^ hash >> 16) % BUCKETS];
+  struct gpu_program *p = *bucket;
+  while (p != NULL && !same_ask(&p->ask, a)) p = p->more;
+  if (p == NULL) {
+    if (all->many == PROGRAMS_MOST) return NULL;
+    pthread_mutex_lock(&all->lock);
+    const bool room = all->waiting < COUNT(all->line);
+    pthread_mutex_unlock(&all->lock);
+    if (!room) return NULL;
+    p = calloc(1, sizeof *p);
+    if (p == NULL || (p->code = malloc(k->n + 16)) == NULL) {
+      free(p);
+      return NULL;
+    }
+    memcpy(p->code, k->bytes, k->n + 16);
+    p->ask = *a;
+    p->ask.code = p->code;
+    p->atomics = k->atomics;
+    p->budget = BUDGET_FIRST;
+    p->more = *bucket;
+    *bucket = p;
+    all->many++;
+    pthread_mutex_lock(&all->lock);
+    all->line[(all->first + all->waiting++) % COUNT(all->line)] = p;
+    pthread_cond_broadcast(&all->changed);
+    pthread_mutex_unlock(&all->lock);
+  }
+  if (g->always && atomic_load(&p->state) == GPU_BEING_MADE) {
+    pthread_mutex_lock(&all->lock);
+    while (atomic_load(&p->state) == GPU_BEING_MADE) pthread_cond_wait(&all->changed, &all->lock);
+    pthread_mutex_unlock(&all->lock);
+  }
+  return atomic_load(&p->state) == GPU_READY ? p : NULL;
+}
+
+// -------------------------------------------------------- is it worth it?
+
+/** What a batch costs whatever's in it, in ns: a round trip, and filling in. And batches whose times say nothing yet, as pages come one by one. */
+enum { TRIP = 150000, WARMING = 4, REST_LEAST = 16, REST_MOST = 4096 };
+bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 workers) {
+  if (g->always) return true;
+  if (p->rests > 0) {
+    p->rests--;
+    return false;
+  }
+  const float cpu = atomic_load(&p->cpu);
+  return cpu == 0 || (double)threads * (double)cpu / workers > TRIP;
+}
+bool gpu_program_was(struct gpu *g, struct gpu_program *p, u32 threads, u64 ns) {
+  const float now = (float)ns / (float)threads, cpu = atomic_load(&p->cpu);
+  if (++p->batches <= WARMING) return true;
+  p->whole = p->whole == 0 ? now : p->whole + (now - p->whole) / 4;
+  if (g->always || cpu == 0 || p->whole < cpu) {
+    p->resting = 0;
+    return true;
+  }
+  // Worker 0 gets more done by itself. That may change (others' threads take other ways), so it's tried again some time.
+  p->resting = p->resting == 0 ? REST_LEAST : p->resting < REST_MOST ? p->resting * 2 : REST_MOST;
+  p->rests = p->resting;
+  p->batches = 0;
+  p->whole = 0;
+  return false;
+}
+
+// -------------------------------------------------------------------- it
+
+struct gpu *gpu_of(struct card *c) {
+  if (!c->o.gpu || c->gpu_none) return NULL;
+  if (c->gpu != NULL) {
+    if (gpu_device_lost(c->gpu->d) == NULL) return c->gpu;
+    gpu_is_lost(c->gpu);
+    return NULL;
+  }
+  struct gpu *const g = calloc(1, sizeof *g);
+  char why[200] = "there's no memory";
+  c->gpu_none = true;
+  if (g == NULL || (g->d = gpu_device_open(c->o.gpu_name, why, sizeof why)) == NULL) {
+    fprintf(stderr, "b580: --gpu: %s: shaders run on the CPU\n", why);
+    free(g);
+    return NULL;
+  }
+  g->c = c;
+  g->table = gpu_table_new(c, g->d);
+  g->programs = calloc(1, sizeof *g->programs);
+  g->surfaces = gpu_surfaces_new(g->d);
+  if (g->table == NULL || g->surfaces == NULL || g->programs == NULL || (g->programs->texts = gpu_texts_new()) == NULL) bug("no memory");
+  const char *const rule = getenv("GPU_RULE");
+  g->always = rule != NULL && strcmp(rule, "always") == 0;
+  pthread_mutex_init(&g->programs->lock, NULL);
+  pthread_cond_init(&g->programs->changed, NULL);
+  sigset_t none, was;
+  sigfillset(&none);
+  pthread_sigmask(SIG_SETMASK, &none, &was);
+  g->programs->made = pthread_create(&g->programs->maker, NULL, maker, g) == 0;
+  pthread_sigmask(SIG_SETMASK, &was, NULL);
+  if (!g->programs->made) bug("no thread to compile with");
+  fprintf(stderr, "b580: shaders run on the %s, too\n", gpu_device_name(g->d));
+  c->gpu_none = false;
+  return c->gpu = g;
+}
+void gpu_look(struct card *c) {
+  if (c->gpu != NULL) gpu_table_epoch(c->gpu->table);
+}
+void gpu_is_lost(struct gpu *g) {
+  if (g->c->gpu_none) return;
+  // (What it has isn't given back: nobody knows what it's still at.)
+  g->c->gpu_none = true;
+  fprintf(stderr, "b580: %s is lost (%s): shaders run on the CPU from now on\n", gpu_device_name(g->d),
+          gpu_device_lost(g->d) != NULL ? gpu_device_lost(g->d) : "it has no memory left");
+}
+void gpu_free(struct gpu *g) {
+  if (g == NULL) return;
+  struct gpu_programs *const a = g->programs;
+  pthread_mutex_lock(&a->lock);
+  a->ends = true;
+  pthread_cond_broadcast(&a->changed);
+  pthread_mutex_unlock(&a->lock);
+  pthread_join(a->maker, NULL);
+  for (u32 i = 0; i < BUCKETS; i++)
+    for (struct gpu_program *p = a->buckets[i], *more; p != NULL; p = more) {
+      more = p->more;
+      gpu_pipeline_free(g->d, p->pipeline);
+      free(p->code);
+      free(p);
+    }
+  gpu_texts_free(a->texts);
+  free(a);
+  gpu_table_free(g->table);
+  gpu_surfaces_free(g->surfaces);
+  gpu_buffer_free(g->d, &g->near);
+  gpu_buffer_free(g->d, &g->far);
+  gpu_device_close(g->d);
+  g->c->gpu = NULL;
+  free(g);
+}
+void gpu_summary(struct card *c) {
+  const struct gpu *const g = c->gpu;
+  if (g == NULL || g->dispatches == 0) return;
+  fprintf(stderr, "the %s was at %llu dispatches for %.1f ms: %llu threads of shaders ended there, %llu the CPU ended, %llu it did all of; %.1f MiB were copied to it\n",
+          gpu_device_name(g->d), (unsigned long long)g->dispatches, (double)g->ns / 1e6, (unsigned long long)g->ended,
+          (unsigned long long)g->stopped, (unsigned long long)g->lost, (double)gpu_table_copied(g->table) / (double)MIB);
+  if (g->shading != 0)
+    fprintf(stderr, "pixels' threads were gathered in %.1f ms, shaded in %.1f, finished in %.1f\n", (double)g->gathering / 1e6, (double)g->shading / 1e6,
+            (double)g->finishing / 1e6);
+}

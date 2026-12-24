@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// What the first program of tests/gpu.c does. A page that isn't there is asked for before anything is written.
+void main() {
+  uint t = thread();
+  if (t >= p.threads) return;
+  uint lanes = Starts(p.starts).s[t].lanes;
+  if (lanes == 0) return;
+  uint64_t from[16], to[16];
+  for (uint n = 0; n < 16; n++) {
+    uint x = given(t, 1, n / 2) >> (n % 2 * 16) & 0xffff, index = x + (given(t, 0, 1) << 6);
+    uint a = index * 4 + given(t, 2, 0), b = index * 4 + given(t, 2, 1);
+    from[n] = where(a, false);
+    to[n] = where(b, true);
+    if ((lanes >> n & 1) != 0 && (from[n] == 0 || to[n] == 0)) {
+      Lefts(p.lefts).l[t].why = 1;
+      Lefts(p.lefts).l[t].address = from[n] == 0 ? a : b;
+      Lefts(p.lefts).l[t].more = from[n] == 0 ? 0 : 1;
+      Words(p.hows).w[t] = AGAIN;
+      return;
+    }
+  }
+  for (uint n = 0; n < 16; n++) {
+    if ((lanes >> n & 1) == 0) continue;
+    uint x = given(t, 1, n / 2) >> (n % 2 * 16) & 0xffff, index = x + (given(t, 0, 1) << 6);
+    Words(to[n]).w[0] = Words(from[n]).w[0] ^ (index + 7);
+  }
+  Words(p.hows).w[t] = ENDED;
+}

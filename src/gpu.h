@@ -47,7 +47,7 @@ struct gpu_start {
 };
 _Static_assert(sizeof(struct gpu_start) == 16, "SPIR-V counts on it");
 
-/** The push constants: a Block with these offsets (the numbers are bytes). All addresses are the GPU's own, but for the last five. */
+/** The push constants: a Block with these offsets (the numbers are bytes). Addresses are the GPU's own, but where it's said that they're the guest's. */
 struct gpu_push {
   /** 0: the table of pages (below), and 8: how many regions it has, less one: that's all ones in binary. */
   u64 table;
@@ -73,8 +73,13 @@ struct gpu_push {
   /** 96, 104, 112, 120, 128: the guest's addresses: Surface State Base Address, the bindless one, the binding table, General State Base
    *  Address, and the program's first instruction. */
   u64 surfaces, bindless, binding_table, general, instructions;
+  /** 136, 144: the guest's, too: Dynamic State Base Address, and the first of the shader's samplers' states. */
+  u64 dynamic, samplers;
+  /** 152: surfaces' states that the sampler's functions (src/gpu/library.comp) have made ready for them, and 160: their number, less one. */
+  u64 slots;
+  u32 slots_n, unused;
 };
-_Static_assert(sizeof(struct gpu_push) == 136 && offsetof(struct gpu_push, starts) == 24 && offsetof(struct gpu_push, instructions) == 128, "SPIR-V counts on it");
+_Static_assert(sizeof(struct gpu_push) == 168 && offsetof(struct gpu_push, starts) == 24 && offsetof(struct gpu_push, instructions) == 128, "SPIR-V counts on it");
 
 // --------------------------------------------------------------- memory
 
@@ -128,6 +133,9 @@ enum gpu_how {
   GPU_STOPPED,
   /** The same, and it's a sync.bar that it waits at for the others, who haven't all sent their message to the gateway. */
   GPU_WAITS,
+  /** As GPU_LOST, for want of a page: `why`, `address` and `more` of `lefts` say of which, and it's done again on the GPU, with that page. (Of a
+   *  group either all threads are GPU_LOST or GPU_AGAIN, or none is.) A program that writes nothing before its end can always do this. */
+  GPU_AGAIN,
 };
 /** Why it stopped, for who counts that, and to tell the runtime of pages it should have had. */
 enum gpu_why {
@@ -139,6 +147,8 @@ enum gpu_why {
   GPU_LONG,
   /** Something the CPU would say a word about, or that's rare: an address beyond SLM's end, one that isn't aligned, more than two pages. */
   GPU_ODD,
+  /** A surface's state that isn't among those made ready: where it is, in `address`. */
+  GPU_SURFACE,
 };
 struct gpu_left {
   /** Bytes from the program's first instruction, as struct thread's ip. */
@@ -204,6 +214,16 @@ struct gpu_ask {
   u32 group, slm;
   bool barriers;
   struct gpu_given given[GPU_GIVEN];
+  /**
+   * Where its threads begin, in bytes. 0: at the start, with the registers that are given. Else they go on: those whose `hows` is GPU_STOPPED
+   * and whose `lefts` has this for its ip, and no others, with registers, flags, a0 and lanes' places as they were left there. (Lanes whose
+   * `at` is ip run.) It may be any instruction that a thread can stop at, and the one after such an instruction: what stops a program for the
+   * sampler, a pipeline of the runtime's own does for all threads at once, and then they go on. So a program becomes several modules, each
+   * from one such place to the next, which is also quicker to compile than all of the sampler's work within one.
+   *
+   * A thread that can't even begin leaves everything as it was, but for `why`, `address` and `more`.
+   */
+  u32 from;
   const struct gpu_can *can;
 };
 struct gpu_made {
@@ -214,7 +234,8 @@ struct gpu_made {
   u32 invocations, of_thread;
   /** The size of subgroups it wants, or 0. */
   u32 subgroup;
-  /** Registers that come back of a thread that stopped: a bit each. */
+  /** Registers that come back of a thread that stopped: a bit each. The same for all `from` of a program: whatever may be wanted at any place
+   *  a thread can stop at or go on from. */
   u64 kept[4];
   /** What the code needs that `can` may lack is its own to look at; what it can't do at all is said here, for the log. */
   char why[160];
@@ -225,3 +246,5 @@ struct gpu_made {
  * it's given, and says nothing. The code isn't to be trusted.
  */
 bool gpu_code(const struct gpu_ask *a, struct gpu_made *m);
+/** What the runtime calls: gpu_code(), or what a test has instead. */
+extern bool (*gpu_translate)(const struct gpu_ask *a, struct gpu_made *m);

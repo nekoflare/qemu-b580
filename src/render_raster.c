@@ -377,7 +377,7 @@ void raster_set_up(struct draw *d, u32 which) {
       depth_offset(d, p, on(d->raster, fill == 1 ? RAS_GlobalDepthOffsetEnableWireframe : RAS_GlobalDepthOffsetEnablePoint), place, 3);
       const struct prim whole_one = *p;
       attributes(d, v, corners, provoking, p, false, p->setup);
-      for (u32 i = 0; i < n && d->batch.ready < PRIMS; i++) {
+      for (u32 i = 0; i < n; i++) {
         struct prim *q = &d->batch.prims[d->batch.ready];
         *q = whole_one;
         q->setup = d->batch.setup[d->batch.ready];
@@ -472,18 +472,39 @@ static void tile_of(struct worker *w, struct draw *d, const struct prim *p, i32 
     }
   if (n > 0) pixel_shade(w, d, p, squares, n);
 }
+/** The same at once, if it can be. */
+static void tile_at_once(struct worker *w, struct draw *d, const struct prim *p, i32 tx, i32 ty) {
+  struct square squares[TILE / 2 * TILE / 2];
+  const i32 n = fast_cover(d, p, tx, ty, squares);
+  if (n < 0) tile_of(w, d, p, tx, ty);
+  else if (n > 0) pixel_shade_all(w, d, p, squares, (u32)n);
+}
+void raster_count(struct worker *w, struct draw *d) {
+  if (w->count.passed != 0) atomic_fetch_add(&d->passed, w->count.passed);
+  if (w->count.shaded != 0) atomic_fetch_add(&d->shaded, w->count.shaded);
+  w->count.passed = w->count.shaded = 0;
+}
+u32 raster_tile(struct worker *w, struct draw *d, u32 n, u32 from) {
+  const u32 across = (u32)(d->tiles[2] - d->tiles[0]);
+  const i32 x = (d->tiles[0] + (i32)(n % across)) * TILE, y = (d->tiles[1] + (i32)(n / across)) * TILE;
+  for (u32 i = from; i < d->batch.ready; i++) {
+    const struct prim *p = &d->batch.prims[i];
+    if (p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) {
+      if (d->gathers != NULL && !pixels_room(w, d)) return i;
+      (d->fast ? tile_at_once : tile_of)(w, d, p, x, y);
+    }
+    if (w->reach.faulted) break;
+  }
+  return d->batch.ready;
+}
 static void tiles(struct worker *w, void *arg) {
   struct draw *d = arg;
-  const u32 across = (u32)(d->tiles[2] - d->tiles[0]), all = across * (u32)(d->tiles[3] - d->tiles[1]);
+  const u32 all = (u32)(d->tiles[2] - d->tiles[0]) * (u32)(d->tiles[3] - d->tiles[1]);
   for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < all;) {
-    if (!pool_goes_on(w)) return;
-    const i32 x = (d->tiles[0] + (i32)(n % across)) * TILE, y = (d->tiles[1] + (i32)(n / across)) * TILE;
-    for (u32 i = 0; i < d->batch.ready; i++) {
-      const struct prim *p = &d->batch.prims[i];
-      if (p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) tile_of(w, d, p, x, y);
-      if (w->reach.faulted) break;
-    }
+    if (!pool_goes_on(w)) break;
+    raster_tile(w, d, n, 0);
   }
+  raster_count(w, d);
   pool_goes_on(w);
 }
 void raster_draw(struct worker *w, struct draw *d) {
@@ -504,5 +525,9 @@ void raster_draw(struct worker *w, struct draw *d) {
   atomic_store(&d->next, 0);
   // (For a few pixels it isn't worth it to wake the others.)
   if (area <= 256) tiles(w, d);
-  else pool_all(w, tiles, d);
+  else if (!pixels_draw(w, d, area)) {
+    const u64 shaded = atomic_load(&d->shaded), began = now_ns(d->x->c);
+    pool_all(w, tiles, d);
+    pixels_was(w, atomic_load(&d->shaded) - shaded, now_ns(d->x->c) - began);
+  }
 }

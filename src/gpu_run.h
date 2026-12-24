@@ -1,0 +1,93 @@
+// Threads of a shader on the host's GPU, for the renderer: gpu.c (programs)
+// and gpu_batch.c (many threads at once). By worker 0 alone, while the main
+// loop waits, but for what says else.
+#pragma once
+#include "gpu.h"
+#include "gpu_device.h"
+#include "gpu_surface.h"
+#include "gpu_table.h"
+#include "render.h"
+
+// -------------------------------------------------------------------- gpu.c
+
+struct gpu {
+  struct card *c;
+  struct gpu_device *d;
+  struct gpu_table *table;
+  struct gpu_surfaces *surfaces;
+  /** For tests: programs are waited for, and nothing's left to the CPU because that may be faster. */
+  bool always;
+  struct gpu_programs *programs;
+  /** gpu_batch.c's. */
+  struct gpu_buffer near, far;
+  /** What it did: dispatches, threads that came to their end, that the CPU finished, or began anew; and the time it took, in ns. */
+  u64 dispatches, ended, stopped, lost, ns;
+  /** Of pixels: what the CPU's workers took to gather threads, all of the GPU's part as worker 0 saw it, and to finish them. */
+  u64 gathering, shading, finishing;
+};
+/** The card's, opened when it's first asked for. NULL: nobody wants one (--gpu), there's none, or it's lost: that's said once. */
+struct gpu *gpu_of(struct card *c);
+void gpu_free(struct gpu *g);
+/** For whoever finds that it was lost. */
+void gpu_is_lost(struct gpu *g);
+
+/** A program as the GPU has it. */
+struct gpu_program {
+  struct gpu_program *more;
+  /** Being made; there; or it can't be. Written by whoever makes it. */
+  _Atomic enum { GPU_BEING_MADE, GPU_READY, GPU_NEVER } state;
+  struct gpu_ask ask;
+  u8 *code;
+  struct gpu_pipeline *pipeline;
+  /** What came of the translator, but for the words. */
+  struct gpu_made made;
+  u32 kept;
+  /** It changes memory by atomics, which the CPU's and the GPU's don't agree on: only one of the two may be at it at a time. */
+  bool atomics;
+  /** Backward jumps a thread may do before it has to stop. */
+  u32 budget;
+  /** Threads of its last dispatch. */
+  u32 last;
+  /** How long a thread takes, in ns: of the GPU's time alone, all in all (of worker 0's), and of one worker of the CPU's. 0: not known. */
+  float gpu, whole;
+  _Atomic float cpu;
+  /** Batches so far; and as the CPU was faster, how often it's still left to that before it's tried again, and how often the next time. */
+  u32 batches, rests, resting;
+  /** Some of its threads are to be looked at closely, so they're the CPU's (--shaders some). Threads it had so far. */
+  bool watches;
+  u64 begun;
+};
+/** The program that a shader is, if it's translated: what a.code and a.can are is filled in here. NULL: it's not there (yet, or ever). */
+struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct shader *s, struct gpu_ask *a);
+/** Whether it's worth it to have so many threads done there, beside so many of the CPU's: by how long both took so far. */
+bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 workers);
+/** So many were done there, and took so long, all in all; whether to go on so. */
+bool gpu_program_was(struct gpu *g, struct gpu_program *p, u32 threads, u64 ns);
+
+// -------------------------------------------------------------- gpu_batch.c
+
+/**
+ * Threads of one program that begin together. gpu_batch_new() says where to write what each begins with, which is only written, in order
+ * (it's the GPU's memory); gpu_batch_run() has them done, and says how each ended.
+ */
+struct gpu_batch {
+  struct gpu_program *program;
+  const struct shader *shader;
+  /** How many: whole groups, if they're in groups. */
+  u32 threads;
+  /** The rest is gpu_batch.c's to fill in. */
+  struct gpu_start *starts;
+  u8 *given[GPU_GIVEN];
+  const u32 *hows;
+  const struct gpu_left *lefts;
+  const u8 *registers, *slm;
+  struct gpu_push push;
+};
+/** How many threads fit into a batch at most. */
+u32 gpu_batch_most(const struct gpu *g, const struct gpu_program *p);
+bool gpu_batch_new(struct gpu *g, struct gpu_batch *b);
+/** false: the GPU's lost, or can't do it now. All that isn't GPU_ENDED or stopped is to be done from its start then, as always. */
+bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w);
+/** Makes a thread, which thread_begin() has made one of the shader's, what the GPU left of the n-th: for GPU_STOPPED and GPU_WAITS. Any worker may
+ *  do so. Its lanes are to be set. */
+void gpu_batch_thread(const struct gpu_batch *b, u32 n, struct thread *t);

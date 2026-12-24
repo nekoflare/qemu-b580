@@ -484,6 +484,8 @@ static u32 words[IMAGE];
 static u8 state[3 * PAGE];
 
 bool image_tail(struct card *c, struct engine_state *e) {
+  // (What's submitted sees what was written before.)
+  gpu_look(c);
   u32 tail;
   if (!ggtt_read(c, e->lrca + PAGE + TAIL * 4, &tail, 4, e->info->name)) return false;
   if (tail % 8 != 0)

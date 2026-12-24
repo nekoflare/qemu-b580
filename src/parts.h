@@ -210,6 +210,8 @@ struct thread {
   // The rest is eu.c's: where each lane goes on, those that left a loop whose end hasn't come yet, and whether it's looked at closely.
   u32 at[LANES], left;
   bool close;
+  /** It's to be looked at closely (--shaders some), whichever of its shader's it is: whoever runs others elsewhere says that of one in so many. */
+  bool watched;
 };
 enum ran {
   /** Its last message was sent. */
@@ -224,6 +226,11 @@ enum ran {
 void eu_new(struct card *c);
 /** It's at its start, and nobody wrote to its registers. What's filled in, before that or after, stays. */
 void eu_begin(struct thread *t);
+/** It was run elsewhere up to t->ip: what's filled in, registers and `at` too, is as it was left there; f0 to f3 and a0
+ *  are told here. It isn't looked at closely. */
+void eu_resume(struct thread *t, const u32 flags[4], const u32 address[8]);
+/** One in so many of a shader's threads that are looked at closely; and how many at first are. */
+enum { EU_WATCHED_EACH = 256, EU_WATCHED_FIRST = 64 };
 /** Puts n bytes where register `grf` begins, `at` bytes on. */
 void eu_give(struct thread *t, u32 grf, u32 at, const void *from, u32 n);
 /**
@@ -235,6 +242,13 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most);
 void eu_look(struct card *c);
 /** A command invalidated the instruction cache. What was changed without that is said. */
 void eu_invalidate(struct card *c);
+
+// -------------------------------------------------------------------- gpu.c
+
+/** Memory may have changed for shaders to see it (a flush, a new batch, something that was waited for): the host's GPU has copies of some. */
+void gpu_look(struct card *c);
+/** Says what it did, if there's one. */
+void gpu_summary(struct card *c);
 
 // ------------------------------------------------------ display.c, window.c
 

@@ -1,0 +1,21 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+// Any program: each thread stops before its first instruction, and leaves the registers it was given.
+void main() {
+  uint t = thread();
+  if (t >= p.threads) return;
+  uint lanes = Starts(p.starts).s[t].lanes;
+  if (lanes == 0) return;
+  Lefts l = Lefts(p.lefts);
+  l.l[t].ip = 0;
+  l.l[t].why = 0;
+  l.l[t].ran = 0;
+  l.l[t].left = 0;
+  l.l[t].barriers = 0;
+  for (uint n = 0; n < 32; n++) l.l[t].at[n] = 0;
+  uint kept = COUNT_0 + COUNT_1 + COUNT_2;
+  for (uint r = 0; r < kept; r++)
+    for (uint w = 0; w < 16; w++) Words(p.registers).w[(t * kept + r) * 16 + w] = given(t, r, w);
+  Words(p.hows).w[t] = STOPPED;
+}
