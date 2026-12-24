@@ -36,6 +36,10 @@ struct csc {
   /** What has come of a message to it, in pieces. */
   u8 message[MKHI_BYTES];
   u32 bytes;
+  /** How many of MKHI's messages the host takes, and the answer that waits for that. */
+  u32 let;
+  u8 answer[28];
+  u32 answer_bytes;
 };
 
 static u32 csr(const struct ring *r, u32 flags) { return (u32)SLOTS << 24 | (u32)r->written << 16 | (u32)r->read << 8 | flags; }
@@ -58,6 +62,16 @@ static void send(struct card *c, u8 client, u8 host, const void *data, u32 n) {
 }
 /** It takes another message of MKHI's. */
 static void allow(struct card *c) { send(c, 0, 0, (const u8[8]){0x08, MKHI, c->csc->connected}, 8); }
+
+/** MKHI's answer goes when the host has said that it takes one: Linux throws away what comes before. Only then may it send the next. */
+static void answer(struct card *c) {
+  struct csc *s = c->csc;
+  if (s->answer_bytes == 0 || s->let == 0) return;
+  s->let--;
+  send(c, MKHI, s->connected, s->answer, s->answer_bytes);
+  s->answer_bytes = 0;
+  allow(c);
+}
 
 /** A message of the bus's own (hw.h's hbm_...). */
 static void bus_message(struct card *c, const u8 *m, u32 n) {
@@ -86,7 +100,7 @@ static void bus_message(struct card *c, const u8 *m, u32 n) {
     a[1] = m[1];
     a[2] = m[2];
     a[3] = m[1] != MKHI ? 1 : s->connected != 0 || m[2] == 0 ? 2 : 0;
-    if (a[3] == 0) s->connected = m[2], s->bytes = 0;
+    if (a[3] == 0) s->connected = m[2], s->bytes = s->let = s->answer_bytes = 0;
     send(c, 0, 0, a, 4);
     if (a[3] == 0) allow(c);
     return;
@@ -95,28 +109,32 @@ static void bus_message(struct card *c, const u8 *m, u32 n) {
     a[2] = m[2];
     if (m[1] == MKHI && m[2] == s->connected) s->connected = 0;
     return send(c, 0, 0, a, 4);
-  case 0x08: return; // The host takes one of MKHI's.
+  case 0x08: // The host takes one of MKHI's.
+    if (m[1] == MKHI && m[2] == s->connected && s->connected != 0 && s->let < SLOTS) s->let++;
+    return answer(c);
   default: say(c, UNKNOWN, "the security controller gets message %02x of the bus's, which isn't known here: no answer", m[0]);
   }
 }
-/** A message to MKHI: a group, a command, and what it's about (mkhi.h, mei_lb.c). */
-static void mkhi_message(struct card *c, const u8 *m, u32 n) {
-  const u8 host = c->csc->connected;
-  if (n < 4) return;
-  u8 a[28] = {m[0], (u8)(m[1] | 0x80)};
+/** A message to MKHI: a group, a command, and what it's about (mkhi.h, mei_lb.c). It gives how long its answer is. */
+static u32 mkhi_message(struct card *c, const u8 *m, u32 n) {
+  u8 *a = c->csc->answer;
+  if (n < 4) return 0;
+  memset(a, 0, sizeof c->csc->answer);
+  a[0] = m[0];
+  a[1] = m[1] | 0x80;
   if (m[0] == 0xff && m[1] == 0x02) {
     // Three versions, of which it has one: 20.0.0.1000 (a guess).
     a[6] = 20;
     a[8] = 1000 & 0xff;
     a[9] = 1000 >> 8;
-    return send(c, MKHI, host, a, 28);
+    return 28;
   }
   if (m[0] == 0x30 && m[1] == 0x12)
     say(c, NOTE, "the security controller is given a table for %s, and refuses it: there's nothing here that it would change",
         n > 4 && m[4] == 1 ? "fans" : "voltages");
   else say(c, UNKNOWN, "the security controller is asked %02x, %02x, which isn't known here: it refuses", m[0], m[1]);
   a[3] = 1;
-  send(c, MKHI, host, a, 4);
+  return 4;
 }
 /** The host rang: whatever is whole in its ring is taken out. */
 static void look(struct card *c, void *arg) {
@@ -138,9 +156,12 @@ static void look(struct card *c, void *arg) {
       memcpy(s->message + s->bytes, w + 1, n);
       s->bytes += n;
       if (h >> 31) {
-        mkhi_message(c, s->message, s->bytes);
+        if (s->answer_bytes != 0)
+          say(c, WRONG, "the security controller gets a message before it had let one come (flow control, 08): the answer to the last is lost");
+        s->answer_bytes = mkhi_message(c, s->message, s->bytes);
         s->bytes = 0;
-        allow(c);
+        if (s->answer_bytes == 0) allow(c);
+        answer(c);
       }
     } else say(c, WRONG, "the security controller gets a message for client %u from %u, who aren't connected", client, host);
   }

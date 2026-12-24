@@ -49,6 +49,9 @@ int main(void) {
   check(hear(k, w) != 0 && w[0] == 0x00010886, "it's connected with %08x", w[0]);
   check(hear(k, w) != 0 && w[0] == 0x00010808, "it lets a message come with %08x", w[0]);
   tell(k, 8, 1, (const u8[4]){0xff, 2}, 4);
+  wait32(k, HOST, 0xff00, 0, 1); // (a while)
+  check(FIELD(rd32(k, ITS), 23, 16) == FIELD(rd32(k, ITS), 15, 8), "it answers before it's let");
+  tell(k, 0, 0, (const u8[8]){8, 8, 1}, 8);
   check((hear(k, w) & 0xffff) == 0x0108 && w[0] == 0x000082ff && w[1] >> 16 == 20, "its version is %08x %08x", w[0], w[1]);
   check(hear(k, w) != 0 && w[0] == 0x00010808, "it lets another come with %08x", w[0]);
 
