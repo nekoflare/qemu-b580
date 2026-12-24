@@ -43,7 +43,8 @@ enum command {
 enum { REPLY = 1, NO_REPLY = 0x10, FAILED = 0x20 };
 /** VFIO's regions and interrupts of a PCI device. */
 enum { BAR0 = 0, BAR2 = 2, ROM = 6, CONFIG = 7, REGIONS = 9 };
-enum { MSI = 1, INTERRUPTS = 5 };
+/** (The fourth is for errors that take the card off the bus. It never has any, but QEMU warns if they couldn't be told.) */
+enum { MSI = 1, ERRORS = 3, INTERRUPTS = 5 };
 enum { READABLE = 1, WRITABLE = 2, MAPPABLE = 4, CAPABILITIES = 8 };
 
 struct header {
@@ -461,14 +462,15 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
     TAKE(struct interrupts, i);
     if (i.index >= INTERRUPTS) return refuse(v, q, EINVAL);
     // By eventfd, and as many as there are from the start on.
-    i = (struct interrupts){sizeof i, i.index == MSI ? 9 : 0, i.index, i.index == MSI ? 1 : 0};
+    const bool one = i.index == MSI || i.index == ERRORS;
+    i = (struct interrupts){sizeof i, one ? 9 : 0, i.index, one ? 1 : 0};
     memcpy(out, &i, sizeof i);
     return answer(v, q, sizeof i, -1);
   }
   case SET_IRQS: {
     TAKE(struct set_interrupts, i);
     if (i.index >= INTERRUPTS) return refuse(v, q, EINVAL);
-    const u32 there = i.index == MSI ? 1 : 0;
+    const u32 there = i.index == MSI || i.index == ERRORS ? 1 : 0;
     if (i.start > there || i.count > there - i.start) return refuse(v, q, EINVAL);
     // (Masking it is the guest's, in the MSI's capability: pci.c.)
     if (!(i.flags & TRIGGER)) return refuse(v, q, EINVAL);

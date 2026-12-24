@@ -65,7 +65,7 @@ static void greetings(struct client *k) {
     check((client_ask(k, GET_REGION_INFO, r, 32, r, 32) == 32) == (i < 9), "region %u", i);
     u32 q[4] = {16, 0, i};
     const int n = client_ask(k, GET_IRQ_INFO, q, 16, q, 16);
-    check((n == 16) == (i < 5) && (n != 16 || q[3] == (i == 1)), "interrupt %u", i);
+    check((n == 16) == (i < 5) && (n != 16 || q[3] == (i == 1 || i == 3)), "interrupt %u", i);
   }
 }
 
