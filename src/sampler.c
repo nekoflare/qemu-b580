@@ -543,6 +543,9 @@ bool sampler_message(struct card *c, struct thread *t, const struct message *m) 
     }
   }
 
+  // One level, and one filter whether it's made larger or smaller: how large it's drawn doesn't matter.
+  bool flat = a.quick && k->kind == SAMPLE && s->levels == 1 && a.how.min == a.how.mag && a.how.min <= 1;
+  for (u32 i = 0; i < n; i++) flat &= names[i] < OFFUVR4;
   for (u32 l = 0; l < lanes && l < m->width; l++) {
     if (!(m->lanes >> l & 1)) continue;
     union texel out = {.u = {0, 0, 0, 0}};
@@ -573,6 +576,11 @@ bool sampler_message(struct card *c, struct thread *t, const struct message *m) 
         q.move[0] = bits_with_sign(h2, 8, 4);
         q.move[1] = bits_with_sign(h2, 4, 4);
         q.move[2] = bits_with_sign(h2, 0, 4);
+        if (flat) {
+          q.layer = s->array ? layer_of(s, q.r) : 0;
+          if (!level_at(&a, &q, s->first_level, a.how.min == 1, &out)) return false;
+          break;
+        }
         for (u32 i = 0; i < n; i++) {
           const u32 name = names[i];
           if (name == OFFUVR4 || name == BIAS_OFF4 || name == LOD_OFF4 || name == OFF4_R)
