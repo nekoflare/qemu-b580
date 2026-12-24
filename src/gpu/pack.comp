@@ -15,7 +15,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Fours { uve
 layout(push_constant, scalar) uniform Push {
   uint64_t hows, lefts, registers, to_hows, to_lefts, to_registers;
   uint threads, kept, packed;
-  uint ip[2], many[2], places[2][4];
+  uint ip[2], many[2], places[2][8];
 } p;
 const uint STOPPED = 2, LEFT = 15;
 

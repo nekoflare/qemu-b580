@@ -47,7 +47,7 @@ struct gpu_link {
 /** A place where the CPU goes on with most threads, and which of the registers that are kept are still wanted there. */
 struct gpu_final {
   u32 ip, many;
-  u8 places[16], grfs[16];
+  u8 places[32], grfs[32];
 };
 /** A program as the GPU has it. */
 struct gpu_program {

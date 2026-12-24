@@ -44,7 +44,7 @@ struct gpu_pipeline *gpu_pack_new(struct gpu_device *d) { return gpu_pipeline_ne
 struct packing {
   u64 hows, lefts, registers, to_hows, to_lefts, to_registers;
   u32 threads, kept, packed, ip[2], many[2];
-  u8 places[2][16];
+  u8 places[2][32];
 };
 
 static u64 aligned(u64 n) { return (n + 63) & ~63ull; }
