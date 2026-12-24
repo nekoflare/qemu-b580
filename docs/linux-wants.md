@@ -52,8 +52,8 @@ And of both:
   context, after which the first one's image must be saved: xe copies it.
 - Loading a context ends with the batch its image names at word `0x12`
   (`BB_PER_CTX_PTR`, bit 0: it's there): by the GGTT, before the ring
-  goes on. xe has every context's store `ENGINE_ID` and write the mark
-  "it runs", all ones, over `CTX_TIMESTAMP` in the image (`xe_lrc.c`
+  goes on. xe has every context's store `ENGINE_ID` and write 1,
+  which means "it runs", over `CTX_TIMESTAMP` in the image (`xe_lrc.c`
   `setup_utilization_wa`), so saving has to put the real count back, or a job
   that ended is thought to run for ever. The timestamp counts while a context
   runs, at `RING_TIMESTAMP`'s rate; jobs copy it (`emit_copy_timestamp`:
@@ -92,3 +92,8 @@ the masters' rights are (`+0xc` of that: regions 0 to 11 from bit 8 on, 12 to
   D), then registers at `0x8f000...` and `0x5f000 + 0x400 * pipe`, and reads
   back the first word of each and all the registers (`assert_dmc_loaded`):
   they have to be memory. `0x45250` bit `4 * pipe` lets a pipe's run.
+- `PMDEMAND_0` can't be written: `demand_write()` looks for the busy bit in
+  the register's own old value, and that one's bit 31 is set for other reasons.
+- VGACNTRL (`0x41000`) reads 0, which is "VGA is on" (`intel_vga.c`
+  `intel_vga_disable`): bit 31 set is off, as the firmware must leave it.
+- `0x64110` is read.
