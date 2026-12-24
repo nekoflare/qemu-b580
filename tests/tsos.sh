@@ -8,7 +8,7 @@ cp --reflink=auto "$IMAGE" "tmp/$N.img"
 sleep 0.5
 OUT=~/.cache/jsos-staged/next-o2/tmp
 ~/.cache/jsos-staged/next-o2/tmp/stickboot.sh "$H/tmp/$N.img" "$E" "$S" "$N" \
-  -object memory-backend-memfd,id=ram,size=8G,share=on -machine memory-backend=ram \
+  -vga none -object memory-backend-memfd,id=ram,size=8G,share=on -machine memory-backend=ram \
   -device "{\"driver\":\"vfio-user-pci\",\"socket\":{\"type\":\"unix\",\"path\":\"$H/tmp/$N.sock\"}}"
 kill $CARD; wait $CARD 2>/dev/null
 mv $OUT/$N-* tmp/ 2>/dev/null
