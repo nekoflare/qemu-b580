@@ -233,6 +233,10 @@ void texel_decode(const struct format *f, const u8 *bytes, union texel *t);
 void texel_encode(const struct format *f, const union texel *t, u8 *bytes, u32 mask);
 /** One texel of a block. */
 void block_decode(const struct format *f, const u8 *block, u32 x, u32 y, union texel *t);
+/** All of them, row by row: the same to the last bit, only sooner. */
+void block_decode_all(const struct format *f, const u8 *block, union texel t[16]);
+/** What a component of eight bits is, and what one of sRGB is. */
+extern float texel_eighth[256], texel_linear[256];
 float half_to_float(u16 h);
 u16 float_to_half(float f);
 float srgb_to_linear(float x);

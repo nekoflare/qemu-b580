@@ -283,3 +283,209 @@ void block_decode(const struct format *f, const u8 *b, u32 x, u32 y, union texel
   if (f->srgb)
     for (int i = 0; i < 3; i++) t->f[i] = srgb_to_linear(t->f[i]);
 }
+
+// ------------------------------------------------------- a block at a time
+//
+// The same for all sixteen texels, for whoever keeps blocks (sampler_lanes.c):
+// what they have in common is worked out once.
+
+/** Four components at once. */
+/** (The upper four are nothing: any x86-64 CPU can multiply these.) */
+typedef u16 small8 __attribute__((vector_size(16)));
+
+/** BC1's colors, or those of BC2 and BC3 (not `three`). linear: of sRGB. */
+static void colors_all(const u8 *b, bool three, bool opaque, bool linear, union texel t[16]) {
+  const u32 c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
+  const float *const part = linear ? texel_linear : texel_eighth;
+  u8 e[4][3] = {{0}};
+  color565(c0, e[0]);
+  color565(c1, e[1]);
+  const bool four_of = !three || c0 > c1;
+  for (int i = 0; i < 3; i++) {
+    e[2][i] = (u8)(four_of ? (2 * e[0][i] + e[1][i] + 1) / 3 : (e[0][i] + e[1][i] + 1) / 2);
+    e[3][i] = (u8)(four_of ? (e[0][i] + 2 * e[1][i] + 1) / 3 : 0);
+  }
+  union texel all[4];
+  for (int k = 0; k < 4; k++) all[k] = (union texel){{part[e[k][0]], part[e[k][1]], part[e[k][2]], k == 3 && !four_of && !opaque ? 0 : 1}};
+  u32 which;
+  memcpy(&which, b + 4, 4);
+  for (int n = 0; n < 16; n++) t[n] = all[which >> n * 2 & 3];
+}
+/** A channel of its own, put in component i. */
+static void alpha_all(const u8 *b, bool with_sign, int i, union texel t[16]) {
+  // (Of a block with each index once, the first eight texels are all there is.)
+  u8 each[8] = {b[0], b[1], 0x88, 0xc6, 0xfa};
+  float all[8];
+  for (u32 n = 0; n < 8; n++) all[n] = block_alpha(each, n, with_sign);
+  u64 which = 0;
+  memcpy(&which, b + 2, 6);
+  for (int n = 0; n < 16; n++) t[n].f[i] = all[which >> n * 3 & 7];
+}
+
+/** What bc7() reads before any texel's own bits. */
+static void bc7_all(const u8 *block, bool linear, union texel t[16]) {
+  // (As bc7() has them.)
+  static const u8 MODES[8][9] = {
+      {3, 4, 0, 0, 4, 0, 1, 3, 0}, {2, 6, 0, 0, 6, 0, 2, 3, 0}, {3, 6, 0, 0, 5, 0, 0, 2, 0}, {2, 6, 0, 0, 7, 0, 1, 2, 0},
+      {1, 0, 2, 1, 5, 6, 0, 2, 3}, {1, 0, 2, 0, 7, 8, 0, 2, 2}, {1, 0, 0, 0, 7, 7, 1, 4, 0}, {2, 6, 0, 0, 5, 5, 1, 2, 0},
+  };
+  struct bits b = {0};
+  memcpy(&b.low, block, 8);
+  memcpy(&b.high, block + 8, 8);
+  if (block[0] == 0) {
+    memset(t, 0, 16 * sizeof *t);
+    return;
+  }
+  const u32 mode = (u32)__builtin_ctz(block[0]);
+  b.at = mode + 1;
+  const u8 *m = MODES[mode];
+  const u32 parts = m[0], shape = take(&b, m[1]), rotation = take(&b, m[2]), other = take(&b, m[3]);
+  small8 ends[3][2] = {{{0}}};
+  for (u32 c = 0; c < 4; c++)
+    for (u32 p = 0; p < parts; p++)
+      for (u32 e = 0; e < 2; e++) ends[p][e][c] = (u16)(c < 3 ? take(&b, m[4]) : m[5] > 0 ? take(&b, m[5]) : 255);
+  u32 color = m[4], alpha = m[5];
+  if (m[6] > 0) {
+    u32 one = 0;
+    for (u32 p = 0; p < parts; p++)
+      for (u32 e = 0; e < 2; e++) {
+        if (m[6] == 1 || e == 0) one = take(&b, 1);
+        const u16 was = ends[p][e][3];
+        ends[p][e] = ends[p][e] << 1 | (u16)one;
+        if (alpha == 0) ends[p][e][3] = was;
+      }
+    color++;
+    if (alpha > 0) alpha++;
+  }
+  for (u32 p = 0; p < parts; p++)
+    for (u32 e = 0; e < 2; e++) {
+      const u32 a = (u32)ends[p][e][3] << (8 - alpha);
+      const u16 last = alpha > 0 ? (u16)(a | a >> alpha) : 255;
+      const small8 v = ends[p][e] << (u16)(8 - color);
+      ends[p][e] = v | v >> (u16)color;
+      ends[p][e][3] = last;
+    }
+  // Indices: all of one kind are 63 bits at the most.
+  const u32 first_bits = m[7], second_bits = m[8], at = b.at, then = at + 16 * first_bits - parts;
+  u64 i1 = at >= 64 ? b.high >> (at - 64) : b.low >> at | b.high << (64 - at), i2 = 0;
+  if (second_bits > 0) i2 = then >= 64 ? b.high >> (then - 64) : b.low >> then | b.high << (64 - then);
+  const u8 *const by1 = first_bits == 2 ? WEIGHTS_2 : first_bits == 3 ? WEIGHTS_3 : WEIGHTS_4, *const by2 = second_bits == 2 ? WEIGHTS_2 : WEIGHTS_3;
+  const u32 less = 1 | (parts == 2 ? BIT(ANCHOR_2[shape]) : parts == 3 ? BIT(ANCHOR_3A[shape]) | BIT(ANCHOR_3B[shape]) : 0);
+  const u32 part2 = parts == 2 ? PARTS_2[shape] : 0, part3 = parts == 3 ? PARTS_3[shape] : 0;
+  for (u32 n = 0; n < 16; n++) {
+    const u32 n1 = first_bits - (less >> n & 1);
+    const u32 w1 = by1[i1 & ((1u << n1) - 1)];
+    i1 >>= n1;
+    u32 wc = w1, wa = w1;
+    if (second_bits > 0) {
+      const u32 n2 = second_bits - (n == 0), w2 = by2[i2 & ((1u << n2) - 1)];
+      i2 >>= n2;
+      *(other ? &wc : &wa) = w2;
+    }
+    const small8 w = {(u16)wc, (u16)wc, (u16)wc, (u16)wa};
+    const u32 part = (part2 >> n & 1) | (part3 >> n * 2 & 3);
+    const small8 v = ((64 - w) * ends[part][0] + w * ends[part][1] + 32) >> 6;
+    u64 bytes;
+    memcpy(&bytes, &v, 8);
+    u16 c[4];
+    memcpy(c, &bytes, 8);
+    if (rotation > 0) {
+      const u16 was = c[3];
+      c[3] = c[rotation - 1];
+      c[rotation - 1] = was;
+    }
+    const float *const of = linear ? texel_linear : texel_eighth;
+    t[n] = (union texel){{of[c[0]], of[c[1]], of[c[2]], texel_eighth[c[3]]}};
+  }
+}
+
+/** BC6H's order of bits, taken apart: so many from one place on, which end and color they're of, and from which bit on; or one bit, if they come the other way round. */
+static struct {
+  u8 n;
+  struct {
+    u8 end, color, up, bits;
+  } run[80];
+} runs_6[COUNT(MODES_6)];
+static __attribute__((constructor)) void runs_new(void) {
+  for (u32 i = 0; i < COUNT(MODES_6); i++) {
+    runs_6[i].n = 0;
+    for (const char *p = MODES_6[i].order; *p != 0;) {
+      const u8 c = *p == 'r' ? 0 : *p == 'g' ? 1 : 2, e = (u8)(p[1] - 'w');
+      const u32 one = digit(p[2]);
+      const bool two = p[3] != ' ' && p[3] != 0;
+      const u32 last = two ? digit(p[3]) : one;
+      if (one >= 10)
+        for (u32 bit = last + 1; bit-- > one;) runs_6[i].run[runs_6[i].n].end = e, runs_6[i].run[runs_6[i].n].color = c, runs_6[i].run[runs_6[i].n].up = (u8)bit, runs_6[i].run[runs_6[i].n++].bits = 1;
+      else runs_6[i].run[runs_6[i].n].end = e, runs_6[i].run[runs_6[i].n].color = c, runs_6[i].run[runs_6[i].n].up = (u8)last, runs_6[i].run[runs_6[i].n++].bits = (u8)(one - last + 1);
+      p += two ? 4 : 3;
+      if (*p == ' ') p++;
+    }
+  }
+}
+static void bc6_all(const u8 *block, bool with_sign, union texel t[16]) {
+  struct bits b = {0};
+  memcpy(&b.low, block, 8);
+  memcpy(&b.high, block + 8, 8);
+  u32 id = take(&b, 2);
+  if (id >= 2) id |= take(&b, 3) << 2;
+  u32 which = 0;
+  while (which < COUNT(MODES_6) && MODES_6[which].id != id) which++;
+  if (which == COUNT(MODES_6)) {
+    for (u32 n = 0; n < 16; n++) t[n] = (union texel){{0, 0, 0, 1}};
+    return;
+  }
+  const struct mode6 *m = &MODES_6[which];
+  u32 ends[4][3] = {{0}};
+  for (u32 i = 0; i < runs_6[which].n; i++) ends[runs_6[which].run[i].end][runs_6[which].run[i].color] |= take(&b, runs_6[which].run[i].bits) << runs_6[which].run[i].up;
+  const u32 shape = m->parts == 2 ? take(&b, 5) : 0;
+  const u32 size[3] = {m->r, m->g, m->b};
+  i32 v[4][3];
+  for (u32 e = 0; e < m->parts * 2u; e++)
+    for (u32 c = 0; c < 3; c++) {
+      i32 x;
+      if (e == 0) x = with_sign ? signed_of(ends[e][c], m->ends) : (i32)ends[e][c];
+      else if (m->differ) {
+        const u32 sum = (ends[0][c] + (u32)signed_of(ends[e][c], size[c])) & ((1u << m->ends) - 1);
+        x = with_sign ? signed_of(sum, m->ends) : (i32)sum;
+      } else
+        x = with_sign ? signed_of(ends[e][c], size[c]) : (i32)ends[e][c];
+      v[e][c] = whole6(x, m->ends, with_sign);
+    }
+  const u32 bits = m->parts == 2 ? 3 : 4, anchor = m->parts == 2 ? ANCHOR_2[shape] : 0;
+  for (u32 n = 0; n < 16; n++) {
+    const i32 w = (i32)weight(bits, take(&b, n == 0 || n == anchor ? bits - 1 : bits));
+    const u32 part = part_of(m->parts, shape, n) * 2;
+    t[n].f[3] = 1;
+    for (u32 c = 0; c < 3; c++) {
+      const i32 mid = (v[part][c] * (64 - w) + v[part + 1][c] * w + 32) >> 6;
+      t[n].f[c] = half_to_float((u16)(!with_sign ? mid * 31 >> 6 : mid < 0 ? 0x8000 | (-mid * 31 >> 5) : mid * 31 >> 5));
+    }
+  }
+}
+
+void block_decode_all(const struct format *f, const u8 *b, union texel t[16]) {
+  const bool with_sign = f->c[0].type == CH_SN;
+  switch (f->codec) {
+  case BC1: colors_all(b, true, strncmp(f->name, "DXT1", 4) == 0, f->srgb, t); return;
+  case BC2:
+    colors_all(b + 8, false, false, f->srgb, t);
+    for (u32 n = 0; n < 16; n++) t[n].f[3] = texel_eighth[(b[n / 2] >> n % 2 * 4 & 15) * 17];
+    return;
+  case BC3:
+    colors_all(b + 8, false, false, f->srgb, t);
+    alpha_all(b, false, 3, t);
+    return;
+  case BC4:
+  case BC5:
+    for (u32 n = 0; n < 16; n++) t[n] = (union texel){{0, 0, 0, 1}};
+    alpha_all(b, with_sign, 0, t);
+    if (f->codec == BC5) alpha_all(b + 8, with_sign, 1, t);
+    return;
+  case BC6_7:
+    if (f->c[0].type == CH_UN) bc7_all(b, f->srgb, t);
+    else bc6_all(b, f->c[0].type == CH_SF, t);
+    return;
+  default:
+    for (u32 n = 0; n < 16; n++) block_decode(f, b, n % 4, n / 4, &t[n]);
+  }
+}
