@@ -149,6 +149,9 @@ void engine_set(struct card *c, struct engine_state *e, u32 at, u32 v) {
   }
   }
   if (r->bits == 0) return engine_say(c, e, NOTE, "writes %08x to %s (%x), which can only be read", v, r->name, at);
+  // (A 0 asks for nothing: Mesa's anv begins its contexts with one to CS_CHICKEN1.)
+  if (r->masked && v == 0)
+    return engine_say(c, e, NOTE, "writes 0 to %s (%x), which changes none of its bits: the upper 16 say which", r->name, at);
   if (r->masked && v >> 16 == 0)
     return engine_say(c, e, WRONG,
                       "writes %08x to %s (%x): its upper 16 bits say which of the lower ones change, so none does", v,

@@ -436,6 +436,16 @@ static void mistakes(void) {
   CODE_AT(&p, 0, 0x7a000004, BIT(20) | BIT(13) | BIT(12), 0, 0, 0, 0, END);
   go(&p);
   says("that need a 3D pipeline");
+  // A masked register: a 0 is nothing (anv's first batch has that), a bit without its mask is a mistake.
+  p = new_program(RCS0, 13);
+  const u32 chicken = peek(c, 0x2580);
+  CODE_AT(&p, 0, 0x11000001, 0x2580, 0, END);
+  go(&p);
+  nothing_said();
+  CODE_AT(&p, 0, 0x11000001, 0x2580, 1, END);
+  go(&p);
+  says("its upper 16 bits say which of the lower ones change");
+  check(peek(c, 0x2580) == chicken, "CS_CHICKEN1 has changed from %x to %x", chicken, peek(c, 0x2580));
   // What's no command; one that's cut off by the ring's tail.
   p = new_program(CCS1, 10);
   CODE_AT(&p, 0, 0x1f800000);
