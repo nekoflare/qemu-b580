@@ -90,11 +90,12 @@ void vram_compressed(struct card *c, u64 at, u64 n, bool is) {
   }
   for (u64 p = at / PAGE; p <= (at + n - 1) / PAGE; p++) {
     const u16 old = __atomic_load_n(&all[p], __ATOMIC_RELAXED), those = blocks(p, at, n);
-    const u16 now = is ? old | those : old & (u16)~those;
-    if (now != old) __atomic_store_n(&all[p], now, __ATOMIC_RELAXED);
+    // (Whoever draws may be several, each at blocks of its own of the same page.)
+    if (is && (old & those) != those) __atomic_fetch_or(&all[p], those, __ATOMIC_RELAXED);
+    if (!is && (old & those) != 0) __atomic_fetch_and(&all[p], (u16)~those, __ATOMIC_RELAXED);
   }
 }
-bool vram_is_compressed(struct card *c, u64 at) { return at < VRAM && (c->tables->compressed[at / PAGE] >> at % PAGE / 256 & 1) != 0; }
+bool vram_is_compressed(struct card *c, u64 at) { return at < VRAM && (__atomic_load_n(&c->tables->compressed[at / PAGE], __ATOMIC_RELAXED) >> at % PAGE / 256 & 1) != 0; }
 /** An engine writes n bytes there, by a PAT entry of that value. (0: some, at most to the end of the page.) */
 static void wrote(struct card *c, u64 at, u64 n, u32 pat) {
   struct tables *m = c->tables;
