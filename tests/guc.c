@@ -384,7 +384,7 @@ struct context {
 };
 enum { RING = 4 * PAGE };
 /** A copy engine's, as xe_lrc.c makes them (engines.c's test has the same). */
-static struct context new_context(u32 id) {
+static struct context engine_context(u32 id, u32 base) {
   static const u16 first[] = {0x244, 0x34,  0x30,  0x38,  0x3c,  0x168, 0x140, 0x110,
                               0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
   static const u16 second[] = {0x3a8, 0x3ac, 0x108, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270};
@@ -392,14 +392,15 @@ static struct context new_context(u32 id) {
   x.descriptor = x.page | 0x19;
   u32 *w = at32(x.page + PAGE);
   w[1] = 0x1108101d;
-  for (u32 i = 0; i < COUNT(first); i++) w[2 + 2 * i] = 0x22000 + first[i];
+  for (u32 i = 0; i < COUNT(first); i++) w[2 + 2 * i] = base + first[i];
   w[0x21] = 0x11081011;
-  for (u32 i = 0; i < COUNT(second); i++) w[0x22 + 2 * i] = 0x22000 + second[i];
+  for (u32 i = 0; i < COUNT(second); i++) w[0x22 + 2 * i] = base + second[i];
   w[0x03] = 0x00090009;
   w[0x09] = x.ring;
   w[0x0b] = RING - PAGE + 1;
   return x;
 }
+static struct context new_context(u32 id) { return engine_context(id, 0x22000); }
 static void push(struct context *x, const u32 *w, u32 n) {
   for (u32 i = 0; i < n; i++) {
     *at32(x->ring + x->tail) = w[i];
@@ -490,6 +491,88 @@ static void page_faults(void) {
   was_said("");
 }
 
+/** Two contexts of the same priority on one engine, one of which never ends: they take turns, a time slice each. */
+static void time_slices(void) {
+  u32 w[4];
+  struct context x = new_context(10), y = new_context(11);
+  const u32 loop = take(PAGE), out = take(PAGE);
+  at32(loop)[0] = 0x18800001, at32(loop)[1] = loop, at32(loop)[2] = 0;
+  check(REQUEST(0x4502, 1, 10, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 10 isn't registered");
+  check(REQUEST(0x4502, 1, 11, 3, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context 11 isn't registered");
+  for (u32 id = 10; id <= 11; id++)
+    check(REQUEST(0x100b, id, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 100000) == 0xf0000000, "no policies");
+  // (MI_ARB_CHECK in the loop is where it may be taken off.)
+  at32(loop)[0] = 0x02800000, at32(loop)[1] = 0x18800001, at32(loop)[2] = loop, at32(loop)[3] = 0;
+  PUSH(&x, 0x18800001, loop, 0);
+  TELL(2, 0x1001, 10, 1);
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 10, "context 10 isn't switched on");
+  PUSH(&y, 0x10400002, out, 0, 11);
+  TELL(2, 0x1001, 11, 1);
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 11, "context 11 isn't switched on");
+  check(becomes(out, 11), "context 11 doesn't get its turn");
+  check(engine_running(c, BCS0) == x.descriptor, "context 10 doesn't get the engine back: %llx",
+        (unsigned long long)engine_running(c, BCS0));
+  // Switched off, it's taken off: then it's done (1002 0).
+  TELL(2, 0x1001, 10, 0);
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 10 && w[2] == 0, "context 10 isn't switched off");
+  check(engine_running(c, BCS0) == 0, "bcs0 still has a context");
+  was_said("");
+}
+
+/** A parallel context of bcs0 and bcs8, given work by its work queue's items. */
+static void parallel(void) {
+  u32 w[4];
+  struct context x = engine_context(12, 0x22000), y = engine_context(12, 0x3ee000);
+  const u32 queue = take(2 * PAGE), out = take(PAGE);
+  u32 *desc = at32(queue), *items = at32(queue + 1024);
+  desc[3] = 1;
+  check((REQUEST(0x4601, 1, 12, 3, 1, queue, 0, queue + 1024, 0, 1024, 3, x.descriptor, 0, y.descriptor, 0) & 0xffff) ==
+            0x60,
+        "3 LRCs in 2 of their words are taken");
+  says("2 for each LRC after the first");
+  check(REQUEST(0x4601, 1, 12, 3, 1, queue, 0, queue + 1024, 0, 1024, 2, x.descriptor, 0, y.descriptor, 0) ==
+            0xf0000000,
+        "the parallel context isn't registered");
+  PUSH(&x, 0x10400002, out, 0, 1);
+  PUSH(&y, 0x10400002, out + 4, 0, 2);
+  // {type 5 | its length, LRC 0's descriptor, id | tail / 8, 0, the other's tail / 8}.
+  items[0] = 5 | 4 << 16, items[1] = x.descriptor, items[2] = 12 | x.tail / 8 << 18, items[3] = 0, items[4] = y.tail / 8;
+  at32(x.page + PAGE)[0x07] = at32(y.page + PAGE)[0x07] = 0;
+  desc[1] = 20;
+  TELL(2, 0x1001, 12, 1);
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 12, "the parallel context isn't switched on");
+  check(becomes(out, 1) && becomes(out + 4, 2), "both of its LRCs don't run: %x %x", at32(out)[0], at32(out)[1]);
+  check(desc[0] == 20, "its work queue's head is %u", desc[0]);
+  // An item that goes past the queue's end is an error of the queue's.
+  items[5] = 5 | 900 << 16;
+  desc[1] = 24;
+  TELL(2, 0x1000, 12);
+  check(becomes(queue + 12, 3), "a wrong item doesn't set the queue's status");
+  says("Its status is set to an error (3)");
+  TELL(2, 0x1001, 12, 0);
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 12 && w[2] == 0, "the parallel context isn't switched off");
+  was_said("");
+}
+
+/** How long engines have been busy: SET_DEVICE_ENGINE_ACTIVITY_BUFFER. */
+static void activity(void) {
+  const u32 meta = take(PAGE), data = take(16 * 32 * 16);
+  check(REQUEST(0x550c, meta, 0, data, 0) == 0xf0000000, "the activity buffer isn't taken");
+  check(at32(meta)[0] == 19200000, "its clock is %u Hz", at32(meta)[0]);
+  struct context x = new_context(13);
+  const u32 out = take(PAGE);
+  check(REQUEST(0x4502, 1, 13, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 13 isn't registered");
+  PUSH(&x, 0x10400002, out, 0, 13);
+  TELL(2, 0x1001, 13, 1);
+  check(becomes(out, 13), "context 13 doesn't run");
+  turns(2);
+  // bcs0: class 3, instance 0.
+  const u32 *a = at32(data + (3 * 32 + 0) * 16);
+  check(at32(meta)[2] != 0 && (a[0] & 0xffff) != 0 && a[1] == 0 && (a[2] | a[3]) != 0,
+        "bcs0's activity is %08x %08x %08x %08x, its change %u", a[0], a[1], a[2], a[3], at32(meta)[2]);
+  nothing_said();
+}
+
 int main(int argc, char **argv) {
   if (freopen(said, "w", stderr) == NULL) return 1;
   setvbuf(stderr, NULL, _IONBF, 0);
@@ -508,6 +591,9 @@ int main(int argc, char **argv) {
   slpc();
   contexts();
   page_faults();
+  time_slices();
+  parallel();
+  activity();
   if (checks_failed == 0) printf("GuC is as it should be\n");
   return checks_failed != 0;
 }
