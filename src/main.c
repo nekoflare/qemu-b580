@@ -132,10 +132,14 @@ int main(int n, char **args) {
     return 1;
   }
   fprintf(stderr, "an Arc B580 waits for QEMU at %s\n", c->o.socket);
+  const char *why = "it was told to, by a signal";
   while (!ends) {
     i64 next = card_turn(c);
     if (c->o.window) {
-      if (!window_turn(c)) break;
+      if (!window_turn(c)) {
+        why = "its window was closed";
+        break;
+      }
       if (next < 0 || next > TURN) next = TURN;
     }
     if (asked && c->o.picture != NULL) picture_write(c, c->o.picture);
@@ -145,7 +149,9 @@ int main(int n, char **args) {
     vfu_serve(c, next);
   }
   if (c->o.picture != NULL) picture_write(c, c->o.picture);
+  fprintf(stderr, "the card ends: %s\n", why);
+  vfu_end(c);
   unlink(c->o.socket);
-  say_summary(c);
+  say_summary(c, true);
   return 0;
 }

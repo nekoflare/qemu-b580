@@ -23,13 +23,10 @@ while read -r m; do cp "$m" "$R/modules/"; echo "${m##*/}"; done < "tmp/$N-modul
 (cd /usr/lib/firmware && find -L . -name '*bmg*' -type f) | while read -r f; do install -Dm644 "/usr/lib/firmware/$f" "$R/lib/firmware/$f"; done
 (cd "$R" && find . | cpio -o -H newc --owner 0:0 --quiet) > "tmp/$N-initrd.img" || exit 1
 
-rm -f "tmp/$N-serial.txt" "tmp/$N-monitor.ppm" "tmp/$N.sock"
-NO_COLOR=1 ${B580:-./b580} --verbose --picture "tmp/$N-end.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
-trap 'kill $CARD $WATCH 2>/dev/null' EXIT
+rm -f "tmp/$N-serial.txt" "tmp/$N.sock"
+NO_COLOR=1 ${B580:-./b580} --verbose --picture "tmp/$N-monitor.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
+trap 'kill $CARD 2>/dev/null' EXIT
 for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
-# Before it powers off, and the display with it, init asks for a picture.
-(until grep -qa 'init: a picture' "tmp/$N-serial.txt" 2>/dev/null; do sleep 0.1; done; kill -USR1 $CARD; sleep 0.5
- cp "tmp/$N-end.ppm" "tmp/$N-monitor.ppm") & WATCH=$!
 VM=~/.cache/jsos-staged/tools/vm.sh; [ -x "$VM" ] || VM=
 # On a port of its own, as cards are; nothing else that could be a screen.
 $VM timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp 2 -m 4G -no-reboot -nodefaults \
@@ -37,10 +34,10 @@ $VM timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu h
   -object memory-backend-memfd,id=ram,size=4G,share=on -device pcie-root-port,id=port1,chassis=1 \
   -device "{\"driver\":\"vfio-user-pci\",\"bus\":\"port1\",\"socket\":{\"type\":\"unix\",\"path\":\"$H/tmp/$N.sock\"}}" \
   -kernel "$K/vmlinuz" -initrd "tmp/$N-initrd.img" \
-  -append "console=tty0 console=ttyS0 loglevel=8 log_buf_len=8M drm.debug=0x6 panic=-1 $*"
-E=$?; kill $WATCH 2>/dev/null; [ $E != 124 ] || echo "it hadn't ended after $S s"
+  -append "console=ttyS0 loglevel=8 log_buf_len=8M drm.debug=0x6 panic=-1 $*"
+E=$?; [ $E != 124 ] || echo "it hadn't ended after $S s"
 kill $CARD 2>/dev/null; wait $CARD; trap - EXIT
-rm -rf "$R" "tmp/$N-initrd.img" "tmp/$N-end.ppm"
+rm -rf "$R" "tmp/$N-initrd.img"
 # What went wrong, once each, by Linux and by the card.
 grep -aE '\*ERROR\*|WARNING: |drm_WARN|BUG: |Oops|Kernel panic|failed with error|timed? ?out' "tmp/$N-serial.txt" | sed 's/^\[ *[0-9.]*\] //' |
   grep -v 'clocksource: ' | awk '!seen[$0]++' | head -40 | sed 's/^/linux: /'

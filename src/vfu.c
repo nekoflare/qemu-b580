@@ -129,22 +129,32 @@ static void drop_fds(struct vfu *v) {
   v->nfds = 0;
 }
 /** As a machine that's switched on, or reset, finds the card; what was said is said again, if it's done again. */
-static void anew(struct card *c) {
-  say_summary(c);
+static void anew(struct card *c, bool always) {
+  say_summary(c, always);
   say_forget(c);
   c->stopped = false;
   card_reset(c);
 }
+/**
+ * Closes the socket with nothing left in it that wasn't read: else whoever is there gets an error at the next read instead of its end, and
+ * QEMU 11.1 doesn't survive that (vfio_user_recv_hdr sets an error that's set already).
+ */
+static void shut(struct vfu *v) {
+  shutdown(v->client, SHUT_RD);
+  while (recv(v->client, v->in, sizeof v->in, MSG_DONTWAIT) > 0) {}
+  close(v->client);
+  v->client = -1;
+}
 static void hang_up(struct card *c) {
   struct vfu *v = c->vfu;
   drop_fds(v);
-  close(v->client);
+  shut(v);
   if (v->msi >= 0) close(v->msi);
-  v->client = v->msi = v->with = -1;
+  v->msi = v->with = -1;
   v->have = v->left = 0;
   guest_unmap(c, 0, 0, true);
   fprintf(stderr, "QEMU is gone: %s\n", v->why);
-  anew(c);
+  anew(c, true);
 }
 
 // (Nothing here waits: a message may come in pieces, with anything between them, and whoever is there may take no answer.)
@@ -529,7 +539,7 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
     return answer(v, q, 8, -1);
   }
   case DEVICE_RESET:
-    anew(c);
+    anew(c, false);
     return answer(v, q, 0, -1);
   // (QEMU 11.1 asks for features, DMA buffers of BAR 2 among them. This is what it takes for "there's none": any other error it reports.)
   case DEVICE_FEATURE: return refuse(v, q, ENOTTY);
@@ -586,4 +596,19 @@ void vfu_serve(struct card *c, i64 ns) {
   }
   v->client = came;
   fprintf(stderr, "QEMU is there\n");
+}
+
+void vfu_end(struct card *c) {
+  struct vfu *v = c->vfu;
+  if (v->client < 0) return;
+  // From here on it can't ask any more, and what it has asked is answered: so nobody there waits for this one.
+  shutdown(v->client, SHUT_RD);
+  for (;;) {
+    const enum how how = go_on(c);
+    struct pollfd p = {v->client, POLLOUT, 0};
+    if (how == GONE || (how == SOME && (v->left == 0 || poll(&p, 1, 100) <= 0))) break;
+  }
+  drop_fds(v);
+  shut(v);
+  fprintf(stderr, "QEMU goes on without the card: its guest reads all ones there, as if it had been pulled out\n");
 }

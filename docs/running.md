@@ -43,8 +43,17 @@ needed:
 The second is how the card reaches the machine's memory. Without `share=on` it
 sees none of what the guest writes there, and says so.
 
-With KVM video memory is as fast as the machine's own. An access to a register
-is a message to the card and back, some tens of microseconds.
+With KVM video memory and the GGTT's table are as fast as the machine's own
+memory. An access to a register is a message to the card and back, some 60
+microseconds. Registers are read and written with plain `mov`s: KVM can't carry
+out most of SSE's and AVX's instructions there, and stops the machine ("emulation
+failure"), where a real computer would go on.
+
+**When the card ends** while QEMU runs (its window is closed, or it gets a
+`SIGTERM`), the machine goes on, and the driver sees what it would if the card had
+been pulled out: all ones wherever it reads. QEMU writes an error for each access.
+A card that's killed with `SIGKILL`, or crashes, takes QEMU 11.1 with it, by a
+mistake of QEMU's. The card can't come back to a machine that's running.
 
 Put the card behind a root port, as a real one is, if the operating system wants
 PCI Express to look right:
@@ -103,6 +112,9 @@ hardware would, and then does itself what the firmware does.
    words of the message find the place.
 4. `--explain` says more about what's behind a message; [messages.md](messages.md)
    has all of that.
+
+Run the driver once with `--watch-ggtt`, too, whenever it maps something in a
+new way: two kinds of mistakes are only seen then.
 
 If the driver waits for something and nothing's said, look at the end of
 `--trace`: the last register it reads again and again is what it waits for.

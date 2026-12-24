@@ -136,8 +136,10 @@ static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
   if (now & ~9u) say(c, UNKNOWN, "GDRST (%x) is written %x: bit 0 is the whole GT, bit 3 GuC, others aren't known", r->at, now);
   if (now & 1) {
     c->gt->looked_at = 0;
-    engines_reset_of(c, gt);
-    if (gt == 0) render_reset(c);
+    if (gt == 0) {
+      engines_reset(c);
+      render_reset(c);
+    }
     regs_reset_of(c, gt);
     if (gt == 0) {
       tlb_forget_ggtt(c);
@@ -221,9 +223,7 @@ static void caches(struct card *c, u32 gt) {
   for (u32 i = 0; i < 16; i++) {
     static char names[16][20];
     sprintf(names[i], "GLOBAL_MOCS(%u)", i);
-    struct reg *r = reg(c, gt + 0x4000 + i * 4, names[i], 0, ONES);
-    // (There's one of the media GT's, in a range of steered ones: Linux writes these plainly, xe_mocs.c, regs_are_mcr().)
-    if (gt != 0) r->steering = UNSTEERED;
+    reg(c, gt + 0x4000 + i * 4, names[i], 0, ONES);
   }
 }
 static void both(struct card *c, int which) {
@@ -299,11 +299,6 @@ void gt_new(struct card *c) {
   reg(c, 0x9148, "XEHPC_GT_COMPUTE_DSS_ENABLE_EXT", 0, 0);
   reg(c, 0x914c, "XE2_GT_COMPUTE_DSS_2", 0, 0);
   reg(c, 0x9170, "SERVICE_COPY_ENABLE", 0x80, 0);
-  // No media engines are the main GT's, and no cores the media GT's.
-  reg(c, 0x9140, "GT_VEBOX_VDBOX_DISABLE (main)", 0, 0);
-  reg(c, MEDIA_GT + 0x9114, "XEHP_FUSE4 (media)", 0, 0);
-  reg(c, MEDIA_GT + 0x9118, "MIRROR_FUSE3 (media)", 0, 0);
-  reg(c, MEDIA_GT + 0x9134, "XELP_EU_ENABLE (media)", 0, 0);
   // vcs0 and 2, vecs0 and 1 are there (7:0 and 19:16, though named "disable", are those that are).
   reg(c, MEDIA_GT + 0x9140, "GT_VEBOX_VDBOX_DISABLE", 3 << 16 | 5, 0);
 
@@ -389,5 +384,4 @@ void gt_new(struct card *c) {
   };
   for (u32 i = 0; i < COUNT(MASKED); i++) reg(c, MASKED[i].at, MASKED[i].name, MASKED[i].value, 0xffff)->masked = true;
   gt_ring_new(c);
-  gt_oa_new(c);
 }

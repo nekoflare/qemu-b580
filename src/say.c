@@ -71,9 +71,12 @@ void say(struct card *c, enum kind kind, const char *fmt, ...) {
   pthread_mutex_unlock(&lock);
 }
 
-void say_summary(struct card *c) {
+void say_summary(struct card *c, bool always) {
   struct said *s = c->said;
-  if (s == NULL || s->n == 0) return;
+  if (s == NULL || s->n == 0) {
+    if (always) fprintf(stderr, "nothing was wrong\n");
+    return;
+  }
   int kinds[4] = {0};
   for (int i = 0; i < s->n; i++) kinds[s->all[i].kind]++;
   fprintf(stderr, "said in all: %d wrong, %d dangerous, %d unknown\n", kinds[WRONG], kinds[DANGER],

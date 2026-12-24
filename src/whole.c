@@ -116,11 +116,10 @@ void whole_new(struct card *c) {
 
   reg(c, 0x138434, "BMG_PACKAGE_TEMPERATURE", 37, 0);
   reg(c, 0x1382c0, "BMG_VRAM_TEMPERATURE", 40, 0);
-  // Twelve channels; more would be there on a bigger one.
-  for (u32 i = 0; i < 16; i++) {
-    static char names[16][32];
+  for (u32 i = 0; i < 12; i++) {
+    static char names[12][32];
     sprintf(names[i], "BMG_VRAM_TEMPERATURE_N(%u)", i);
-    reg(c, 0x138260 + i * 4, names[i], i >= 12 ? 0 : (i % 2 != 0 ? 38 : 40) << 8, 0);
+    reg(c, 0x138260 + i * 4, names[i], (i % 2 != 0 ? 38 : 40) << 8, 0);
   }
   // In units of 50/3 MHz: 400 to 2850 MHz.
   reg(c, 0x138000, "MTL_RP_STATE_CAP", 24 << 16 | 171, 0);

@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 static struct card card;
@@ -96,17 +95,12 @@ static void push(struct context *x, const u32 *w, u32 n) {
   }
 }
 #define PUSH(x, ...) push(x, (const u32[]){__VA_ARGS__}, COUNT(((const u32[]){__VA_ARGS__})))
-/** What this process has computed: how long a turn takes shouldn't hang on who else is busy on the computer. */
-static u64 cpu_ns(void) {
-  struct timespec t;
-  clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t);
-  return (u64)t.tv_sec * 1000000000ull + (u64)t.tv_nsec;
-}
-/** So long, and so many turns at the least: others may have the CPU all the while. */
 static void turns(u32 ms) {
   const u64 until = now_ns(c) + ms * MS;
-  for (u32 n = 0; n < 100 || now_ns(c) < until; n++)
-    if (card_turn(c) > 0) usleep(5);
+  while (now_ns(c) < until) {
+    const i64 next = card_turn(c);
+    if (next > 0) usleep(5);
+  }
 }
 /** Tells the engine, by its ports, what's in the ring; goes on until the context has left it. */
 static void submit(struct context *x) {
@@ -119,7 +113,7 @@ static void submit(struct context *x) {
 }
 static bool idle(enum engine on, u32 ms) {
   const u64 until = now_ns(c) + ms * MS;
-  for (u32 n = 0; engine_running(c, on) != 0 && (n < 10000 || now_ns(c) < until); n++) card_turn(c);
+  while (engine_running(c, on) != 0 && now_ns(c) < until) card_turn(c);
   return engine_running(c, on) == 0;
 }
 static void run(struct context *x) {
@@ -374,10 +368,10 @@ static void turns_taken(void) {
   CODE_AT(&three, 0, START, CODE, 0);
   PUSH(&three.x, START, CODE, 0, 0);
   submit(&three.x);
-  const u64 before = cpu_ns();
+  const u64 before = now_ns(c);
   for (u32 i = 0; i < 1000; i++) card_turn(c);
-  check(cpu_ns() - before < 1000 * MS, "a loop keeps the main loop for %llu us at a time",
-        (unsigned long long)(cpu_ns() - before) / 1000000);
+  check(now_ns(c) - before < 1000 * MS, "a loop keeps the main loop for %llu us at a time",
+        (unsigned long long)(now_ns(c) - before) / 1000000);
   o[0] = 0;
   PUSH(&two.x, START, CODE, 0, 0);
   submit(&two.x);
@@ -551,9 +545,9 @@ static void pictures(void) {
   submit(&p.x);
   u32 n = 0;
   while (engine_running(c, BCS0) != 0 && n++ < 100000) {
-    const u64 t0 = cpu_ns();
+    const u64 t0 = now_ns(c);
     card_turn(c);
-    if (cpu_ns() - t0 > longest) longest = cpu_ns() - t0;
+    if (now_ns(c) - t0 > longest) longest = now_ns(c) - t0;
   }
   says("they overlap");
   check(longest < 20 * MS && n > 20, "%u turns, the longest %llu us", n, (unsigned long long)longest / 1000);
@@ -671,9 +665,9 @@ static void anything(u32 seed) {
     submit(&p.x);
     const u64 until = now_ns(c) + 3 * MS;
     while (engine_running(c, on) != 0 && now_ns(c) < until) {
-      const u64 t0 = cpu_ns();
+      const u64 t0 = now_ns(c);
       card_turn(c);
-      if (cpu_ns() - t0 > longest) longest = cpu_ns() - t0;
+      if (now_ns(c) - t0 > longest) longest = now_ns(c) - t0;
       if (state_of(c, on)->pause == LOOKS_AGAIN) break;
     }
     engine_take_off(c, on);

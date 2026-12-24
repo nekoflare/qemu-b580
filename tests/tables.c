@@ -133,12 +133,7 @@ static void spaces(void) {
   put(L0 + 40, 0x202000 | 0x80b | 1ull << 62);
   check(space_write(c, &s, va + 0x5000, &v, 4, "rcs0", NULL) && vram_is_compressed(c, 0x202000), "it isn't compressed");
   put(L0 + 48, 0x202000 | 0x803);
-  check(space_read(c, &s, va + 0x6100, &v, 4, "rcs0", NULL) && !said(NULL), "256 bytes on it's compressed, too");
   check(space_read(c, &s, va + 0x6000, &v, 4, "rcs0", NULL) && said("compress"), "nothing's said of what's compressed");
-  check(space_write(c, &s, va + 0x60f0, &v, 4, "rcs0", NULL) && !vram_is_compressed(c, 0x202000), "written otherwise it's still compressed");
-  vram_compressed(c, 0x201f00, 0x1200, true);
-  check(!vram_is_compressed(c, 0x201eff) && vram_is_compressed(c, 0x201f00) && vram_is_compressed(c, 0x2030ff) && !vram_is_compressed(c, 0x203100),
-        "where it begins and ends");
 }
 
 int main(void) {

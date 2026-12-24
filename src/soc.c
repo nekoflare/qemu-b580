@@ -33,16 +33,6 @@ bool soc_command(struct card *c, u32 command, u32 sub, u32 what, u32 *data, u32 
               sub == 7 ? "board" : "package", MOST_WATTS);
       return true;
     }
-    if (sub == 4) {
-      // I1, the peak that a moment may take: bit 31 says watts, not amperes, 10.6 bits. (A guess: a real one answers, and it isn't known what.)
-      data[0] = BIT(31) | 2 * MOST_WATTS << 6;
-      data[1] = 0;
-      return true;
-    }
-    if (sub == 5) {
-      if ((data[0] & 0xffff) >> 6 > 2 * MOST_WATTS) say(c, DANGER, "the power controller is told a peak of %u: the board is made for less", (data[0] & 0xffff) >> 6);
-      return true;
-    }
     *error = 4;
     return true;
   case 0x25: // THERMAL_INFO.

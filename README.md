@@ -80,7 +80,8 @@ What it won't be:
 
 `make test` takes some seconds, and needs no QEMU. `make SAN=1 test` does the same
 with Clang's sanitizers. `FUZZ_MS=60000 FUZZ_SEED=7 make SAN=1 test` goes on for
-longer with accesses by chance. `tests/linux.sh` and `tests/uefi.sh` boot machines.
+longer with accesses by chance. `tests/qemu.sh` tries it with QEMU and a guest of one
+sector; `tests/linux.sh` and `tests/uefi.sh` boot machines.
 
 ## Licence
 

@@ -63,8 +63,8 @@ enum kind {
 /** Said once for the same words, and counted. With --fatal=KIND the card then stops, as it is. */
 void say(struct card *c, enum kind kind, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
-/** What was said how often. */
-void say_summary(struct card *c);
+/** What was said how often. If nothing was, that's said only if `always`. */
+void say_summary(struct card *c, bool always);
 /** With --explain, below a message, the first time: more of it (explain.c). fmt: the message's, as it's in the source. */
 void explain(struct card *c, const char *fmt);
 /** All of them, as docs/messages.md has them. */
@@ -241,6 +241,8 @@ int vfu_listen(struct card *c, const char *path);
 void vfu_serve(struct card *c, i64 ns);
 /** What's in --rom's file, and how much; NULL: there's none. */
 const u8 *rom_bytes(struct card *c, u64 *n);
+/** The card ends: answers what QEMU has asked, and leaves it so that it can go on. */
+void vfu_end(struct card *c);
 /** The card's one MSI. */
 void msi_send(struct card *c);
 
