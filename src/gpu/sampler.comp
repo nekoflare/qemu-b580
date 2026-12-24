@@ -143,7 +143,18 @@ uvec4 words4(uint64_t va) {
 
 // ---------------------------------------------------------------- texels
 
-float to_linear(float x) { return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4); }
+/**
+ * a / b as the CPU rounds it, which GPUs may do a little less well, and that's another texel at times. b isn't 0.
+ */
+float over(float a, float b) {
+  precise float part = 1 / b, q = a * part;
+  if (!(abs(q) < 1e30)) return a / b;
+  // What's left over, exactly: products of halves of numbers, as fma() need not be one that rounds once.
+  float q1 = uintBitsToFloat(floatBitsToUint(q) & 0xfffff000), b1 = uintBitsToFloat(floatBitsToUint(b) & 0xfffff000);
+  precise float q2 = q - q1, b2 = b - b1, rest = ((a - q1 * b1) - q1 * b2) - q2 * b, better = q + rest * part;
+  return better;
+}
+float to_linear(float x) { return x <= 0.04045 ? over(x, 12.92) : pow(over(x + 0.055, 1.055), 2.4); }
 float half_bits(uint v) { return unpackHalf2x16(v).x; }
 uint channel_of(uint c, uvec4 raw) {
   uint type = c & 15, at = c >> 4 & 255, n = c >> 12 & 127, w = at >> 5, in_word = at & 31;
@@ -158,8 +169,8 @@ uint channel_of(uint c, uvec4 raw) {
   v &= mask;
   int s = n == 32 ? int(v) : int(v << (32 - n)) >> (32 - n);
   switch (type) {
-  case CH_UN: return floatBitsToUint(float(v) / float(mask));
-  case CH_SN: return floatBitsToUint(max(float(s) / float(mask >> 1), -1.0));
+  case CH_UN: return floatBitsToUint(over(float(v), float(mask)));
+  case CH_SN: return floatBitsToUint(max(over(float(s), float(mask >> 1)), -1.0));
   case CH_SF: return n == 16 ? floatBitsToUint(half_bits(v)) : v;
   case CH_UF: return floatBitsToUint(half_bits(v << (15 - n)));
   case CH_SI: return uint(s);
@@ -184,11 +195,11 @@ float block_alpha(uvec2 b, uint n, bool with_sign) {
   uint at = 16 + n * 3, which = at >= 32 ? b.y >> (at - 32) : at > 29 ? b.x >> at | b.y << (32 - at) : b.x >> at;
   which &= 7;
   int i0 = with_sign ? int(b.x << 24) >> 24 : int(b.x & 255), i1 = with_sign ? int(b.x << 16) >> 24 : int(b.x >> 8 & 255);
-  float a = with_sign ? max(float(i0) / 127, -1.0) : float(i0) / 255, z = with_sign ? max(float(i1) / 127, -1.0) : float(i1) / 255;
+  float a = with_sign ? max(over(float(i0), 127), -1.0) : over(float(i0), 255), z = with_sign ? max(over(float(i1), 127), -1.0) : over(float(i1), 255);
   if (which < 2) return which == 0 ? a : z;
-  if (i0 > i1) return (float(8 - which) * a + float(which - 1) * z) / 7;
+  if (i0 > i1) return over(float(8 - which) * a + float(which - 1) * z, 7);
   if (which >= 6) return which == 7 ? 1.0 : with_sign ? -1.0 : 0.0;
-  return (float(6 - which) * a + float(which - 1) * z) / 5;
+  return over(float(6 - which) * a + float(which - 1) * z, 5);
 }
 uvec4 decode(Surfaces s, uvec4 raw, uint inside, bool srgb) {
   uint flags = s.s.flags, codec = flags >> 8 & 15;
@@ -202,8 +213,10 @@ uvec4 decode(Surfaces s, uvec4 raw, uint inside, bool srgb) {
     bool with_sign = (s.s.channel[0] & 15) == CH_SN;
     t = floatBitsToUint(vec4(block_alpha(raw.xy, inside, with_sign), codec == BC5 ? block_alpha(raw.zw, inside, with_sign) : 0.0, 0.0, 1.0));
   } else {
-    vec4 c = vec4(block_color(codec == BC1 ? raw.xy : raw.zw, inside, codec == BC1)) / 255;
-    if (codec == BC2) c.w = float((inside < 8 ? raw.x : raw.y) >> (inside & 7) * 4 & 15) * 17 / 255;
+    uvec4 parts = block_color(codec == BC1 ? raw.xy : raw.zw, inside, codec == BC1);
+    vec4 c;
+    for (int i = 0; i < 4; i++) c[i] = over(float(parts[i]), 255);
+    if (codec == BC2) c.w = over(float((inside < 8 ? raw.x : raw.y) >> (inside & 7) * 4 & 15) * 17, 255);
     if (codec == BC3) c.w = block_alpha(raw.xy, inside, false);
     if ((flags & IS_OPAQUE) != 0) c.w = 1;
     t = floatBitsToUint(c);
@@ -323,11 +336,12 @@ uint face_of(vec3 p, out vec2 uv) {
     t = -p.y;
   }
   if (m == 0) m = 1;
-  uv = vec2((s / m + 1) / 2, (t / m + 1) / 2);
+  precise vec2 to = vec2((over(s, m) + 1) / 2, (over(t, m) + 1) / 2);
+  uv = to;
   return face;
 }
 vec3 direction(uint face, vec2 uv) {
-  float s = 2 * uv.x - 1, t = 2 * uv.y - 1;
+  precise float s = 2 * uv.x - 1, t = 2 * uv.y - 1;
   switch (face) {
   case 0: return vec3(1, -t, -s);
   case 1: return vec3(-1, -t, s);
@@ -380,7 +394,7 @@ uvec4 one_texel(Surfaces s, uvec4 how, Spot spot, ivec3 q, uint level, bool srgb
     int n = int(minified(s.s.width, level)), layer = spot.layer;
     if (q.x < 0 || q.y < 0 || q.x >= n || q.y >= n) {
       vec2 uv;
-      uint face = face_of(direction(uint(layer) % 6, (vec2(q.xy) + 0.5) / float(n)), uv);
+      uint face = face_of(direction(uint(layer) % 6, vec2(over(float(q.x) + 0.5, float(n)), over(float(q.y) + 0.5, float(n)))), uv);
       q.xy = clamp(ivec2(floor(uv * float(n))), 0, n - 1);
       layer = layer / 6 * 6 + int(face);
     }
@@ -507,7 +521,7 @@ uvec4 sample_of(uint64_t surface, uint64_t state, uint64_t dynamic, uint flags, 
       for (uint e = 0; e < 2; e++) {
         vec3 next = at.xyz + (e == 0 ? across : down);
         float m = abs(next[face / 2]);
-        next /= m == 0 ? 1.0 : m;
+        if (m != 0) next = vec3(over(next.x, m), over(next.y, m), over(next.z, m));
         float u = ((face == 0 ? -next.z : face == 1 ? next.z : face == 5 ? -next.x : next.x) + 1) / 2;
         float v = ((face == 2 ? next.z : face == 3 ? -next.z : -next.y) + 1) / 2;
         vec3 g = vec3(u - uv.x, v - uv.y, 0);
@@ -716,7 +730,7 @@ void main() {
         if (work == SAMPLES && (o.lod >= 0 || o.bias >= 0) && type == TYPE_CUBE && (Surfaces(surface).s.flags & IS_ARRAY) != 0) {
           // (The level shares its word with which cube it is.)
           uint both = small() ? 0 : lod;
-          place.w = float(both & 511);
+          if (o.ai < 0) place.w = float(both & 511);
           lods.x = uintBitsToFloat(both & ~511u);
         }
         t = sample_of(surface, state, p.dynamic, flags | (work == GATHER ? GATHERS : 0), place, lods, across, down, move, head_2);

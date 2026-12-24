@@ -54,6 +54,8 @@ struct gpu_pipeline *gpu_sampling_of(struct gpu_samplers *a, const struct gpu_me
   const u32 d = m->descriptor, type = FIELD(d, 16, 12) | (d >> 31) << 5, mode = FIELD(d, 18, 17) | (d >> 29 & 1) << 2;
   const bool small = mode >= 5, wide = mode == 2 || mode == 6, header = d >> 19 & 1, half_back = d >> 30 & 1;
   if (!m->fixed || !has_kind(type) || (mode != 1 && mode != 2 && mode != 5 && mode != 6)) return NULL;
+  // (Offsets as halves: sampler.c has none then, and what the card has isn't known.)
+  if (small && (type == 32 || type == 56)) return NULL;
   // (Half the lanes of a message for 32 are none that's ever sent.)
   if (m->lanes != (wide ? 32 : 16) || m->first % 16 != 0) return NULL;
   const u32 grfs = small || !wide ? 1 : 2, given = m->many + m->more, back = m->back / (half_back || !wide ? 1 : 2);

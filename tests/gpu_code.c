@@ -153,7 +153,7 @@ static bool run_there(const struct shader *x, const char *name, bool all) {
     }
   }
   const double from = seconds();
-  struct gpu_pipeline *const p = gpu_pipeline_new(device, made.words, made.count, made.subgroup);
+  struct gpu_pipeline *const p = gpu_pipeline_new(device, made.words, made.count, made.subgroup, NULL, 0);
   compiling += seconds() - from;
   if (loud) fprintf(stderr, "%s: %u words, compiled in %.2f s\n", name, made.count, seconds() - from);
   free(made.words);
