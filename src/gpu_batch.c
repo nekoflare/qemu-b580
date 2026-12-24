@@ -373,5 +373,6 @@ void gpu_batch_thread(const struct gpu_batch *b, u32 n, struct thread *t) {
   t->ran = l->ran;
   t->notified = l->barriers & 0xffff;
   memcpy(t->at, l->at, sizeof t->at);
+  if (l->cr0 != 0 && l->cr0 != t->cr0) t->cr0 = l->cr0, t->root = t->ip;
   eu_resume(t, l->flags, l->address_register);
 }

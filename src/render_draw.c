@@ -65,6 +65,20 @@ static bool vertex_state(struct worker *w, struct draw *d) {
         to->format = NULL;
       }
     }
+    if (to->format != NULL) {
+      const u32 *b = s->buffers[to->buffer];
+      to->from = get(b, VB_BufferStartingAddress);
+      to->size = get(b, VB_BufferSize);
+      to->pitch = (u32)get(b, VB_BufferPitch);
+      to->null = on(b, VB_NullVertexBuffer);
+      to->one = format_is_float(to->format) ? as_bits(1) : 1;
+      // Numbers of 32 bits, one after the other, are as a shader has them.
+      u32 plain = 0;
+      while (plain < 4 && to->format->c[plain].bits == 32 && to->format->c[plain].at == plain * 32 &&
+             (to->format->c[plain].type == CH_SF || to->format->c[plain].type == CH_UI || to->format->c[plain].type == CH_SI))
+        plain++;
+      if (d->fast && plain * 4 == to->bytes && to->format->spread == SPREAD_NONE) to->plain = (u8)plain;
+    }
     if (s->instancing[i][0] >> 8 & 1) to->step = most(1, s->instancing[i][1]);
     to->components = packs ? packing[1 + i / 8] >> i % 8 * 4 & 15 : 15;
     for (u32 k = 0; k < 4; k++)
@@ -150,14 +164,21 @@ static bool fetch(struct worker *w, struct draw *d, u32 index, u32 instance, u32
     const struct element *e = &d->elements[i];
     union texel t = {.u = {0, 0, 0, 0}};
     if (e->format != NULL) {
-      const u32 *b = d->state->buffers[e->buffer];
       const u32 n = e->step > 0 ? d->start_instance + instance / e->step : index + (d->indexed ? (u32)d->base : 0);
-      const u64 at = (u64)n * get(b, VB_BufferPitch) + e->offset;
-      u8 bytes[32] = {0};
-      if (!on(b, VB_NullVertexBuffer) && at + e->bytes <= get(b, VB_BufferSize)) {
-        if (!reach_read(&w->reach, get(b, VB_BufferStartingAddress) + at, bytes, e->bytes)) return false;
-        texel_decode(e->format, bytes, &t);
-      } else if (!on(b, VB_NullVertexBuffer)) {
+      const u64 at = (u64)n * e->pitch + e->offset;
+      if (!e->null && at + e->bytes <= e->size) {
+        const u64 from = e->from + at;
+        u8 bytes[32] = {0};
+        const u8 *there = from % PAGE + e->bytes <= PAGE ? reach_at(&w->reach, from, false) : bytes;
+        if (there == NULL || (there == bytes && !reach_read(&w->reach, from, bytes, e->bytes))) return false;
+        if (e->plain > 0) {
+          t.u[3] = e->one;
+          for (u32 k = 0; k < e->plain; k++) memcpy(&t.u[k], there + k * 4, 4);
+        } else {
+          if (there != bytes) memcpy(bytes, there, e->bytes);
+          texel_decode(e->format, bytes, &t);
+        }
+      } else if (!e->null) {
         if (d->state->buffers[e->buffer][3] == 0)
           say(d->x->c, WRONG, "%s: vertex element %u is read from buffer %u, whose size is 0: all of it is 0", d->x->job.who, i, e->buffer);
         else
@@ -243,41 +264,53 @@ static bool urb_message(struct card *c, struct thread *t, const struct message *
   return true;
 }
 
-/** Fetches and shades the batch's vertices: 16 in a thread, whose results are in the URB. */
-static bool shade_vertices(struct worker *w, struct draw *d) {
-  static const u32 LANES_ = 16;
+/** Fetches and shades sixteen of the batch's vertices, in a thread: what comes of them is in the URB. false: it's to be given up. */
+enum { AT_ONCE = 16 };
+static bool shade_some(struct worker *w, struct draw *d, u32 first) {
   u32 words[64][4];
   struct vertices of = {{w, &d->vs}, d};
-  d->shaded_vertices += d->batch.vertices;
-  for (u32 first = 0; first < d->batch.vertices; first += LANES_) {
-    const u32 n = least(d->batch.vertices - first, LANES_);
-    struct thread *t = NULL;
-    if (d->shades_vertices) {
-      t = thread_begin(w, w->thread, &d->vs, (u32)w->n, (1u << n) - 1);
-      t->urb = urb_message;
-      t->of = &of;
-      grf_given(t, 1, 1);
-      memset(t->grf[1], 0, GRF_BYTES);
-    }
-    const u32 start = d->vs.start + d->vs.push_grfs;
-    if (t != NULL) grf_given(t, start, (d->inputs_n + 7) / 8 * 8);
-    for (u32 lane = 0; lane < n; lane++) {
-      const u32 at = d->urb_at + (first + lane) * d->urb_entry;
-      memset(words, 0, sizeof words);
-      if (!fetch(w, d, d->batch.vertex[first + lane].index, d->batch.vertex[first + lane].instance, words)) return pool_goes_on(w);
-      counted(d, d->batch.vertex[first + lane].index, d->batch.vertex[first + lane].instance, words);
-      if (t == NULL) {
-        // Without a shader, elements are the vertex as it is: its header, its position and so on.
-        memset(d->urb + at, 0, d->urb_entry);
-        memcpy(d->urb + at, words, least(d->elements_n * 16, d->urb_entry));
-        continue;
-      }
-      grf_words(t, 1)[lane] = at;
-      for (u32 k = 0; k < d->inputs_n; k++) grf_words(t, start + k)[lane] = words[d->inputs[k] / 4][d->inputs[k] % 4];
-    }
-    if (t != NULL && !thread_run(w, t, NULL)) return false;
+  const u32 n = least(d->batch.vertices - first, AT_ONCE);
+  struct thread *t = NULL;
+  if (d->shades_vertices) {
+    t = thread_begin(w, w->thread, &d->vs, (u32)w->n, (1u << n) - 1);
+    t->urb = urb_message;
+    t->of = &of;
+    grf_given(t, 1, 1);
+    memset(t->grf[1], 0, GRF_BYTES);
   }
-  return true;
+  const u32 start = d->vs.start + d->vs.push_grfs;
+  if (t != NULL) grf_given(t, start, (d->inputs_n + 7) / 8 * 8);
+  // (Numbers may be counted into places past the last element.)
+  const bool numbers = d->vertex_id.there || d->instance_id.there || d->xp[0].there || d->xp[1].there || d->xp[2].there;
+  memset(words, 0, sizeof words);
+  for (u32 lane = 0; lane < n; lane++) {
+    const u32 at = d->urb_at + (first + lane) * d->urb_entry;
+    if (!fetch(w, d, d->batch.vertex[first + lane].index, d->batch.vertex[first + lane].instance, words)) return pool_goes_on(w);
+    if (numbers) counted(d, d->batch.vertex[first + lane].index, d->batch.vertex[first + lane].instance, words);
+    if (t == NULL) {
+      // Without a shader, elements are the vertex as it is: its header, its position and so on.
+      memset(d->urb + at, 0, d->urb_entry);
+      memcpy(d->urb + at, words, least(d->elements_n * 16, d->urb_entry));
+      continue;
+    }
+    grf_words(t, 1)[lane] = at;
+    for (u32 k = 0; k < d->inputs_n; k++) grf_words(t, start + k)[lane] = words[d->inputs[k] / 4][d->inputs[k] % 4];
+  }
+  return t == NULL || thread_run(w, t, NULL);
+}
+static void vertices_run(struct worker *w, void *arg) {
+  struct draw *d = arg;
+  for (u32 n; (n = atomic_fetch_add(&d->batch.next, 1)) * AT_ONCE < d->batch.vertices;)
+    if (!pool_goes_on(w) || !shade_some(w, d, n * AT_ONCE)) break;
+  pool_goes_on(w);
+}
+static bool shade_vertices(struct worker *w, struct draw *d) {
+  d->shaded_vertices += d->batch.vertices;
+  atomic_store(&d->batch.next, 0);
+  // (Which of two vertices writes to memory first is only always the same if one of the host's threads does all.)
+  const bool alone = on(packet(d->state, OP_VS), VS_AccessesUAV) || !d->fast;
+  pool_some(w, vertices_run, d, alone ? 1 : d->batch.vertices / (AT_ONCE * 2));
+  return pool_goes_on(w);
 }
 /** Where vertex v's words are. */
 static const u32 *corner(const struct draw *d, u32 v) { return (const u32 *)(void *)(d->urb + d->urb_at + v * d->urb_entry); }
@@ -328,20 +361,43 @@ static void stream_out(struct worker *w, struct draw *d) {
 
 // ---------------------------------------------------------------- primitives
 
+/** So many primitives are set up by one before it looks whether there are more. */
+enum { SOME = 32 };
+static void set_up_run(struct worker *w, void *arg) {
+  struct draw *d = arg;
+  for (u32 n; (n = atomic_fetch_add(&d->batch.next, 1)) * SOME < d->batch.n;)
+    for (u32 i = n * SOME; i < (n + 1) * SOME && i < d->batch.n; i++) d->batch.there[i] = raster_set_up(w, d, i, i) != 0;
+  atomic_fetch_add(&d->clipped_in, w->count.clipped_in);
+  atomic_fetch_add(&d->clipped_out, w->count.clipped_out);
+  w->count.clipped_in = w->count.clipped_out = 0;
+}
 static bool flush_batch(struct worker *w, struct draw *d) {
   if (d->batch.n > 0) {
     if (!shade_vertices(w, d)) return false;
     d->primitives += d->batch.n;
     stream_out(w, d);
-    d->batch.ready = 0;
-    if (!on(packet(d->state, OP_SO), SO_RenderingDisable))
+    if (on(packet(d->state, OP_SO), SO_RenderingDisable)) d->batch.ready = 0;
+    else if (get(d->raster, RAS_FrontFaceFillMode) == 0 && get(d->raster, RAS_BackFaceFillMode) == 0) {
+      // Each has its place, whoever sets it up.
+      atomic_store(&d->batch.next, 0);
+      d->batch.ready = d->batch.n;
+      pool_some(w, set_up_run, d, d->fast ? d->batch.n / (SOME * 2) : 1);
+      raster_draw(w, d);
+    } else {
+      // Outlines: how many come of one isn't known before.
+      d->batch.ready = 0;
       for (u32 i = 0; i < d->batch.n; i++) {
-        raster_set_up(d, i);
+        const u32 more = raster_set_up(w, d, i, d->batch.ready);
+        for (u32 k = 0; k < more; k++) d->batch.there[d->batch.ready++] = true;
         if (d->batch.ready <= READY - EDGES) continue;
         raster_draw(w, d);
         d->batch.ready = 0;
       }
-    if (d->batch.ready > 0) raster_draw(w, d);
+      d->clipped_in += w->count.clipped_in;
+      d->clipped_out += w->count.clipped_out;
+      w->count.clipped_in = w->count.clipped_out = 0;
+      raster_draw(w, d);
+    }
   }
   d->batch.n = d->batch.vertices = 0;
   memset(d->batch.table, 0, sizeof d->batch.table);
@@ -349,7 +405,7 @@ static bool flush_batch(struct worker *w, struct draw *d) {
 }
 /** The batch's number of a vertex: the one it has already, or a new one. */
 static u16 vertex_of(struct draw *d, u32 index, u32 instance) {
-  u32 h = (index * 2654435761u ^ instance * 40503u) >> 20;
+  u32 h = (index * 2654435761u ^ instance * 40503u) >> 19;
   for (;; h = (h + 1) % COUNT(d->batch.table)) {
     const u16 v = d->batch.table[h];
     if (v == 0) break;
@@ -541,6 +597,7 @@ static bool primitive_state(struct worker *w, struct draw *d) {
   if (d->attributes > 0 && (d->first_slot + d->slots) * 16 > d->urb_entry)
     say(d->x->c, WRONG, "%s: 3DSTATE_SBE reads up to byte %u of a vertex, and its URB entry has %u (3DSTATE_URB_ALLOC_VS)", d->x->job.who,
         (d->first_slot + d->slots) * 16, d->urb_entry);
+  raster_state(d);
   return true;
 }
 
@@ -550,8 +607,9 @@ static struct draw *draw_new(void) {
   d->vs.push = malloc(PUSH_MOST);
   d->ps[0].push = malloc(PUSH_MOST);
   d->ps[1].push = malloc(PUSH_MOST);
+  d->batch.prims = malloc(READY * sizeof *d->batch.prims);
   d->batch.setup = malloc(READY * sizeof *d->batch.setup);
-  if (d->urb == NULL || d->batch.setup == NULL) bug("no memory for a draw");
+  if (d->urb == NULL || d->batch.prims == NULL || d->batch.setup == NULL) bug("no memory for a draw");
   return d;
 }
 

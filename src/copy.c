@@ -6,9 +6,12 @@
 // how a program's memory begins, and a driver finds what it put there itself.
 //
 // A command that moves much is done a part at a time: engine_state.progress
-// is how far it is, in bytes, rows, or pages.
-#include "engines.h"
-#include "render.h"
+// is how far it is, in bytes, rows, or pages. Rows are done by copy_fast.c,
+// where it can; what's here is for the others, and says what's right.
+#include "copy.h"
+
+bool copy_slowly;
+u64 copied_fast, copied_slowly;
 
 /** Bytes, about, before it's the main loop's turn. */
 enum { A_TURN = 4 * MIB };
@@ -16,27 +19,35 @@ enum { A_TURN = 4 * MIB };
 // ------------------------------------------------------------- memory
 
 /** Pages that are being read and written, for as long as one part of a command takes. */
-static struct reach reach;
-/** Where video memory begins, for what's compressed. */
-static u8 *video;
+static struct copying now;
 
 static enum result lost(struct card *c, struct engine_state *e) {
-  return engine_lost(c, e, (struct place){reach.fault, false}, reach.writing, "its picture or memory");
+  return engine_lost(c, e, (struct place){now.reach.fault, false}, now.reach.writing, "its picture or memory");
 }
-/** Compression's state of video memory: half a byte for 256 bytes. What's just been written isn't compressed. */
-static void plain(const u8 *at, u64 n) {
-  if (at < video || (u64)(at - video) >= VRAM_CCS) return;
-  const u64 from = (u64)(at - video) / 512, to = ((u64)(at - video) + n + 511) / 512;
-  u8 *state = video + VRAM_CCS + from;
+void copy_plain(const struct copying *k, const u8 *at, u64 n) {
+  if (at < k->video || (u64)(at - k->video) >= VRAM_CCS) return;
+  const u64 from = (u64)(at - k->video) / 512, to = ((u64)(at - k->video) + n + 511) / 512;
+  u8 *state = k->video + VRAM_CCS + from;
   for (u64 i = 0; i < to - from; i++)
     if (state[i] != 0) state[i] = 0;
+}
+static void plain(const u8 *at, u64 n) { copy_plain(&now, at, n); }
+static u8 *reached(u64 va, bool write) {
+  if (now.lost && now.writing == write && now.page == (va & 0xffffffffffffull) / PAGE) {
+    // (Whatever there's to say of that page, copy_fast() has heard.)
+    now.reach.faulted = true;
+    now.reach.writing = write;
+    now.reach.fault = va;
+    return NULL;
+  }
+  return reach_at(&now.reach, va, write);
 }
 /** n bytes from one address to another; false: some aren't there. */
 static bool move(u64 to, u64 from, u64 n) {
   while (n > 0) {
     const u64 a = PAGE - to % PAGE, b = PAGE - from % PAGE, room = a < b ? a : b, part = n < room ? n : room;
-    const u8 *s = reach_at(&reach, from, false);
-    u8 *t = s != NULL ? reach_at(&reach, to, true) : NULL;
+    const u8 *s = reached(from, false);
+    u8 *t = s != NULL ? reached(to, true) : NULL;
     if (t == NULL) return false;
     memmove(t, s, part);
     plain(t, part);
@@ -49,7 +60,7 @@ static bool move(u64 to, u64 from, u64 n) {
 static bool fill(u64 to, u8 byte, u64 n) {
   while (n > 0) {
     const u64 room = PAGE - to % PAGE, part = n < room ? n : room;
-    u8 *t = reach_at(&reach, to, true);
+    u8 *t = reached(to, true);
     if (t == NULL) return false;
     memset(t, byte, part);
     plain(t, part);
@@ -59,6 +70,41 @@ static bool fill(u64 to, u8 byte, u64 n) {
   return true;
 }
 static u64 address(u32 low, u32 high) { return ((u64)high << 32 | low) & 0xffffffffffffull; }
+
+/** Rows of memory, from e->progress bytes on: copied, or filled with a byte. */
+static enum result lines(struct card *c, struct engine_state *e, u64 to, u32 to_stride, u64 from, u32 from_stride, const u8 *byte, u64 width, u32 height) {
+  u8 color[PATTERN];
+  if (byte != NULL) memset(color, *byte, sizeof color);
+  u64 left = A_TURN;
+  for (;;) {
+    const u32 y = (u32)(e->progress / width);
+    const u64 x = e->progress % width;
+    if (y >= height) return DONE;
+    const u64 t = to + (u64)y * to_stride, f = from + (u64)y * from_stride;
+    // As many rows as there are, or of a long one all that's left, as if each of its pages were a row.
+    struct rows w = {.to = {.at = t, .stride = to_stride}, .from = {.at = f, .stride = from_stride}, .width = width, .bytes = 1, .color = byte != NULL ? color : NULL};
+    u64 n = height - y, begins = 0;
+    if (x != 0 || width > PAGE) {
+      // (From where a page is written on: move() has a piece begin there, too, which is the same then if they overlap.)
+      begins = -(t + x) % PAGE;
+      w.to = (struct place_of){.at = t + x, .stride = PAGE};
+      w.from = (struct place_of){.at = f + x, .stride = PAGE};
+      w.width = PAGE;
+      n = begins != 0 ? 0 : (width - x) / PAGE;
+    }
+    u64 part = n == 0 ? 0 : copy_fast(&now, &w, 0, n < ONES ? (u32)n : ONES, left) * w.width;
+    if (part != 0) copied_fast++;
+    else {
+      copied_slowly++;
+      part = width - x < left ? width - x : left;
+      if (begins != 0 && begins < part && !now.slowly && !now.lost && !copy_slowly) part = begins;
+      if (byte != NULL ? !fill(t + x, *byte, part) : !move(t + x, f + x, part)) return lost(c, e);
+    }
+    e->progress += part;
+    left -= part < left ? part : left;
+    if (left == 0 && !now.lost && e->progress < width * height) return MORE;
+  }
+}
 
 /** Bits 17 and 19 of both: rows with a stride between them, or sizes in pieces of 256 bytes. */
 static enum result mem_copy(struct card *c, struct engine_state *e, const u32 *w, u32 n) {
@@ -74,17 +120,7 @@ static enum result mem_copy(struct card *c, struct engine_state *e, const u32 *w
                       (unsigned long long)from, (unsigned long long)to);
   if (rows && height > 1 && width > two)
     engine_say(c, e, WRONG, "writes rows of %llu bytes %u bytes apart: they overlap", (unsigned long long)width, two);
-  u64 left = A_TURN;
-  for (;;) {
-    const u32 y = (u32)(e->progress / width);
-    const u64 x = e->progress % width;
-    if (y >= height) return DONE;
-    const u64 part = width - x < left ? width - x : left;
-    if (!move(to + (u64)y * two + x, from + (u64)y * one + x, part)) return lost(c, e);
-    e->progress += part;
-    left -= part;
-    if (left == 0 && e->progress < width * height) return MORE;
-  }
+  return lines(c, e, to, two, from, one, NULL, width, height);
 }
 static enum result mem_set(struct card *c, struct engine_state *e, const u32 *w, u32 n) {
   if (n != 7) return engine_bad(c, e, "has %u words: it's 7", n);
@@ -94,17 +130,8 @@ static enum result mem_set(struct card *c, struct engine_state *e, const u32 *w,
   if (rows && height > 1 && width > stride)
     engine_say(c, e, WRONG, "writes rows of %llu bytes %u bytes apart: they overlap", (unsigned long long)width,
                stride);
-  u64 left = A_TURN;
-  for (;;) {
-    const u32 y = (u32)(e->progress / width);
-    const u64 x = e->progress % width;
-    if (y >= height) return DONE;
-    const u64 part = width - x < left ? width - x : left;
-    if (!fill(to + (u64)y * stride + x, (u8)(w[6] >> 24), part)) return lost(c, e);
-    e->progress += part;
-    left -= part;
-    if (left == 0 && e->progress < width * height) return MORE;
-  }
+  const u8 byte = (u8)(w[6] >> 24);
+  return lines(c, e, to, stride, 0, 0, &byte, width, height);
 }
 
 /** Compression's state of so many pages of memory (8 bytes for each), from or to memory it's plain data in. */
@@ -118,14 +145,14 @@ static enum result ctrl_surf(struct card *c, struct engine_state *e, const u32 *
   for (; e->progress < count; e->progress++) {
     u64 state = 0;
     const u64 i = e->progress;
-    const u8 *s = reach_at(&reach, from_bytes ? from + i * 8 : from + i * PAGE, false);
-    u8 *t = s != NULL ? reach_at(&reach, to_bytes ? to + i * 8 : to + i * PAGE, true) : NULL;
+    const u8 *s = reached(from_bytes ? from + i * 8 : from + i * PAGE, false);
+    u8 *t = s != NULL ? reached(to_bytes ? to + i * 8 : to + i * PAGE, true) : NULL;
     if (t == NULL) return lost(c, e);
     if (from_bytes) {
       if ((from + i * 8) % PAGE > PAGE - 8)
         return engine_bad(c, e, "has its state's bytes at %llx, across pages", (unsigned long long)from);
       memcpy(&state, s, 8);
-    } else if (s >= video && (u64)(s - video) < VRAM_CCS) memcpy(&state, video + VRAM_CCS + (u64)(s - video) / 512, 8);
+    } else if (s >= now.video && (u64)(s - now.video) < VRAM_CCS) memcpy(&state, now.video + VRAM_CCS + (u64)(s - now.video) / 512, 8);
     else
       engine_say(c, e, WRONG, "reads the compression's state of %llx, which isn't in video memory: it has none",
                  (unsigned long long)(from + i * PAGE));
@@ -133,7 +160,7 @@ static enum result ctrl_surf(struct card *c, struct engine_state *e, const u32 *
       if ((to + i * 8) % PAGE > PAGE - 8)
         return engine_bad(c, e, "has its state's bytes at %llx, across pages", (unsigned long long)to);
       memcpy(t, &state, 8);
-    } else if (t >= video && (u64)(t - video) < VRAM_CCS) memcpy(video + VRAM_CCS + (u64)(t - video) / 512, &state, 8);
+    } else if (t >= now.video && (u64)(t - now.video) < VRAM_CCS) memcpy(now.video + VRAM_CCS + (u64)(t - now.video) / 512, &state, 8);
     else
       engine_say(c, e, WRONG, "writes the compression's state of %llx, which isn't in video memory: it has none",
                  (unsigned long long)(to + i * PAGE));
@@ -149,11 +176,6 @@ static const u8 DEPTHS[8] = {1, 2, 4, 8, 12, 16, 0, 0};
 static const struct format ELEMENTS[8] = {
     {.bits = 8, .across = 1, .down = 1},  {.bits = 16, .across = 1, .down = 1}, {.bits = 32, .across = 1, .down = 1},
     {.bits = 64, .across = 1, .down = 1}, {.bits = 96, .across = 1, .down = 1}, {.bits = 128, .across = 1, .down = 1},
-};
-/** One level and layer of a picture, and what's added to every place in it. */
-struct side {
-  struct surface s;
-  u32 level, layer, x, y;
 };
 /** How many bytes wide its tiles are (isl_tiling_get_info()). */
 static u32 tile_width(const struct surface *s) {
@@ -176,7 +198,7 @@ static bool side_right(struct card *c, struct engine_state *e, const struct surf
                (unsigned long long)s->base, whole_tile);
   return true;
 }
-static u64 element_at(const struct side *p, u32 x, u32 y) {
+u64 element_at(const struct side *p, u32 x, u32 y) {
   // One of type 1D may have rows all the same: Linux's fills leave all that's said of the surface at 0, the type too.
   if (p->s.type == TYPE_1D && p->s.tile == LINEAR)
     return surface_at(&p->s, p->x + x, 0, p->layer, p->level, 0, 0) + (u64)(p->y + y) * p->s.pitch;
@@ -230,14 +252,23 @@ static enum result picture(struct card *c, struct engine_state *e, const struct 
     engine_say(c, e, NOTE, "is of nothing: from %u,%u to %u,%u", x1, y1, x2, y2);
     return DONE;
   }
-  // (So many that whole elements of any size fit.)
-  u8 pattern[48];
+  u8 pattern[PATTERN];
   if (color != NULL)
     for (u32 i = 0; i < sizeof pattern; i++) pattern[i] = ((const u8 *)color)[i % bytes];
   const u32 width = x2 - x1, height = y2 - y1;
-  u32 left = A_TURN;
+  struct rows w = {.to = {.side = to, .x = x1, .y = y1}, .width = (u64)width * bytes, .bytes = bytes, .color = color != NULL ? pattern : NULL};
+  if (from != NULL) w.from = (struct place_of){.side = from, .x = *first & 0xffff, .y = *first >> 16};
+  u64 left = A_TURN;
   while (e->progress < height) {
-    const u32 y = (u32)e->progress;
+    const u32 y = (u32)e->progress, fast = copy_fast(&now, &w, y, height - y, left);
+    if (fast > 0) {
+      copied_fast += fast;
+      e->progress += fast;
+      if (fast * w.width >= left) return e->progress < height ? MORE : DONE;
+      left -= fast * w.width;
+      continue;
+    }
+    copied_slowly++;
     for (u32 x = 0; x < width;) {
       u32 n = least((width - x) * bytes, run(to, x1 + x));
       if (from != NULL) n = least(n, run(from, (*first & 0xffff) + x));
@@ -247,7 +278,7 @@ static enum result picture(struct card *c, struct engine_state *e, const struct 
         if (!move(at, element_at(from, (*first & 0xffff) + x, (*first >> 16) + y), n)) return lost(c, e);
       } else {
         for (u32 i = 0; i < n;) {
-          u8 *t = reach_at(&reach, at + i, true);
+          u8 *t = reached(at + i, true);
           if (t == NULL) return lost(c, e);
           const u32 room = PAGE - (u32)((at + i) % PAGE), phase = i % bytes,
                     part = least(least(n - i, room), sizeof pattern - phase);
@@ -259,9 +290,9 @@ static enum result picture(struct card *c, struct engine_state *e, const struct 
       x += n / bytes;
     }
     e->progress++;
-    const u32 cost = width * bytes * (to->s.tile != LINEAR || (from != NULL && from->s.tile != LINEAR) ? 4 : 1);
-    if (cost >= left) return e->progress < height ? MORE : DONE;
-    left -= cost;
+    const u64 cost = w.width * (to->s.tile != LINEAR || (from != NULL && from->s.tile != LINEAR) ? 4 : 1);
+    if (cost >= left && !now.lost) return e->progress < height ? MORE : DONE;
+    left -= cost < left ? cost : left;
   }
   return DONE;
 }
@@ -322,8 +353,9 @@ enum result copy_command(struct card *c, const struct job *j, const u32 *words, 
   const u32 op = FIELD(words[0], 28, 22);
   if (!e->has_space)
     return engine_bad(c, e, "works on the context's own space, and it has none: its descriptor's bit 8 is off");
-  reach_new(&reach, c, j);
-  video = vram(c, 0, PAGE, j->who);
+  reach_new(&now.reach, c, j);
+  now.video = vram(c, 0, PAGE, j->who);
+  now.slowly = now.lost = false;
   if (e->id == BCS8 && op != 0x5a && op != 0x5b && op != 0x48)
     engine_say(c, e, UNKNOWN,
                "is on bcs8, a link copy engine: Linux and Mesa only have bcs0 draw pictures, and whether this one can "

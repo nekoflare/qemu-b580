@@ -603,7 +603,7 @@ static bool comes_to(struct gc *g, u32 n) {
     const struct gc_home h = g->l->now[w];
     struct gc_home *const to = &b->homes[w];
     // (Where it was at first there's no way back to.)
-    if (to->kind == NOWHERE || (to->kind == FIRST_ && h.kind != FIRST_ && h.kind != NOWHERE)) {
+    if (to->kind == GC_NOWHERE || (to->kind == FIRST_ && h.kind != FIRST_ && h.kind != GC_NOWHERE)) {
       more |= !same_home(*to, h);
       *to = h;
     }
@@ -667,7 +667,7 @@ static void take_to(struct gc *g, const struct gc_block *b) {
   // (All's read before anything's written: but a word has a place of its own for each home, so nothing's written that's still to be read.)
   for (u32 w = 0; w < GC_HOMES; w++) {
     const struct gc_home from = l->now[w], to = b->homes[w];
-    if (done[w] || to.kind == NOWHERE || to.kind == FIRST_ || same_home(from, to) || !is_wanted(g, b, waiting, w)) continue;
+    if (done[w] || to.kind == GC_NOWHERE || to.kind == FIRST_ || same_home(from, to) || !is_wanted(g, b, waiting, w)) continue;
     if (w >= GC_WORDS) {
       const u32 h = w - GC_WORDS, word = (ARF0 + FLAGS) / 4 + h / 2;
       if (to.kind == SHARED) {

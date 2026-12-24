@@ -175,8 +175,8 @@ struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct
 
 // -------------------------------------------------------- is it worth it?
 
-/** What a batch costs whatever's in it, in ns: a round trip, and filling in. And batches whose times say nothing yet, as pages come one by one. */
-enum { TRIP = 150000, WARMING = 4, REST_LEAST = 16, REST_MOST = 4096 };
+/** Batches whose times say nothing yet, as pages come one by one; and how long it's left alone if the CPU was faster. */
+enum { WARMING = 4, REST_LEAST = 16, REST_MOST = 4096 };
 bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 workers) {
   if (g->always) return true;
   if (p->rests > 0) {
@@ -184,9 +184,9 @@ bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 wo
     return false;
   }
   const float cpu = atomic_load(&p->cpu);
-  return cpu == 0 || (double)threads * (double)cpu / workers > TRIP;
+  return cpu == 0 || (double)threads * (double)cpu / workers > GPU_TRIP;
 }
-bool gpu_program_was(struct gpu *g, struct gpu_program *p, u32 threads, u64 ns) {
+bool gpu_program_was(struct gpu *g, struct gpu_program *p, u64 threads, u64 ns) {
   const float now = (float)ns / (float)threads, cpu = atomic_load(&p->cpu);
   if (++p->batches <= WARMING) return true;
   p->whole = p->whole == 0 ? now : p->whole + (now - p->whole) / 4;

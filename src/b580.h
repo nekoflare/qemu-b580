@@ -194,7 +194,11 @@ struct space {
 /** By an address space's tables (48 or 57 bits). fault: where it wasn't there, if false. */
 bool space_read(struct card *c, const struct space *s, u64 va, void *to, u64 n, who_t who, u64 *fault);
 bool space_write(struct card *c, const struct space *s, u64 va, const void *from, u64 n, who_t who, u64 *fault);
-/** What's at va, and how much from there on is in one piece; NULL if there's nothing. pat: its entry's index. Several threads may call these. */
+enum { NULL_PAGE = 0x100 };
+/**
+ * What's at va, and how much from there on is in one piece; NULL if there's nothing. pat: its entry's index, and NULL_PAGE if it's one that
+ * reads as 0 and loses what's written (whoever writes there must not read it). Several threads may call these.
+ */
 u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who);
 
 /** What the tables have of 2 MiB, for whoever looks without using it: nothing's said, and no TLB has to do with it. */
@@ -259,6 +263,8 @@ struct options {
   bool trace;
   /** The messages to GuC and its own, and what it writes to its log, are said. */
   bool guc_log;
+  /** Where what GuC's own code reads and writes is written down; NULL: nowhere. */
+  const char *guc_accesses;
   /** What's behind a message is said, too. */
   bool explain;
   /** Each write of an entry of the GGTT is looked at, instead of QEMU mapping the table. */
@@ -268,6 +274,8 @@ struct options {
   /** Shaders may run on the host's GPU: the first real one, or the one whose name has that in it. */
   bool gpu;
   const char *gpu_name;
+  /** A folder: as long as it's there, batches are written into it (record.c). NULL: they aren't. */
+  const char *record;
   /** How large BAR 2 is: 16 GiB, or a smaller power of two, as in computers whose firmware leaves it small. */
   u64 bar2;
 };
@@ -324,6 +332,9 @@ struct card {
   struct display *display;
   struct window *window;
   struct input *input;
+  struct recorder *recorder;
+  /** A batch is being recorded: every page that's come to is told. */
+  bool recording;
   /** Work that goes on whenever there's nothing else: each gives whether it has more. */
   bool (*work[8])(struct card *c);
   int works;

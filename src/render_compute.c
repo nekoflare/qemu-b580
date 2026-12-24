@@ -423,8 +423,8 @@ static bool dispatch(struct worker *w, struct dispatch *d) {
     return true;
   }
   const u32 field = (u32)get(id, ID_SharedLocalMemorySize);
-  d->slm = SLM[field] * 1024u;
-  if (field == 15) say(x->c, WRONG, "%s: an interface descriptor's Shared Local Memory Size is 15, which is none", x->job.who);
+  d->slm = SLM[least(field, 15)] * 1024u;
+  if (field >= 15) say(x->c, WRONG, "%s: an interface descriptor's Shared Local Memory Size is %u, which is none", x->job.who, field);
   const u32 in_group = ((u32)get(b, CWB_LocalXMaximum) + 1) * ((u32)get(b, CWB_LocalYMaximum) + 1) * ((u32)get(b, CWB_LocalZMaximum) + 1);
   if (get(b, CWB_EmitLocal) != 0 && round_up(in_group, d->lanes) != d->threads * d->lanes)
     say(x->c, WRONG, "%s: COMPUTE_WALKER has groups of %u lanes by its local maximums, and %u threads of %u in its interface descriptor", x->job.who, in_group,

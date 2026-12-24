@@ -14,23 +14,28 @@ void reach_new(struct reach *r, struct card *c, const struct job *j) {
   r->space = j->space;
   r->who = j->who;
 }
+static u8 *look(struct reach *r, u64 va, bool write) {
+  u64 left;
+  // (By the address itself: what's compressed is noted of 256 bytes, of which it's sure that they were written, not of the page's first ones.)
+  u8 *p = space_at(r->c, &r->space, va, &left, NULL, write, r->who);
+  if (p == NULL) return NULL;
+  const u64 page = (va & 0xffffffffffffull) / PAGE;
+  const u32 i = (u32)(page ^ page >> 8) % REACH;
+  r->seen[write][i].page = page + 1;
+  r->seen[write][i].at = p - va % PAGE;
+  return p;
+}
 u8 *reach_page(struct reach *r, u64 va, bool write) {
   if (r->faulted) return NULL;
-  u64 left;
-  const u64 start = va & ~(u64)(PAGE - 1);
-  u8 *p = space_at(r->c, &r->space, start, &left, NULL, write, r->who);
+  u8 *p = look(r, va, write);
   if (p == NULL) {
     r->faulted = true;
     r->writing = write;
     r->fault = va;
-    return NULL;
   }
-  const u64 page = (va & 0xffffffffffffull) / PAGE;
-  const u32 i = (u32)(page ^ page >> 8) % REACH;
-  r->seen[write][i].page = page + 1;
-  r->seen[write][i].at = p;
-  return p + va % PAGE;
+  return p;
 }
+u8 *reach_look(struct reach *r, u64 va, bool write) { return look(r, va, write); }
 bool reach_read(struct reach *r, u64 va, void *to, u64 n) {
   for (u8 *out = to; n > 0;) {
     const u64 part = n < PAGE - va % PAGE ? n : PAGE - va % PAGE;
@@ -277,7 +282,7 @@ bool surface_of(struct card *c, struct surface *s, const u32 *w, who_t who) {
     // (Its elements' number is spread over the three.)
     const u32 n = (s->width - 1 & 0x7f) | (s->height - 1) << 7 | (s->depth - 1) << 21;
     s->width = n + 1;
-    if (s->tile != LINEAR) say(c, WRONG, "%s: a buffer's surface state says it's tiled", who);
+    if (s->tile != LINEAR) s->odd = true, say(c, WRONG, "%s: a buffer's surface state says it's tiled", who);
     s->tile = LINEAR;
     s->height = s->depth = s->layers = 1;
     if (number == 511) return true;
@@ -318,6 +323,8 @@ bool surface_of(struct card *c, struct surface *s, const u32 *w, who_t who) {
   if (s->samples > 1 && (s->first_level != 0 || s->levels != 1)) wrong = "it has several samples, and levels too";
   if (s->tile == TILE64 && (s->bytes & (s->bytes - 1)) != 0) wrong = "texels of 3, 6 or 12 bytes aren't there in tiles of 64 KiB";
   if (s->type == TYPE_CUBE && FIELD(w[0], 5, 0) != 0x3f) wrong = "not all six faces of a cube are enabled";
+  // (A render target's has the one level that's drawn to in both fields.)
+  if (s->first_level + s->levels > LEVELS && s->first_level == s->levels - 1 && s->levels <= LEVELS) s->first_level = 0;
   if (s->first_level + s->levels > LEVELS) {
     wrong = "it has a level past the fifteenth, and the largest has no more";
     s->first_level = least(s->first_level, LEVELS - 1);
@@ -329,6 +336,7 @@ bool surface_of(struct card *c, struct surface *s, const u32 *w, who_t who) {
   const u32 wide = s->tile == TILE_X ? 512 : s->tile == TILE4 ? 128 : 1;
   if (s->tile != LINEAR && s->pitch % wide != 0) wrong = "its pitch isn't a multiple of its tiles' width";
   if (wrong != NULL) {
+    s->odd = true;
     say(c, WRONG, "%s: the state of a %s surface of %s at %llx is wrong: %s", who, TYPES[s->type], s->format->name,
         (unsigned long long)s->base, wrong);
     if (s->samples > 1 && s->tile != TILE64) return false;
@@ -337,11 +345,11 @@ bool surface_of(struct card *c, struct surface *s, const u32 *w, who_t who) {
   if (s->samples > 16) return false;
   const u32 v = (u32)get(w, SS_SurfaceVerticalAlignment);
   if (v == 0 && s->tile != TILE64)
-    say(c, WRONG, "%s: a surface's state has a vertical alignment of 0, which is none (VALIGN_4 is 1)", who);
+    s->odd = true, say(c, WRONG, "%s: a surface's state has a vertical alignment of 0, which is none (VALIGN_4 is 1)", who);
   surface_lay(s, 16u << get(w, SS_SurfaceHorizontalAlignment), v <= 1 ? 4 : v == 2 ? 8 : 16);
   if (s->tile == TILE64) {
     if (s->pitch % (1u << s->tiling->u) != 0)
-      say(c, WRONG, "%s: a surface in tiles of 64 KiB has a pitch of %u, and its tiles are %u bytes wide", who, s->pitch,
+      s->odd = true, say(c, WRONG, "%s: a surface in tiles of 64 KiB has a pitch of %u, and its tiles are %u bytes wide", who, s->pitch,
           1u << s->tiling->u);
   }
   if (s->pitch < 1) return false;

@@ -130,7 +130,7 @@ enum { CODE = 0x100000, THREADS = 64 };
 static struct gpu_device *device;
 static struct gpu_buffer near, back;
 /** Where things are in the two buffers. */
-enum { STARTS = 0, TABLE = 0x4000, PAGES = 0x8000, MARKED = 0xc000, GIVEN = 0x10000, HOWS = 0, LEFTS = 0x1000, REGISTERS = 0x10000, SLM = 0x300000 };
+enum { STARTS = 0, TABLE = 0x4000, PAGES = 0x8000, MARKED = 0xc000, GIVEN = 0x10000, HOWS = 0, LEFTS = 0x1000, REGISTERS_AT = 0x10000, SLM = 0x300000 };
 static const char *write_to;
 static bool validate;
 /** GC_LANES or GC_THREADS: only that form of it. */
@@ -162,7 +162,7 @@ static const u8 *came_back(u32 thread, u32 grf) {
     each += kept;
   }
   if (!(made.kept[grf / 64] >> (grf % 64) & 1)) return NULL;
-  return (const u8 *)back.map + REGISTERS + (thread * each + at) * 64;
+  return (const u8 *)back.map + REGISTERS_AT + (thread * each + at) * 64;
 }
 
 /** Memory as gpu.h has the device find it. */
@@ -217,11 +217,11 @@ static bool run_there(const struct shader *x, const char *name, bool all) {
     starts[t] = (struct gpu_start){.lanes = before[t].lanes, .number = t};
     memcpy((u8 *)near.map + GIVEN + t * 128 * 64, before[t].grf, 128 * 64);
   }
-  memset(back.map, 0, REGISTERS);
+  memset(back.map, 0, REGISTERS_AT);
   if (x->memory) make_table();
   const struct gpu_push push = {.table = near.at + TABLE, .regions = 7, .surfaces = GUEST + STATES, .bindless = GUEST + STATES + 0x400,
                                 .binding_table = GUEST + STATES + 0x800, .general = GUEST, .instructions = CODE, .threads = THREADS, .budget = 1000, .starts = near.at + STARTS, .given = {near.at + GIVEN}, .hows = back.at + HOWS,
-                                .lefts = back.at + LEFTS, .registers = back.at + REGISTERS, .slm = back.at + SLM};
+                                .lefts = back.at + LEFTS, .registers = back.at + REGISTERS_AT, .slm = back.at + SLM};
   u64 ns = 0;
   bool good = gpu_begin(device);
   if (good) gpu_dispatch(device, p, &push, sizeof push, (THREADS * made.of_thread + made.invocations - 1) / made.invocations);

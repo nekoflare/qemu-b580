@@ -57,11 +57,12 @@ static void bits_put(u8 *p, u32 at, u32 n, u64 v) {
 }
 static u32 decode_channel(const struct channel *c, u64 v) {
   const u32 n = c->bits;
-  const i64 s = n < 64 ? (i64)(v << (64 - n)) >> (64 - n) : (i64)v;
+  // (A compressed format's channels have no bits: somebody reads one from a buffer.)
+  const i64 s = n > 0 && n < 64 ? (i64)(v << (64 - n)) >> (64 - n) : (i64)v;
   switch (c->type) {
   case CH_UN: return as_bits((float)((double)v / (double)((1ull << n) - 1)));
   case CH_SN: {
-    const double x = (double)s / (double)((1ull << (n - 1)) - 1);
+    const double x = (double)s / (double)((1ull << ((n - 1) & 63)) - 1);
     return as_bits((float)(x < -1 ? -1 : x));
   }
   case CH_SF:
@@ -80,11 +81,11 @@ static u32 decode_channel(const struct channel *c, u64 v) {
   default: return (u32)v;
   }
 }
-static float eighth[256], linear[256];
+float texel_eighth[256], texel_linear[256];
 static __attribute__((constructor)) void tables(void) {
   for (int i = 0; i < 256; i++) {
-    eighth[i] = (float)i / 255.0f;
-    linear[i] = srgb_to_linear(eighth[i]);
+    texel_eighth[i] = (float)i / 255.0f;
+    texel_linear[i] = srgb_to_linear(texel_eighth[i]);
   }
 }
 
@@ -99,10 +100,10 @@ void texel_decode(const struct format *f, const u8 *p, union texel *t) {
       t->f[i] = half_to_float(h);
     }
     return;
-  case 192: *t = (union texel){{eighth[p[2]], eighth[p[1]], eighth[p[0]], eighth[p[3]]}}; return;
-  case 193: *t = (union texel){{linear[p[2]], linear[p[1]], linear[p[0]], eighth[p[3]]}}; return;
-  case 199: *t = (union texel){{eighth[p[0]], eighth[p[1]], eighth[p[2]], eighth[p[3]]}}; return;
-  case 200: *t = (union texel){{linear[p[0]], linear[p[1]], linear[p[2]], eighth[p[3]]}}; return;
+  case 192: *t = (union texel){{texel_eighth[p[2]], texel_eighth[p[1]], texel_eighth[p[0]], texel_eighth[p[3]]}}; return;
+  case 193: *t = (union texel){{texel_linear[p[2]], texel_linear[p[1]], texel_linear[p[0]], texel_eighth[p[3]]}}; return;
+  case 199: *t = (union texel){{texel_eighth[p[0]], texel_eighth[p[1]], texel_eighth[p[2]], texel_eighth[p[3]]}}; return;
+  case 200: *t = (union texel){{texel_linear[p[0]], texel_linear[p[1]], texel_linear[p[2]], texel_eighth[p[3]]}}; return;
   case 216:
     *t = (union texel){{0, 0, 0, 1}};
     memcpy(t, p, 4);
@@ -115,7 +116,7 @@ void texel_decode(const struct format *f, const u8 *p, union texel *t) {
     *t = (union texel){{(float)(v & 511) * by, (float)(v >> 9 & 511) * by, (float)(v >> 18 & 511) * by, 1}};
     return;
   }
-  case 320: *t = (union texel){{eighth[p[0]], 0, 0, 1}}; return;
+  case 320: *t = (union texel){{texel_eighth[p[0]], 0, 0, 1}}; return;
   default: break;
   }
   const u32 one = format_is_float(f) ? as_bits(1) : 1;
@@ -154,7 +155,11 @@ static u64 encode_channel(const struct channel *c, u32 v) {
   }
   case CH_US: return (u64)held(x, 0, (float)all);
   case CH_SS: return (u64)(i64)held(x, -(float)(all >> 1) - 1, (float)(all >> 1)) & all;
-  case CH_SX: return (u64)(i64)rint((double)x * 65536) & all;
+  case CH_SX: {
+    // (Not a number is 0, and so is what's too large for any whole number of C's.)
+    const double d = rint((double)x * 65536);
+    return d >= -0x1p63 && d < 0x1p63 ? (u64)(i64)d & all : 0;
+  }
   default: return v & all;
   }
 }

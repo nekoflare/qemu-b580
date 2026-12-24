@@ -75,8 +75,10 @@ struct gpu_program {
   u32 budget;
   /** Threads of its last dispatch. */
   u32 last;
-  /** How long a thread takes, in ns: of the GPU's time alone, all in all (of worker 0's), and of one worker of the CPU's. 0: not known. */
-  float gpu, whole;
+  /** How long a thread takes, in ns: of the GPU's time alone. 0: not known. */
+  float gpu;
+  /** And all in all, against one worker of the CPU's, by which it's found out who's faster. */
+  float whole;
   _Atomic float cpu;
   /** Batches so far; and as the CPU was faster, how often it's still left to that before it's tried again, and how often the next time. */
   u32 batches, rests, resting;
@@ -86,10 +88,13 @@ struct gpu_program {
 };
 /** The program that a shader is, if it's translated: what a.code and a.can are is filled in here. NULL: it's not there (yet, or ever). */
 struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct shader *s, struct gpu_ask *a);
-/** Whether it's worth it to have so many threads done there, beside so many of the CPU's: by how long both took so far. */
+/** What a batch costs whatever's in it, in ns: a round trip, and filling in. */
+enum { GPU_TRIP = 150000 };
+/** Whether it's worth it to have so many threads done there, beside so many of the CPU's: by how long both took so far. (Of pixels it's not
+ *  threads that are counted here, but how large what's drawn is, as the CPU's costs are kept so.) */
 bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 workers);
 /** So many were done there, and took so long, all in all; whether to go on so. */
-bool gpu_program_was(struct gpu *g, struct gpu_program *p, u32 threads, u64 ns);
+bool gpu_program_was(struct gpu *g, struct gpu_program *p, u64 threads, u64 ns);
 
 // -------------------------------------------------------------- gpu_batch.c
 

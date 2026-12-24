@@ -168,7 +168,10 @@ struct gpu_left {
   u32 at[32];
   /** f0 to f3, and a0. */
   u32 flags[4], address_register[8];
-  u32 unused[8];
+  /** cr0, if the program has changed it, or 0. */
+  union {
+    u32 cr0, unused[8];
+  };
 };
 _Static_assert(sizeof(struct gpu_left) == 240, "SPIR-V counts on it");
 /**

@@ -13,7 +13,6 @@
 #include "gpu_run.h"
 #include "render_draw.h"
 #include <stdlib.h>
-#include <time.h>
 
 enum {
   /** Threads that a worker takes for itself at a time. */
@@ -49,17 +48,9 @@ struct pixels {
     /** Threads it has taken and not used, from here to there; and the tile it's at. */
     u32 at, end, tile;
   } worker[WORKERS];
-  /** The CPU does a draw of this program's, and it's to be seen how long that takes. */
-  struct gpu_program *measured;
 };
 /** (There's one draw at a time.) */
 static struct pixels all;
-
-static u64 clock_ns(void) {
-  struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (u64)t.tv_sec * 1000000000 + (u64)t.tv_nsec;
-}
 
 // --------------------------------------------------------------- gathering
 
@@ -193,29 +184,29 @@ static bool larger(void **at, u32 *room, u32 n, size_t each) {
   *room = n;
   return true;
 }
-bool pixels_draw(struct worker *w, struct draw *d, i64 area) {
+bool pixels_draw(struct worker *w, struct draw *d, i64 area, u32 tiles, float cost) {
   struct pixels *const a = &all;
-  a->measured = NULL;
   struct gpu *const g = gpu_of(w->x->c);
   if (g == NULL || w->x->c->o.shaders == SHADERS_ALL || !d->shades || d->fast_clear || d->resolves) return false;
+  const u32 workers = (u32)pool_workers(w->pool);
+  // (What the CPU does in no time isn't even looked up.)
+  if (!g->always && (double)area * (double)cost / workers < GPU_TRIP) return false;
   a->gpu = g;
   a->kernel = d->ps_there[0] && d->ps_there[1] ? d->ps_wide[1] : d->ps_there[1];
   struct gpu_program *const p = program_of(g, w, d, a->kernel);
   if (p == NULL) return false;
+  atomic_store(&p->cpu, cost);
+  if (!gpu_program_worth(g, p, (u64)area, workers)) return false;
   p->watches = w->x->c->o.shaders == SHADERS_SOME;
-  const u32 workers = (u32)pool_workers(w->pool), lanes = d->ps_wide[a->kernel] ? 32 : 16;
-  if ((!g->always && atomic_load(&p->cpu) == 0) || !gpu_program_worth(g, p, (u64)area / lanes, workers)) {
-    a->measured = p;
-    return false;
-  }
-  a->tiles_n = (u32)(d->tiles[2] - d->tiles[0]) * (u32)(d->tiles[3] - d->tiles[1]);
+  a->tiles_n = tiles;
   // (Of 32 squares together none may be left but some of the last thread's.)
   a->most = (TILE / 2 * TILE / 2 / 4 + 8) * (d->per_sample ? d->samples : 1);
   if (!larger((void **)&a->tiles, &a->tiles_room, a->tiles_n, sizeof *a->tiles)) return false;
   for (u32 n = 0; n < a->tiles_n; n++) a->tiles[n].from = 0;
   bool good = true, more = true;
+  const u64 began = pool_clock();
   while (more) {
-    const u64 began = clock_ns(), shaded = atomic_load(&d->shaded);
+    const u64 begins = pool_clock();
     if (good) {
       a->room = most(gpu_batch_most(g, p), workers * most(a->most, SOME));
       a->batch = (struct gpu_batch){.program = p, .shader = &d->ps[a->kernel], .threads = a->room};
@@ -231,30 +222,22 @@ bool pixels_draw(struct worker *w, struct draw *d, i64 area) {
     d->gathers = a;
     pool_all(w, gather, d);
     d->gathers = NULL;
-    if (!pool_goes_on(w)) break;
-    const u64 gathered = clock_ns();
+    if (!pool_goes_on(w)) return true;
+    const u64 gathered = pool_clock();
     a->batch.threads = least(atomic_load(&a->taken), a->room);
     if (a->batch.threads > 0) good = gpu_batch_run(g, &a->batch, w);
-    if (!pool_goes_on(w)) break;
-    const u64 ran = clock_ns();
+    if (!pool_goes_on(w)) return true;
+    const u64 ran = pool_clock();
     atomic_store(&d->next, 0);
     pool_all(w, finish, d);
-    if (!pool_goes_on(w)) break;
-    g->gathering += gathered - began;
+    if (!pool_goes_on(w)) return true;
+    g->gathering += gathered - begins;
     g->shading += ran - gathered;
-    g->finishing += clock_ns() - ran;
+    g->finishing += pool_clock() - ran;
     p->begun += a->batch.threads;
-    const u64 pixels = atomic_load(&d->shaded) - shaded;
-    if (pixels >= lanes) gpu_program_was(g, p, (u32)(pixels / lanes), (clock_ns() - began) * workers);
     more = false;
     for (u32 n = 0; n < a->tiles_n && !more; n++) more = a->tiles[n].from < d->batch.ready;
   }
+  if (good) gpu_program_was(g, p, (u64)area, (pool_clock() - began) * workers);
   return true;
-}
-void pixels_was(struct worker *w, u64 pixels, u64 ns) {
-  struct gpu_program *const p = all.measured;
-  all.measured = NULL;
-  if (p == NULL || pixels < 1024) return;
-  const float now = (float)ns * (float)pool_workers(w->pool) * (float)p->ask.lanes / (float)pixels, was = atomic_load(&p->cpu);
-  atomic_store(&p->cpu, was == 0 ? now : was + (now - was) / 4);
 }

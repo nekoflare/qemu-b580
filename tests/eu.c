@@ -118,7 +118,7 @@ static bool make(struct inst *i) {
   static const u8 OPS[] = {OP_ADD,  OP_ADD,  OP_MUL,  OP_MUL, OP_MAD,  OP_MAD,  OP_MOV,  OP_MOV, OP_MOV,  OP_MOV,  OP_SEL,  OP_SEL,
                            OP_CMP,  OP_CMP,  OP_AND,  OP_OR,  OP_XOR,  OP_NOT,  OP_SHL,  OP_SHR, OP_ASR,  OP_FRC,  OP_RNDD, OP_RNDU,
                            OP_RNDZ, OP_RNDE, OP_MATH, OP_BFE, OP_BFI1, OP_BFI2, OP_BFN,  OP_LZD, OP_FBL,  OP_CBIT, OP_CSEL, OP_BFREV,
-                           OP_ADD3, OP_MAC,  OP_AVG,  OP_ROL, OP_ROR};
+                           OP_ADD3, OP_MAC,  OP_AVG,  OP_ROL, OP_ROR,  OP_MACL, OP_MACL, OP_MACH};
   static const u8 TYPES[] = {F, F, F, F, F, F, UD, UD, UD, D, D, D, UW, W, HF, HF, UB, B, UQ, Q, BF};
   static const u8 FUNCTIONS[] = {M_INV, M_LOG, M_EXP, M_SQRT, M_RSQ, M_SIN, M_COS};
   *i = (struct inst){.op = OPS[any(COUNT(OPS))], .bytes = 16};
@@ -138,7 +138,10 @@ static bool make(struct inst *i) {
   i->flag = (u8)(i->lanes == 32 || i->first ? any(4) * 2 : any(8));
   if (i->op == OP_MATH) i->function = FUNCTIONS[any(COUNT(FUNCTIONS))];
   if (i->op == OP_BFN) i->function = (u8)any(256);
-  const u32 common = TYPES[any(COUNT(TYPES))];
+  // (32 bits by 32 are two instructions, by way of the accumulator.)
+  const bool half = i->op == OP_MACL || i->op == OP_MACH || (i->op == OP_MUL && any(4) == 0);
+  if (half && any(4)) i->cond = C_NONE, i->saturate = false;
+  const u32 common = half ? any(2) ? UD : D : TYPES[any(COUNT(TYPES))];
   struct operand *all[4] = {&i->dst, &i->src[0], &i->src[1], &i->src[2]};
   for (u32 k = 0; k <= sources; k++) {
     struct operand *o = all[k];
@@ -149,7 +152,8 @@ static bool make(struct inst *i) {
     o->sub = (u8)(any(2) ? 0 : any(64) / size * size);
     if (k == 0) {
       o->hstride = (u8)(any(3) ? 1 : 1u << any(3));
-      if (any(6) == 0) o->file = ARF, o->nr = A_NULL << 4, o->sub = 0;
+      if (half && i->op == OP_MUL) o->file = ARF, o->nr = (u8)(A_ACC << 4 | any(2)), o->sub = 0, o->hstride = 1;
+      else if (any(6) == 0) o->file = ARF, o->nr = A_NULL << 4, o->sub = 0;
       else if (any(8) == 0) o->file = ARF, o->nr = (u8)(A_ACC << 4 | any(4) * 2);
       continue;
     }
@@ -250,7 +254,7 @@ static void both_ways(u32 many) {
 #endif
   }
   check(fast > many / 40, "only %u of %u instructions were done sixteen lanes at once", fast, many);
-  static const u8 WANTED[] = {OP_ADD, OP_MUL, OP_MAD, OP_MOV, OP_SEL, OP_CMP, OP_AND, OP_SHL, OP_SHR, OP_ASR, OP_FRC, OP_MATH, OP_BFE, OP_BFN, OP_CSEL, OP_LZD};
+  static const u8 WANTED[] = {OP_ADD, OP_MUL, OP_MAD, OP_MOV, OP_SEL, OP_CMP, OP_AND, OP_SHL, OP_SHR, OP_ASR, OP_FRC, OP_MATH, OP_BFE, OP_BFN, OP_CSEL, OP_LZD, OP_MACL, OP_MACH};
   for (u32 n = 0; n < COUNT(WANTED); n++) check(of[WANTED[n]] > 0, "%s was never done sixteen lanes at once", eu_opcode_name(WANTED[n]));
 }
 

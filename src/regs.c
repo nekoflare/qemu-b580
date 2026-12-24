@@ -195,3 +195,11 @@ void mmio_write(struct card *c, u32 at, u32 v) {
   const u32 old = r->value, now = merged(r, old, v);
   r->value = r->write != NULL ? r->write(c, r, now, old) : now;
 }
+
+u32 reg_of_guc_read(struct card *c, struct reg *r) { return r->read != NULL ? r->read(c, r) : peek(c, r->at); }
+void reg_of_guc_write(struct card *c, struct reg *r, u32 v) {
+  if (r->danger != NULL || r->bits == 0) return poke(c, r->at, v);
+  const u32 old = r->copies != NULL ? r->copies[0] : r->value, now = merged(r, old, v);
+  if (r->write == NULL) return poke(c, r->at, now);
+  r->value = r->write(c, r, now, old);
+}
