@@ -276,7 +276,7 @@ static const struct {
     {0x8004, "NOTIFY_CRASH_DUMP_POSTED"},
     {0x8005, "NOTIFY_EXCEPTION"},
 };
-void trace_message(struct card *c, bool to_guc, const u32 *words, u32 n) {
+void trace_message(struct card *c, who_t guc, bool to_guc, const u32 *words, u32 n) {
   // Bits 30:28 of the first word (xe/abi/guc_messages_abi.h).
   static const char *const kinds[8] = {"asks", "says", "asks", "is busy with", "?", "later", "refuses", "answers"};
   if (n == 0) return;
@@ -290,7 +290,8 @@ void trace_message(struct card *c, bool to_guc, const u32 *words, u32 n) {
   // (An answer has no action: 27:0 are its first data, or the error and a hint.)
   for (u32 i = 1; i < n && at < (int)sizeof all - 10; i++)
     at += snprintf(all + at, sizeof all - (size_t)at, " %x", words[i]);
-  const char *who = to_guc ? "the host" : "GuC";
+  char who[60];
+  snprintf(who, sizeof who, to_guc ? "to %s: the host" : "%s", guc);
   if (kind <= 2)
     trace(c, "%s %s%s: %s (%x)%s%s", who, kinds[kind], kind == 2 ? ", without an answer" : "", name, words[0] & 0xffff,
           *all ? ":" : "", all);

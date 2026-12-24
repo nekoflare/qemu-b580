@@ -29,7 +29,10 @@ void talk_reset(struct uc *u) {
 
 // --------------------------------------------------------------- registers
 
-static void mmio_answered(struct uc *u, u32 answer) { poke(u->c, u->sw_flag, answer); }
+static void mmio_answered(struct uc *u, u32 answer) {
+  if (u->c->o.trace) trace_message(u->c, uc_name(u), false, &answer, 1);
+  poke(u->c, u->sw_flag, answer);
+}
 void talk_mmio_answer(struct uc *u, u32 type, u32 data0) {
   // Only the first word is GuC's: the others keep the request (card-facts results.md).
   uc_later(u, uc_scaled(u, MMIO_TAKES), mmio_answered, 1u << 31 | type << 28 | (data0 & 0x0fffffff));
@@ -38,6 +41,7 @@ static void mmio_request(struct uc *u, u32 unused) {
   u32 w[4];
   for (int i = 0; i < 4; i++) w[i] = peek(u->c, u->sw_flag + i * 4);
   if (w[0] >> 31 || w[0] == 0) return;
+  if (u->c->o.trace) trace_message(u->c, uc_name(u), true, w, 4);
   const u32 type = FIELD(w[0], 30, 28);
   if (type != REQUEST) {
     say(u->c, WRONG, "%s is sent %08x by registers: of type %u, and by registers it takes requests (0) only "
@@ -112,6 +116,7 @@ static void read_ring(struct uc *u, u32 unused) {
     for (u32 i = 0; i < n; i++) w[i] = ring[(r->head + 1 + i) % r->words];
     r->head = (r->head + n + 1) % r->words;
     taken++;
+    if (u->c->o.trace) trace_message(u->c, uc_name(u), true, w, n);
     ask(u, (u16)(first >> 16), w, n);
   }
   free(ring);
@@ -221,6 +226,7 @@ static void flush(struct uc *u, u32 unused) {
       ggtt_write(u->c, r->at + r->tail * 4, &o->w[i], 4, uc_name(u));
       r->tail = (r->tail + 1) % r->words;
     }
+    if (u->c->o.trace) trace_message(u->c, uc_name(u), false, o->w, o->n);
     sent++;
     done++;
   }

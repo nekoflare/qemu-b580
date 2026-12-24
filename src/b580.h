@@ -256,8 +256,8 @@ void msi_send(struct card *c);
 void trace_register(struct card *c, bool write, u32 at, u32 v);
 void trace_entry(struct card *c, bool write, u32 page, u64 entry);
 void trace_config(struct card *c, bool write, u32 at, const u8 *bytes, u32 n);
-/** A message to GuC, or one of its own to the host: n words, the first one its header. */
-void trace_message(struct card *c, bool to_guc, const u32 *words, u32 n);
+/** A message to that GuC, or one of its own to the host: n words, the first one its header. */
+void trace_message(struct card *c, who_t guc, bool to_guc, const u32 *words, u32 n);
 /** Anything else that's worth a line: "bcs0 begins with context 3". */
 void trace(struct card *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 
