@@ -194,6 +194,8 @@ struct options {
 int vfu_listen(struct card *c, const char *path);
 /** Waits for QEMU's messages, at most `ns` (-1: until there's one), and answers those there are. */
 void vfu_serve(struct card *c, i64 ns);
+/** What's in --rom's file, and how much; NULL: there's none. */
+const u8 *rom_bytes(struct card *c, u64 *n);
 /** The card's one MSI. */
 void msi_send(struct card *c);
 

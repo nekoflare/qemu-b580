@@ -2,6 +2,7 @@
 // temperatures and clocks. What it all is at first is a real card's.
 #include "gt.h"
 #include <stdio.h>
+#include <string.h>
 
 /** What's written goes; GFX_MSTR_IRQ has the kind's bit for as long as one is there. */
 static u32 error_write(struct card *c, struct reg *r, u32 now, u32 old) {
@@ -17,6 +18,27 @@ static u32 posted_read(struct card *c, struct reg *r) {
 static u32 posted_write(struct card *c, struct reg *r, u32 now, u32 old) {
   ggtt_drained(c, false);
   return 0;
+}
+
+// --------------------------------------------------------------- the flash
+
+/**
+ * The option ROM, as display drivers read it from the flash (Linux's intel_rom.c): an address, then a read gives 4 bytes.
+ * Without --rom there's only a "$VBT" with nothing behind it: who looks for the video BIOS tables needn't go through 2 MiB
+ * of nothing, a word at a time, to learn that there are none.
+ */
+static u32 flash_read(struct card *c, struct reg *r) {
+  static const char none[8] = "$VBT";
+  u64 n;
+  const u8 *rom = rom_bytes(c, &n);
+  if (rom == NULL) {
+    rom = (const u8 *)none;
+    n = sizeof none;
+  }
+  const u32 at = peek(c, 0x102080);
+  u32 v = ONES;
+  if (at < n) memcpy(&v, rom + at, n - at < 4 ? n - at : 4);
+  return v;
 }
 
 // ------------------------------------------- the power controller's mailbox
@@ -74,6 +96,12 @@ void whole_new(struct card *c) {
   reg(c, 0x100174, "DEV_ERR_STAT_FATAL", 0, ONES)->write = error_write;
   reg(c, 0x100178, "DEV_ERR_STAT_NONFATAL", 0x00010000, ONES)->write = error_write;
   reg(c, 0x10017c, "DEV_ERR_STAT_CORRECTABLE", 0, ONES)->write = error_write;
+
+  reg(c, 0x102040, "PRIMARY_SPI_TRIGGER", 0, 0)->read = flash_read;
+  reg(c, 0x102080, "PRIMARY_SPI_ADDRESS", 0, ONES);
+  reg(c, 0x102084, "PRIMARY_SPI_REGIONID", 0, ONES);
+  reg(c, 0x102090, "SPI_STATIC_REGIONS", 0, 0);
+  reg(c, 0x1020c0, "OROM_OFFSET", 0, 0);
 
   reg(c, 0x1083a0, "SG_TILE_ADDR_RANGE", BIT(31) | (u32)(VRAM / GIB) << 8 | 1, 0);
   reg(c, 0x1080c0, "DSMBASE", (u32)VRAM_DSM, 0);

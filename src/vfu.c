@@ -96,6 +96,11 @@ int vfu_listen(struct card *c, const char *path) {
   return 0;
 }
 
+const u8 *rom_bytes(struct card *c, u64 *n) {
+  *n = c->vfu != NULL ? c->vfu->rom_size : 0;
+  return *n != 0 ? c->vfu->rom : NULL;
+}
+
 void msi_send(struct card *c) {
   const u64 one = 1;
   if (c->vfu->msi >= 0 && write(c->vfu->msi, &one, sizeof one) < 0) say(c, NOTE, "an MSI is lost");
