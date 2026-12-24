@@ -433,6 +433,7 @@ struct shading {
   struct draw *d;
   const struct prim *p;
   const struct square *squares;
+  u32 squares_n;
   /** Samples of each lane's pixel; and once they were tested, those that are left. */
   u16 cover[LANES], left[LANES];
   /** Which halves of the thread, 16 pixels each, a message came for yet. */
@@ -511,8 +512,31 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
   if ((s->tested & halves) != halves) {
     s->tested |= halves;
     u64 passed = 0;
+    // (Mostly nothing's left to be asked: they were tested, and the shader has no say in it.)
+    const bool as_covered = d->fast && !has_mask && !d->alpha_test && !d->alpha_to_coverage;
+    const bool tested = d->tests_first || (!d->depth.test && !d->depth.write && !d->stencil.test && !d->bounds);
+    u32 done = 0;
+    for (u32 h = 0; as_covered && h < lanes; h += 16) {
+      const u16 *const cover = &s->cover[first + h];
+      u16 *const left = &s->left[first + h];
+      const u32 in = m->lanes >> h & 0xffff;
+      _Alignas(32) u16 these[16];
+      for (u32 i = 0; i < 16; i++) these[i] = in >> i & 1 ? cover[i] : 0;
+      if (tested) memcpy(left, these, sizeof these);
+      else {
+        if (has_stencil || first + h >= s->squares_n * 4) continue;
+        const u32 from = (first + h) / 4, n = least(s->squares_n - from, 4);
+        struct square four[4];
+        memcpy(four, &s->squares[from], n * sizeof four[0]);
+        for (u32 q = 0; q < n; q++) memcpy(four[q].cover, &these[q * 4], 8);
+        if (!fast_test(w, d, s->p, four, n, has_z ? (const float *)(const void *)payload_at(m, z_at + h / 16) : NULL, true, left)) continue;
+      }
+      for (u32 i = 0; i < 16; i++) passed += (u32)__builtin_popcount(left[i]);
+      done |= 0xffffu << h;
+    }
     for (u32 i = 0; i < lanes && first + i < LANES; i++) {
       const u32 lane = first + i;
+      if (done >> i & 1) continue;
       s->left[lane] = 0;
       if (!(m->lanes >> i & 1) || s->cover[lane] == 0) continue;
       const struct square *q = &s->squares[lane / 4];
@@ -532,7 +556,7 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
       s->left[lane] = (u16)mask;
       passed += (u32)__builtin_popcount(mask);
     }
-    atomic_fetch_add(&d->passed, passed);
+    w->count.passed += passed;
   }
   if (nobody || w->reach.faulted) return !w->reach.faulted;
   const struct surface *surface = surface_by(w, s->user.shader, m, slot, "render target");
@@ -561,9 +585,18 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
     return !w->reach.faulted;
   }
   written_to_once(w, surface, z, level);
+  u32 written = 0;
+  for (u32 h = 0; d->fast && !d->fast_clear && h < lanes; h += 16) {
+    const u8 *color[4], *second[4];
+    for (u32 k = 0; k < 4; k++) {
+      color[k] = payload_at(m, color_at + k * grfs + h / 16);
+      second[k] = two ? payload_at(m, second_at + k * grfs + h / 16) : NULL;
+    }
+    if (fast_target(w, d, surface, b, z, &s->squares[(first + h) / 4], &s->left[first + h], m->lanes >> h & 0xffff, color, second)) written |= 0xffffu << h;
+  }
   for (u32 i = 0; i < lanes && first + i < LANES; i++) {
     const u32 lane = first + i, mask = s->left[lane];
-    if (!(m->lanes >> i & 1) || mask == 0) continue;
+    if (!(m->lanes >> i & 1) || mask == 0 || (written >> i & 1)) continue;
     const struct square *q = &s->squares[lane / 4];
     const u32 x = (u32)q->x + (lane & 1), y = (u32)q->y + (lane >> 1 & 1);
     union texel color, second = {.u = {0}};
@@ -595,7 +628,7 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
   const struct shader *ps = &d->ps[kernel];
   const bool wide = d->ps_wide[kernel];
   const u32 halves = wide ? 2 : 1, polygons = d->polygons[kernel];
-  struct shading s = {.user = {w, ps}, .d = d, .p = p, .squares = q};
+  struct shading s = {.user = {w, ps}, .d = d, .p = p, .squares = q, .squares_n = n};
   u32 pixels = 0, whole_squares = 0;
   for (u32 i = 0; i < n * 4; i++) {
     s.cover[i] = q[i / 4].cover[i % 4];
@@ -635,6 +668,19 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
       float *one = (float *)(void *)t->grf[at], *two = (float *)(void *)t->grf[at + 1];
       grf_given(t, at, 2);
       at += 2;
+      if (d->fast) {
+        double x[16], y[16];
+        for (u32 k = 0; k < 4; k++) {
+          const struct square *sq = &q[least(h * 4 + k, n - 1)];
+          for (u32 i = 0; i < 4; i++) {
+            const u8 *spot = spot_of(d, mode % 3, sq->cover[i], sq->sample);
+            x[k * 4 + i] = sq->x + (i32)(i & 1) + spot[0] / 16.0;
+            y[k * 4 + i] = sq->y + (i32)(i >> 1) + spot[1] / 16.0;
+          }
+        }
+        fast_shares(p, x, y, mode < 3, one, two);
+        continue;
+      }
       for (u32 i = 0; i < 16; i++) {
         const u32 lane = h * 16 + i;
         const struct square *sq = &q[least(lane / 4, n - 1)];
@@ -731,13 +777,24 @@ static void shade(struct worker *w, struct draw *d, const struct prim *p, const 
       for (u32 poly = 0; poly < polygons; poly++) memcpy(t->grf[at + i * polygons + poly], p->setup[i], GRF_BYTES);
     grf_given(t, at, grfs * polygons);
   }
-  atomic_fetch_add(&d->shaded, (u32)__builtin_popcount(pixels));
+  w->count.shaded += (u32)__builtin_popcount(pixels);
   if (!thread_run(w, t, NULL)) return;
   if (!s.tested)
     say(d->x->c, WRONG, "%s: a pixel shader ends without a render target write: the card hangs, as its pixels stay in the scoreboard",
         d->x->job.who);
 }
 
+static void shade_squares(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n) {
+  for (u32 i = 0; i < n && !w->reach.faulted;) {
+    // The wide kernel, if there's enough for it; else the other.
+    const u32 rest = n - i;
+    const u32 k = d->ps_there[0] && d->ps_there[1] ? ((rest > 4) == d->ps_wide[1]) : d->ps_there[1];
+    const u32 take = least(rest, d->ps_wide[k] ? 8 : 4);
+    shade(w, d, p, &q[i], take, k);
+    if (!pool_goes_on(w)) return;
+    i += take;
+  }
+}
 void pixel_shade(struct worker *w, struct draw *d, const struct prim *p, const struct square *squares, u32 n) {
   struct square left[32];
   u32 m = 0;
@@ -752,20 +809,64 @@ void pixel_shade(struct worker *w, struct draw *d, const struct prim *p, const s
       else if (!d->computes_depth && !d->computes_stencil && !d->stencil.write && !d->side_effects)
         q.cover[k] = pixel_test(w, d, p, x, y, q.cover[k], NULL, NULL, false) != 0 ? q.cover[k] : 0;
       any |= q.cover[k];
-      if (!d->shades) atomic_fetch_add(&d->passed, (u32)__builtin_popcount(q.cover[k]));
+      if (!d->shades) w->count.passed += (u32)__builtin_popcount(q.cover[k]);
     }
     if (any != 0) left[m++] = q;
   }
-  if (!d->shades) return;
-  for (u32 i = 0; i < m && !w->reach.faulted;) {
-    // The wide kernel, if there's enough for it; else the other.
-    const u32 rest = m - i;
-    u32 k = d->ps_there[0] && d->ps_there[1] ? ((rest > 4) == d->ps_wide[1]) : d->ps_there[1];
-    const u32 take = least(rest, d->ps_wide[k] ? 8 : 4);
-    shade(w, d, p, &left[i], take, k);
-    if (!pool_goes_on(w)) return;
-    i += take;
+  if (d->shades) shade_squares(w, d, p, left, m);
+}
+void pixel_shade_all(struct worker *w, struct draw *d, const struct prim *p, struct square *q, u32 n) {
+  const bool tests = d->depth.test || d->depth.write || d->stencil.test || d->bounds;
+  // (If the shader has a say in it, that's only to see which needn't be shaded at all.)
+  const bool looks = !d->tests_first && !d->computes_depth && !d->computes_stencil && !d->stencil.write && !d->side_effects;
+  if (tests && (d->tests_first || looks)) {
+    u32 m = 0;
+    for (u32 i = 0; i < n; i += 4) {
+      const u32 some = least(n - i, 4);
+      _Alignas(32) u16 left[16];
+      if (!fast_test(w, d, p, &q[i], some, NULL, d->tests_first, left))
+        for (u32 k = 0; k < some * 4; k++) {
+          const struct square *one = &q[i + k / 4];
+          left[k] = (u16)pixel_test(w, d, p, one->x + (i32)(k & 1), one->y + (i32)(k >> 1 & 1), one->cover[k & 3], NULL, NULL, d->tests_first);
+        }
+      for (u32 k = 0; k < some; k++) {
+        u64 any;
+        memcpy(&any, &left[k * 4], 8);
+        if (any == 0) continue;
+        struct square one = q[i + k];
+        for (u32 c = 0; c < 4; c++) one.cover[c] = d->tests_first || d->per_sample ? left[k * 4 + c] : left[k * 4 + c] != 0 ? one.cover[c] : 0;
+        q[m++] = one;
+      }
+    }
+    n = m;
   }
+  if (!d->shades) {
+    for (u32 i = 0; i < n; i++) {
+      u64 all;
+      memcpy(&all, q[i].cover, 8);
+      w->count.passed += (u32)__builtin_popcountll(all);
+    }
+    return;
+  }
+  if (!d->per_sample) {
+    shade_squares(w, d, p, q, n);
+    return;
+  }
+  // Each sample that some pixel has is a square of its own.
+  struct square some[32];
+  u32 m = 0;
+  for (u32 i = 0; i < n; i++)
+    for (u32 any = q[i].cover[0] | q[i].cover[1] | q[i].cover[2] | q[i].cover[3]; any != 0; any &= any - 1) {
+      struct square one = q[i];
+      one.sample = (u8)__builtin_ctz(any);
+      for (int k = 0; k < 4; k++) one.cover[k] &= 1u << one.sample;
+      some[m++] = one;
+      if (m < COUNT(some)) continue;
+      shade_squares(w, d, p, some, m);
+      if (!pool_goes_on(w)) return;
+      m = 0;
+    }
+  shade_squares(w, d, p, some, m);
 }
 
 // ---------------------------------------------------------------- clears

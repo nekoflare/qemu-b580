@@ -125,6 +125,9 @@ static void load_shaders(void) {
 
 struct target {
   u32 format, tile, pitch, bytes, align;
+  /** It's a 3D one, whose slices are the layers; and which channels of the shader's its own are (as the state has them; 0: as they come). */
+  bool deep;
+  u8 select[4];
 };
 struct corner {
   u32 header[4];
@@ -132,6 +135,8 @@ struct corner {
 };
 struct scene {
   u32 width, height, layers, level, samples_log2;
+  /** Rows from a layer to the next: of colors, and of depth and stencil. */
+  u32 layer, deep_layer;
   struct target target[2], depth, stencil;
   /** Hardware's: 1, 3 or 5; 0: none. */
   u32 depth_format;
@@ -195,15 +200,15 @@ static struct packed begin(u32 op) {
   } while (0)
 
 /** A surface's state, with levels and layers as the scene has them. */
-static void surface_put(u32 *w, const struct scene *s, const struct target *t, u64 at, u32 type) {
+static void surface_put(u32 *w, const struct scene *s, const struct target *t, u64 at) {
   memset(w, 0, 64);
-  put(w, SS_SurfaceType, type);
+  put(w, SS_SurfaceType, t->deep ? TYPE_3D : TYPE_2D);
   put(w, SS_SurfaceFormat, t->format);
   put(w, SS_TileMode, t->tile);
   put(w, SS_SurfaceHorizontalAlignment, t->align);
   put(w, SS_SurfaceVerticalAlignment, 1);
-  put(w, SS_SurfaceArray, s->layers > 1);
-  put(w, SS_SurfaceQPitch, 512 / 4);
+  put(w, SS_SurfaceArray, s->layers > 1 && !t->deep);
+  put(w, SS_SurfaceQPitch, s->layer / 4);
   put(w, SS_Width, s->width - 1);
   put(w, SS_Height, s->height - 1);
   put(w, SS_SurfacePitch, t->pitch - 1);
@@ -212,10 +217,11 @@ static void surface_put(u32 *w, const struct scene *s, const struct target *t, u
   put(w, SS_NumberOfMultisamples, s->samples_log2);
   put(w, SS_MIPCountLOD, s->level);
   put(w, SS_MipTailStartLOD, 14);
-  put(w, SS_ShaderChannelSelectRed, 4);
-  put(w, SS_ShaderChannelSelectGreen, 5);
-  put(w, SS_ShaderChannelSelectBlue, 6);
-  put(w, SS_ShaderChannelSelectAlpha, 7);
+  const bool plain = t->select[0] == 0;
+  put(w, SS_ShaderChannelSelectRed, plain ? 4 : t->select[0]);
+  put(w, SS_ShaderChannelSelectGreen, plain ? 5 : t->select[1]);
+  put(w, SS_ShaderChannelSelectBlue, plain ? 6 : t->select[2]);
+  put(w, SS_ShaderChannelSelectAlpha, plain ? 7 : t->select[3]);
   put(w, SS_SurfaceBaseAddress, at);
 }
 
@@ -225,7 +231,7 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
   u32 *const table = (u32 *)(void *)(m + STATES), *const dynamic = (u32 *)(void *)(m + DYNAMIC);
   for (u32 i = 0; i < 2; i++) {
     table[i] = 0x1000 + i * 64;
-    surface_put(&table[0x400 + i * 16], s, &s->target[i], FROM + BUFFERS + i * BUFFER, TYPE_2D);
+    surface_put(&table[0x400 + i * 16], s, &s->target[i], FROM + BUFFERS + i * BUFFER);
   }
   memcpy(&dynamic[0], s->blend, sizeof s->blend);
   memcpy(&dynamic[0x40], s->cc, sizeof s->cc);
@@ -269,10 +275,10 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
        put(w, DR_ClippedDrawingRectangleXMax, s->rectangle[2]), put(w, DR_ClippedDrawingRectangleYMax, s->rectangle[3]));
   SEND(OP_DB, put(w, DB_SurfaceType, s->depth_format != 0 ? TYPE_2D : TYPE_NULL); put(w, DB_SurfaceFormat, s->depth_format != 0 ? s->depth_format : 1);
        put(w, DB_TiledMode, s->depth.tile); put(w, DB_Width, s->width - 1); put(w, DB_Height, s->height - 1); put(w, DB_SurfacePitch, s->depth.pitch - 1);
-       put(w, DB_SurfaceQPitch, 1024 / 4); put(w, DB_MipTailStartLOD, 14); put(w, DB_LOD, s->level); put(w, DB_Depth, s->layers - 1);
+       put(w, DB_SurfaceQPitch, s->deep_layer / 4); put(w, DB_MipTailStartLOD, 14); put(w, DB_LOD, s->level); put(w, DB_Depth, s->layers - 1);
        put(w, DB_RenderTargetViewExtent, s->layers - 1); put(w, DB_SurfaceBaseAddress, FROM + BUFFERS + 2 * BUFFER); put(w, DB_DepthWriteEnable, 1));
   SEND(OP_SB, put(w, SB_SurfaceType, s->has_stencil ? TYPE_2D : TYPE_NULL); put(w, SB_TiledMode, s->stencil.tile); put(w, SB_Width, s->width - 1);
-       put(w, SB_Height, s->height - 1); put(w, SB_SurfacePitch, s->stencil.pitch - 1); put(w, SB_SurfaceQPitch, 1024 / 4); put(w, SB_MipTailStartLOD, 14);
+       put(w, SB_Height, s->height - 1); put(w, SB_SurfacePitch, s->stencil.pitch - 1); put(w, SB_SurfaceQPitch, s->deep_layer / 4); put(w, SB_MipTailStartLOD, 14);
        put(w, SB_SurfLOD, s->level); put(w, SB_Depth, s->layers - 1); put(w, SB_RenderTargetViewExtent, s->layers - 1);
        put(w, SB_SurfaceBaseAddress, FROM + BUFFERS + 3 * BUFFER); put(w, SB_StencilWriteEnable, 1));
   SEND(OP_DST, w[1] = s->dst[1]; w[2] = s->dst[2]; w[3] = s->dst[3]);
@@ -350,7 +356,7 @@ static void pitch_of(const struct scene *s, struct target *t, u32 across) {
   const u32 w = tile_width(t->tile, t->bytes, 1u << s->samples_log2);
   t->pitch = round_up((s->width + 64) * across * t->bytes, w);
 }
-static void random_scene(struct scene *s) {
+static bool random_scene(struct scene *s) {
   memset(s, 0, sizeof *s);
   const u32 size = below(4);
   s->width = size == 0 ? 1 + below(20) : 40 + below(260);
@@ -370,6 +376,9 @@ static void random_scene(struct scene *s) {
     t->bytes = bytes_of(t->format);
     t->tile = samples > 1 ? TILE64 : one_in(2) ? TILE4 : below(4);
     t->align = ONE_OF(1, 2, 3);
+    t->deep = samples == 1 && t->tile != TILE_X && one_in(6);
+    if (one_in(8))
+      for (int k = 0; k < 4; k++) t->select[k] = (u8)(4 + (k < 3 && one_in(2) ? 2 - k : k));
     pitch_of(s, t, 2);
   }
   s->depth_format = one_in(3) ? 0 : ONE_OF(1, 1, 1, 3, 5);
@@ -523,14 +532,17 @@ static void random_scene(struct scene *s) {
     s->draws++;
     at += n;
   }
+  // (Levels are below each other; tiles of 64 KiB have 256 rows at the most.)
+  s->layer = round_up(s->height * 2, 256);
+  s->deep_layer = round_up(s->height * 2 * (samples == 16 ? 4 : samples >= 4 ? 2 : 1), 256);
   for (u32 i = 0; i < BUFFERS_N; i++) {
     const struct target *t = i < 2 ? &s->target[i] : i == 2 ? &s->depth : &s->stencil;
-    const u64 rows = (u64)(i < 2 ? 512 : 1024) * s->layers + 512;
-    s->used[i] = (u32)least((u32)(rows * t->pitch * (i < 2 && t->tile == TILE64 ? samples : 1)), BUFFER);
+    if ((i == 1 && !two) || (i == 2 && s->depth_format == 0) || (i == 3 && !s->has_stencil)) continue;
+    const u64 bytes = (u64)(i < 2 ? s->layer : s->deep_layer) * (s->layers + 1) * t->pitch * (i < 2 ? samples : 1);
+    if (bytes > BUFFER) return false;
+    s->used[i] = (u32)bytes;
   }
-  if (!two) s->used[1] = 0;
-  if (s->depth_format == 0) s->used[2] = 0;
-  if (!s->has_stencil) s->used[3] = 0;
+  return true;
 }
 
 /** What's there before it's drawn: colors and depths that are some. */
@@ -642,10 +654,11 @@ static bool round_of(struct scene *s, u64 round, u64 *pixels, FILE *said) {
 static void plain_scene(struct scene *s, u32 w, u32 h) {
   memset(s, 0, sizeof *s);
   s->width = w, s->height = h, s->layers = 1;
-  s->target[0] = s->target[1] = (struct target){192, TILE4, round_up(w * 4, 128), 4, 1};
-  s->depth = (struct target){0, TILE4, round_up(w * 4, 128), 4, 1};
-  s->stencil = (struct target){0, TILE4, round_up(w, 128), 1, 1};
+  s->target[0] = s->target[1] = (struct target){.format = 192, .tile = TILE4, .pitch = round_up(w * 4, 128), .bytes = 4, .align = 1};
+  s->depth = (struct target){.tile = TILE4, .pitch = round_up(w * 4, 128), .bytes = 4};
+  s->stencil = (struct target){.tile = TILE4, .pitch = round_up(w, 128), .bytes = 1};
   s->depth_format = 1;
+  s->layer = s->deep_layer = 2048;
   s->transforms = true;
   s->topology = 4;
   u32 clip[4] = {0}, raster[5] = {0}, wm[2] = {0};
@@ -815,7 +828,8 @@ int main(int n, char **args) {
     // (Each round's chances are its own, so that it can be had again.)
     seed = (began * 1000003 + round) * 0x9e3779b97f4a7c15ull | 1;
     any();
-    random_scene(&s);
+    // (Some are too large for the memory there is.)
+    while (!random_scene(&s)) continue;
     bad += !round_of(&s, round, &pixels, said);
     if (only != NULL) break;
   }

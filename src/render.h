@@ -309,6 +309,10 @@ struct worker {
   struct thread *thread;
   /** Surfaces it read the states of, for this draw. */
   struct surfaces *surfaces;
+  /** What it counts by itself while it has some work: samples that passed, pixels that were shaded; threads, and their instructions. */
+  struct {
+    u64 passed, shaded, threads, instructions;
+  } count;
   /** For whoever's work it is. */
   void *own;
 };
@@ -323,6 +327,8 @@ void pool_stop(struct pool *p);
 /** For worker 0: has all of them do f, itself too, and waits for them. */
 void pool_all(struct worker *w, work_fn *f, void *arg);
 int pool_workers(const struct pool *p);
+/** Everything's drawn the plain way, a pixel at a time (B580_DRAW=slow): what's right is what comes of that. */
+bool pool_slowly(const struct pool *p);
 /** false: give up (a fault, or it's been called off). */
 bool pool_goes_on(struct worker *w);
 /** It can't go on: an address that isn't there, or what was said. */

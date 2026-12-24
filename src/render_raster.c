@@ -472,18 +472,32 @@ static void tile_of(struct worker *w, struct draw *d, const struct prim *p, i32 
     }
   if (n > 0) pixel_shade(w, d, p, squares, n);
 }
+/** The same at once, if it can be. */
+static void tile_at_once(struct worker *w, struct draw *d, const struct prim *p, i32 tx, i32 ty) {
+  struct square squares[TILE / 2 * TILE / 2];
+  const i32 n = fast_cover(d, p, tx, ty, squares);
+  if (n < 0) tile_of(w, d, p, tx, ty);
+  else if (n > 0) pixel_shade_all(w, d, p, squares, (u32)n);
+}
+/** What a worker counted of the draw goes to the others'. */
+static void add_counts(struct worker *w, struct draw *d) {
+  if (w->count.passed != 0) atomic_fetch_add(&d->passed, w->count.passed);
+  if (w->count.shaded != 0) atomic_fetch_add(&d->shaded, w->count.shaded);
+  w->count.passed = w->count.shaded = 0;
+}
 static void tiles(struct worker *w, void *arg) {
   struct draw *d = arg;
   const u32 across = (u32)(d->tiles[2] - d->tiles[0]), all = across * (u32)(d->tiles[3] - d->tiles[1]);
   for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < all;) {
-    if (!pool_goes_on(w)) return;
+    if (!pool_goes_on(w)) break;
     const i32 x = (d->tiles[0] + (i32)(n % across)) * TILE, y = (d->tiles[1] + (i32)(n / across)) * TILE;
     for (u32 i = 0; i < d->batch.ready; i++) {
       const struct prim *p = &d->batch.prims[i];
-      if (p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) tile_of(w, d, p, x, y);
+      if (p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) (d->fast ? tile_at_once : tile_of)(w, d, p, x, y);
       if (w->reach.faulted) break;
     }
   }
+  add_counts(w, d);
   pool_goes_on(w);
 }
 void raster_draw(struct worker *w, struct draw *d) {

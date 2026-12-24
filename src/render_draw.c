@@ -576,6 +576,7 @@ void draw_run(struct worker *w, void *arg) {
   struct draw *d = kept;
   d->x = x;
   d->state = &x->state;
+  d->fast = fast_there() && !pool_slowly(x->pool);
   d->passed = d->shaded = 0;
   d->batch.n = d->batch.vertices = 0;
   memset(d->batch.table, 0, sizeof d->batch.table);
