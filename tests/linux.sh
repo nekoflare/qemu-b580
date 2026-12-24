@@ -2,11 +2,12 @@
 # linux.sh NAME SECONDS [ARGUMENT...]: boots this computer's own kernel in a VM with the card, loads its xe driver, unmodified,
 # and powers off. Nothing of the computer's is passed to it, and its kernel, modules and firmware are only read; what's made of
 # them stays in tmp/. ARGUMENTs go on the kernel's command line ("xe.guc_log_level=5"; "drm.debug=0" to hear less);
+# "configfs.gt_types_allowed=primary" has it leave the media GT alone;
 # "test=store" runs tests/linux/store.c in the end, "after=SECONDS" waits so long before it looks at what there is.
 # MODULES="mei-gsc mtd-intel-dg" loads more than xe. What came of it: tmp/NAME-serial.txt (the guest's log), tmp/NAME-card.txt
 # (what the card said), tmp/NAME-monitor.ppm (what's on the monitor in the end).
 cd "$(dirname "$0")/.." || exit 1
-[ $# -ge 2 ] || { sed -n '2,7s/^# //p' "$0"; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,/^cd /s/^# //p' "$0"; exit 2; }
 H=$PWD N=$1 S=$2; shift 2
 K=/usr/lib/modules/$(uname -r); [ -r "$K/vmlinuz" ] || { echo "there's no kernel in $K"; exit 1; }
 R=tmp/$N-root; rm -rf "$R"; mkdir -p "$R"/{lib/firmware,modules,dev,proc,sys,tmp}

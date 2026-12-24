@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <linux/module.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,24 +77,59 @@ static void load(const char *file) {
   if (f >= 0) close(f);
 }
 
+/** xe's own settings that have to be there before it takes the card ("configfs.gt_types_allowed=primary": no media GT). */
+static bool configures(void) { return strstr(arguments, "configfs.") != NULL; }
+static bool write_file(const char *path, const char *text) {
+  const int f = open(path, O_WRONLY | O_CLOEXEC);
+  const bool done = f >= 0 && write(f, text, strlen(text)) == (ssize_t)strlen(text);
+  if (!done) tell("%s isn't written to %s: %s", text, path, strerror(errno));
+  if (f >= 0) close(f);
+  return done;
+}
+/** Where the card is on the bus: "0000:01:00.0", or NULL. */
+static const char *card(void) {
+  static char where[64];
+  char path[600], id[16];
+  DIR *d = opendir("/sys/bus/pci/devices");
+  where[0] = 0;
+  for (struct dirent *e; where[0] == 0 && d != NULL && (e = readdir(d)) != NULL;) {
+    snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/device", e->d_name);
+    read_file(path, id, sizeof id);
+    if (strcmp(id, "0xe20b") == 0) snprintf(where, sizeof where, "%.60s", e->d_name);
+  }
+  if (d != NULL) closedir(d);
+  return where[0] == 0 ? NULL : where;
+}
+static void configure(void) {
+  const char *where = card();
+  char at[200], path[300], value[256];
+  if (where == NULL) return;
+  mount("config", "/sys/kernel/config", "configfs", 0, NULL);
+  snprintf(at, sizeof at, "/sys/kernel/config/xe/%s", where);
+  if (mkdir(at, 0755) != 0) tell("%s isn't made: %s", at, strerror(errno));
+  for (const char *a = arguments; *a != 0; a += strcspn(a, " "), a += strspn(a, " ")) {
+    if (strncmp(a, "configfs.", 9) != 0) continue;
+    a += 9;
+    const int name = (int)strcspn(a, "= ");
+    snprintf(path, sizeof path, "%s/%.*s", at, name, a);
+    snprintf(value, sizeof value, "%.*s", (int)strcspn(a + name, " ") - 1, a + name + 1);
+    write_file(path, value);
+  }
+  const double began = seconds();
+  if (write_file("/sys/bus/pci/drivers/xe/bind", where)) tell("xe has the card, after %.1f s", seconds() - began);
+}
+
 static void what_there_is(void) {
   char path[600], text[4096];
   struct stat s;
-  // (The first PCI device of Intel's that's a B580.)
-  DIR *d = opendir("/sys/bus/pci/devices");
-  for (struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
-    snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/device", e->d_name);
-    read_file(path, text, sizeof text);
-    if (strcmp(text, "0xe20b") != 0) continue;
-    snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/driver", e->d_name);
-    const ssize_t n = readlink(path, text, sizeof text - 1);
-    text[n < 0 ? 0 : n] = 0;
-    tell("the card is %s, its driver %s", e->d_name, n < 0 ? "none" : strrchr(text, '/') + 1);
-  }
-  if (d != NULL) closedir(d);
+  const char *where = card();
+  snprintf(path, sizeof path, "/sys/bus/pci/devices/%s/driver", where != NULL ? where : "-");
+  const ssize_t n = readlink(path, text, sizeof text - 1);
+  text[n < 0 ? 0 : n] = 0;
+  tell("the card is %s, its driver %s", where != NULL ? where : "nowhere", n < 0 ? "none" : strrchr(text, '/') + 1);
   for (const char *const *p = (const char *const[]){"/dev/dri/card0", "/dev/dri/renderD128", "/dev/fb0", NULL}; *p != NULL; p++)
     tell("%s %s", *p, stat(*p, &s) == 0 ? "is there" : "isn't there");
-  d = opendir("/sys/class/drm");
+  DIR *d = opendir("/sys/class/drm");
   for (struct dirent *e; d != NULL && (e = readdir(d)) != NULL;) {
     char mode[4096];
     snprintf(path, sizeof path, "/sys/class/drm/%s/status", e->d_name);
@@ -140,8 +176,10 @@ int main(void) {
 
   char order[4096];
   read_file("/modules/order", order, sizeof order);
+  if (configures()) write_file("/sys/bus/pci/drivers_autoprobe", "0");
   for (char *rest = order, *m; (m = strsep(&rest, "\n")) != NULL;)
     if (*m != 0) load(m);
+  if (configures()) configure();
   const char *after = argument("after");
   sleep(after != NULL ? (unsigned)atoi(after) : 1);
   what_there_is();
