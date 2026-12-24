@@ -95,8 +95,9 @@ struct engine_state {
 };
 struct engines {
   struct engine_state all[ENGINES];
-  /** The main loop is going to come round. */
+  /** The main loop is going to come round, and when. */
   bool woken;
+  u64 wake_at;
 };
 static inline struct engine_state *state_of(struct card *c, enum engine e) { return &c->engines->all[e]; }
 static inline bool is_copy(const struct engine_state *e) { return e->info->guc_class == 3; }

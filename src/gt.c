@@ -136,10 +136,8 @@ static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
   if (now & ~9u) say(c, UNKNOWN, "GDRST (%x) is written %x: bit 0 is the whole GT, bit 3 GuC, others aren't known", r->at, now);
   if (now & 1) {
     c->gt->looked_at = 0;
-    if (gt == 0) {
-      engines_reset(c);
-      render_reset(c);
-    }
+    engines_reset_of(c, gt);
+    if (gt == 0) render_reset(c);
     regs_reset_of(c, gt);
     if (gt == 0) {
       tlb_forget_ggtt(c);

@@ -422,11 +422,17 @@ static bool turn(struct card *c, struct engine_state *e, u64 until) {
 }
 
 static void woken(struct card *c, void *arg) { c->engines->woken = false; }
-void engines_wake(struct card *c) {
-  if (c->engines->woken) return;
-  c->engines->woken = true;
-  later(c, 0, woken, NULL);
+/** The main loop comes round in so many ns at the latest. */
+static void wake_in(struct card *c, u64 ns) {
+  struct engines *all = c->engines;
+  const u64 at = now_ns(c) + ns;
+  if (all->woken && all->wake_at <= at) return;
+  if (all->woken) never(c, woken, NULL);
+  all->woken = true;
+  all->wake_at = at;
+  later(c, ns, woken, NULL);
 }
+void engines_wake(struct card *c) { wake_in(c, 0); }
 
 static bool runs(struct engine_state *e) { return e->descriptor != 0 && !e->stuck; }
 static bool work(struct card *c) {
@@ -448,11 +454,7 @@ static bool work(struct card *c) {
     if (runs(e) && e->pause != GOES_ON && e->until < next) next = e->until;
     now = now_ns(c);
   }
-  if (!more && next != ~0ull) {
-    never(c, woken, NULL);
-    c->engines->woken = true;
-    later(c, next > now ? next - now : 0, woken, NULL);
-  }
+  if (!more && next != ~0ull) wake_in(c, next > now ? next - now : 0);
   return more;
 }
 
@@ -524,12 +526,17 @@ void engines_new(struct card *c) {
   surfaces_new();
   work_add(c, work);
 }
-void engines_reset(struct card *c) {
+void engines_reset_of(struct card *c, int gt) {
   for (enum engine id = 0; id < ENGINES; id++) {
     struct engine_state *e = state_of(c, id);
+    if ((e->info->domain >= MEDIA) != (gt == 1)) continue;
     const struct engine_info *const info = e->info;
     memset(e, 0, sizeof *e);
     e->id = id;
     e->info = info;
   }
+}
+void engines_reset(struct card *c) {
+  engines_reset_of(c, 0);
+  engines_reset_of(c, 1);
 }
