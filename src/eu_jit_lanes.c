@@ -55,7 +55,14 @@ static bool plan_source(struct plan *p, u32 k) {
     p->from[k] = H_PART;
     return true;
   }
-  if (size != 4 || p->sort == LONG) return false;
+  if (p->sort == LONG) return false;
+  bool each_eight = in->where != NULL;
+  for (u32 n = 0; n < lanes && each_eight; n++) each_eight = in->where[n] == in->where[n & ~7u];
+  if (each_eight) {
+    p->from[k] = H_EACH;
+    return true;
+  }
+  if (size != 4) return false;
   p->from[k] = H_PICK;
   for (u32 n = 0; n < lanes; n++) {
     const u32 first = in->where != NULL ? in->where[n & ~7u] : in->at + (n & ~7u) * in->stride;
@@ -108,6 +115,11 @@ static bool plan_wide(struct plan *p, u32 grfs) {
     const struct operand *const o = &i->src[k];
     const struct input *const in = &s->src[k];
     const u32 size = type_size(o->type);
+    if (in->all != NULL && k == 1 && same_bits(in->all, 4) && (i->op != OP_MUL || o->type == UW) &&
+        (i->op == OP_MUL || type_signed(o->type) == type_signed(i->src[0].type))) {
+      p->from[k] = H_CONST;
+      continue;
+    }
     if (o->file != GRF || in->where != NULL || in->all != NULL) return false;
     if (k == 0 || i->op != OP_MUL ? size != 4 : o->type != UW) return false;
     if (k == 1 && size == 4 && type_signed(o->type) != type_signed(i->src[0].type)) return false;
@@ -181,7 +193,7 @@ static bool plan_lanes(struct plan *p, u32 grfs) {
     if (p->from[0] != H_CONST || p->from[1] != H_CONST || !same_bits(s->src[0].all, 4) || !same_bits(s->src[1].all, 4)) return false;
     break;
   case OP_MATH:
-    if (i->function != M_INV && i->function != M_SQRT) return false;
+    if (i->function != M_INV && i->function != M_SQRT && i->function != M_RSQ) return false;
     break;
   default: return false;
   }
@@ -214,7 +226,7 @@ static u32 source_at(const struct plan *p, u32 k, u32 g, u32 *bytes) {
   case H_DWORDS: *bytes = 16; return in->at + g * 16;
   case H_BYTES: *bytes = 8; return in->at + g * 8;
   case H_PICK: return (in->where != NULL ? in->where[8 * g] : in->at + 8 * g * in->stride) / CHUNK * CHUNK;
-  default: *bytes = type_size(p->s->i.src[k].type); return in->at;
+  default: *bytes = type_size(p->s->i.src[k].type); return p->from[k] == H_EACH ? in->where[8 * g] : in->at;
   }
 }
 static u32 sources_of(const struct plan *p) { return p->s->i.op == OP_MATH || p->sort == WIDE ? p->sort == WIDE ? 2 : 1 : p->s->i.sources; }
@@ -242,7 +254,11 @@ void jit_look_ahead(struct jit *j, struct plan *p, u32 n) {
     if (a->s->i.lanes != b->s->i.lanes || a->masked != b->masked || a->s->i.first != b->s->i.first) continue;
     if (a->s->i.src[0].type != b->s->i.src[0].type) continue;
     bool same = true;
-    for (u32 m = 0; m < 2; m++) same &= a->s->src[m].at == b->s->src[m].at && a->s->src[m].stride == b->s->src[m].stride;
+    for (u32 m = 0; m < 2; m++) {
+      const struct input *const x = &a->s->src[m], *const y = &b->s->src[m];
+      if (x->all != NULL || y->all != NULL) same &= x->all != NULL && y->all != NULL && *(const u32 *)x->all == (*(const u32 *)y->all & 0xffff);
+      else same &= x->at == y->at && x->stride == y->stride;
+    }
     if (!same) continue;
     b->pair = true;
     a->what = P_NOTHING;
@@ -391,13 +407,13 @@ static u32 mask_of(struct jit *j, u32 id) {
   return r;
 }
 /**
- * Whether a flag is set for eight lanes, from a byte of the flags on; enough: for those that run. (Flags are written and read by 16 bits at
+ * Whether a flag is set for eight lanes, from a byte of the flags on: for those that run by a mask, or all (NOBODY). (Flags are written and read by 16 bits at
  * most, but for 32 lanes: more than was written at once takes the CPU long to read again.)
  */
-static u32 flags_of(struct jit *j, u32 byte, bool enough) {
+static u32 flags_of(struct jit *j, u32 byte, u32 id) {
   const int there = j->where[KEY_FLAG + byte];
   u32 r;
-  if (there >= 0 && (enough || !j->hold[there].partial)) r = (u32)there;
+  if (there >= 0 && (!j->hold[there].partial || j->hold[there].mask == id)) r = (u32)there;
   else {
     r = take(j);
     u32 bits[8];
@@ -493,8 +509,9 @@ static struct rm numbers(struct jit *j, const struct plan *p, u32 k, u32 g, u32 
   const u32 r = take(j);
   switch (p->from[k]) {
   case H_ONE:
+  case H_EACH:
   case H_LANE: {
-    const bool one = p->from[k] == H_ONE;
+    const bool one = p->from[k] != H_LANE;
     settle(j, at, size, false);
     if (p->sort == LONG) {
       if (size == 8) one ? v2(j, V_ONE_Q, r, thread_at(at)) : x2(j, VEX(2, 1, 0, 0x7e), r, thread_at(at));
@@ -776,6 +793,26 @@ static u32 reckon(struct jit *j, const struct plan *p, u32 g, u32 id) {
     v3(j, V_DIV, r, r, a);
     return r;
   }
+  if (op == OP_MATH && i->function == M_RSQ) {
+    // By doubles, as eu_math16() has it: four lanes and four.
+    const double one = 1;
+    u64 ones[4];
+    for (u32 k = 0; k < 4; k++) memcpy(&ones[k], &one, 8);
+    const struct rm all = constant(j, ones);
+    const u32 x = in_register(j, a), r = take(j), low = take(j), up = take(j);
+    v2(j, VD_FROM_F, low, host(x));
+    v2i(j, VP_UPPER, x, host(up), 1);
+    v2(j, VD_FROM_F, up, host(up));
+    v2(j, VD_SQRT, low, host(low));
+    v2(j, VD_SQRT, up, host(up));
+    v2(j, V_LOADU, r, all);
+    v3(j, VD_DIV, low, r, host(low));
+    v3(j, VD_DIV, up, r, host(up));
+    v2(j, VD_TO_F, low, host(low));
+    v2(j, VD_TO_F, up, host(up));
+    v3i(j, VP_JOIN, r, low, host(up), 1);
+    return r;
+  }
   if (op == OP_MATH || op == OP_RNDU || op == OP_RNDD || op == OP_RNDE || op == OP_RNDZ || op == OP_FRC) {
     const u32 r = take(j);
     if (op == OP_MATH) {
@@ -854,7 +891,7 @@ static u32 reckon(struct jit *j, const struct plan *p, u32 g, u32 id) {
     x2(j, V_LOAD1, m, host(RAX));
     v3(j, VP_AND, m, m, bit);
     v3(j, VP_SAME, m, m, bit);
-  } else m = flags_of(j, flag_byte(i) + g, p->masked && !j->all);
+  } else m = flags_of(j, flag_byte(i) + g, p->masked && !j->all ? i->first / 8 + g : NOBODY);
   if (i->inverse) blend(j, r, b, in_register(j, a), m);
   else blend(j, r, a, in_register(j, b), m);
   return r;
@@ -892,7 +929,7 @@ void jit_mask(struct jit *j, const struct inst *i, bool predicated) {
 }
 /** Whether a predicate holds for a group: as it was before the instruction writes any flags. */
 static u32 holds_for(struct jit *j, const struct plan *p, const u32 *flag, u32 g) {
-  return p->conditional ? flag[g] : flags_of(j, flag_byte(&p->s->i) + g, p->masked && !j->all);
+  return p->conditional ? flag[g] : flags_of(j, flag_byte(&p->s->i) + g, p->masked && !j->all ? p->s->i.first / 8 + g : NOBODY);
 }
 /** Those of a group that are written: all ones or none each; -1: all of them. */
 static int who(struct jit *j, const struct plan *p, const u32 *flag, u32 g, u32 id) {
@@ -1123,6 +1160,7 @@ static void remember_flags(struct jit *j, const struct plan *p, const u32 *holds
     v2(j, V_LOAD, r, host(holds[g]));
     keep(j, r, KEY_FLAG + flag_byte(&p->s->i) + g, p->flags_after[g]);
     j->hold[r].partial = p->masked && !j->all;
+    j->hold[r].mask = (u8)(p->s->i.first / 8 + g);
     j->busy = before;
   }
 }
@@ -1218,7 +1256,7 @@ void jit_lanes(struct jit *j, const struct plan *p, u32 n) {
     }
     for (u32 g = groups; g < p->groups; g++) result[g] = result[0];
     if (p->predicated && p->conditional)
-      for (u32 g = 0; g < p->groups; g++) flag[g] = flags_of(j, flag_byte(i) + g, p->masked && !j->all);
+      for (u32 g = 0; g < p->groups; g++) flag[g] = flags_of(j, flag_byte(i) + g, p->masked && !j->all ? i->first / 8 + g : NOBODY);
     if (p->conditional) {
       const bool floats = type_float(i->dst.type);
       const u32 before = j->busy;
@@ -1240,7 +1278,7 @@ void jit_lanes(struct jit *j, const struct plan *p, u32 n) {
   }
   // What it read, and what of that's wanted again.
   for (u32 k = 0; k < sources_of(p); k++) {
-    if (p->from[k] == H_CONST || p->from[k] == H_ONE || p->from[k] == H_LANE) continue;
+    if (p->from[k] == H_CONST || p->from[k] == H_ONE || p->from[k] == H_EACH || p->from[k] == H_LANE) continue;
     for (u32 g = 0; g < p->groups; g++) {
       u32 bytes;
       const int r = j->where[source_at(p, k, g, &bytes) / CHUNK];

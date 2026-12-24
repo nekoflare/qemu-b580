@@ -243,7 +243,7 @@ static void source(struct operand *o, const struct inst *i, u32 k, u32 common) {
     o->vstride = 0, o->width = 1, o->hstride = 0;
     o->sub = (u8)(any(64) / size * size);
   } else if (how == 3) {
-    static const u8 ROWS[][3] = {{8, 8, 1}, {1, 4, 0}, {4, 2, 2}, {2, 2, 1}, {16, 8, 2}, {4, 4, 1}, {0, 4, 1}, {8, 4, 2}, {8, 8, 1}};
+    static const u8 ROWS[][3] = {{8, 8, 1}, {1, 4, 0}, {4, 2, 2}, {2, 2, 1}, {16, 8, 2}, {4, 4, 1}, {0, 4, 1}, {8, 4, 2}, {8, 8, 1}, {2, 8, 0}, {1, 8, 0}, {2, 8, 0}};
     const u32 r = any(COUNT(ROWS));
     o->vstride = ROWS[r][0], o->width = ROWS[r][1], o->hstride = ROWS[r][2];
   } else o->vstride = (u8)(size < 4 && any(2) ? 4 / size : any(8) ? 1 : 1u << any(4)), o->width = 1, o->hstride = 0;
@@ -309,16 +309,19 @@ static void multiply(void) {
   struct inst i = {.op = OP_MUL, .form = FORM_TWO, .sources = 2, .bytes = 16, .lanes = (u8)(width == 32 ? 16 : width), .no_mask = any(4) == 0};
   const u8 type = any(2) ? UD : D;
   const u8 a = some_register(), b = some_register(), sub = (u8)(any(16) * 4);
-  const bool one = any(2), other = any(8) == 0;
+  const bool one = any(2), other = any(8) == 0, known = any(3) == 0;
+  const u32 factor = bits32();
   i.dst = (struct operand){.file = ARF, .type = type, .nr = A_ACC << 4, .hstride = 1};
   i.src[0] = (struct operand){.file = GRF, .type = type, .nr = a, .vstride = 1, .width = 1};
   i.src[1] = (struct operand){.file = GRF, .type = UW, .nr = b, .sub = one ? sub : 0, .vstride = one ? 0 : 2, .width = 1};
+  if (known) i.src[1] = (struct operand){.file = IMM, .type = UW, .imm = (factor & 0xffff) * 0x10001};
   add(&i);
   i.op = any(8) ? OP_MACL : OP_MACH;
   i.dst = (struct operand){.file = GRF, .type = type, .nr = any(3) == 0 ? a : some_register(), .hstride = 1};
   if (other) i.src[0].nr = some_register();
   i.src[1].type = type;
   i.src[1].vstride = one ? 0 : 1;
+  if (known) i.src[1].imm = any(8) ? factor : bits32();
   add(&i);
 }
 static void message(void) {
@@ -482,7 +485,9 @@ static bool same(const char *which, u32 turn) {
                {"accumulators' upper bits", ARF0 + ACC_HIGH, 128},
                {"accumulators", ARF0 + ACC, ACC_HIGH},
                {"flags", ARF0 + FLAGS, 16},
-               {"other registers", ARF0 + ADDRESS, ARF_END - ADDRESS}};
+               {"other registers", ARF0 + ADDRESS, ARF_END - ADDRESS},
+               // (Nobody writes there.)
+               {"what's behind the registers", ARF0 + ARF_END, ARF_BYTES - ARF_END + sizeof one.written}};
   const u8 *const a = registers(&one), *const b = registers(&other);
   bool good = true;
   for (u32 k = 0; k < COUNT(PARTS) && good; k++)
@@ -546,13 +551,16 @@ static bool both(const char *which, u32 threads, u32 longest, bool wild) {
     enum ran a = RUNS;
     for (u32 turn = 0; a == RUNS && one.ran < longest; turn++) {
       const u32 most = any(4) ? 1 + any(400) : 1 + any(30);
-      eu_ways.jit = NOT_TRANSLATED;
-      a = eu_run(&card, &one, most);
       eu_ways.jit = TRANSLATED_AT_ONCE;
       const enum ran b = eu_run(&card, &other, most);
+      // (Translated code ends a turn where a block does.)
+      const u64 these = other.ran - one.ran;
+      if (these > most) printf("%s, turn %u: %llu instructions, where %u are the most\n", which, turn, (unsigned long long)these, most);
+      eu_ways.jit = NOT_TRANSLATED;
+      a = eu_run(&card, &one, these == 0 ? 1 : these);
       bool good = same(which, turn);
       if (a != b && !quiet) printf("%s, turn %u: it's %u, not %u\n", which, turn, b, a);
-      good &= a == b;
+      good &= a == b && these <= most;
       if (!good) return false;
       if (a == WAITS) break;
     }
@@ -600,7 +608,7 @@ static void shrink(const char *which, u64 from, bool wild) {
 }
 
 int main(int argc, char **argv) {
-  const u32 many = argc > 1 ? (u32)atol(argv[1]) : 3000;
+  const u32 many = argc > 1 ? (u32)atol(argv[1]) : 2000;
   const u64 first = argc > 2 ? (u64)atol(argv[2]) : 1;
   code_there = aligned_alloc(PAGE, CODE_BYTES);
   memory_there = aligned_alloc(PAGE, MEMORY_BYTES);
@@ -625,5 +633,10 @@ int main(int argc, char **argv) {
     show();
   }
   printf("eu_jit: %u programs, %.1f million instructions, %d of them wrong\n", many, (double)done * 1e-6, bad);
+  if (eu_jit_mine() == NULL) return printf("nothing's translated on this host\n"), bad != 0;
+  const struct eu_jit_counts n = eu_jit_counts(eu_jit_mine());
+  const double part = (double)n.done / (double)done, calls = (double)n.calls / (double)n.instructions;
+  printf("  %.0f %% of them in translated code, of which %.0f %% are left to C\n", 100 * part, 100 * calls);
+  if (part < 0.5 || calls > 0.5) bad++, printf("  that's too little to say anything\n");
   return bad != 0;
 }

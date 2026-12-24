@@ -788,6 +788,7 @@ static struct step *there(struct run *r, struct step *s, u32 from) {
   return next;
 }
 
+struct jit *eu_jit_mine(void) { return own()->jit; }
 u64 eu_special(void *run, struct step *s, u32 active) {
   struct run *const r = run;
   const struct inst *const i = &s->i;
@@ -796,17 +797,18 @@ u64 eu_special(void *run, struct step *s, u32 active) {
   if (i->predicate != P_NONE && i->op != OP_SEL) mask &= predicated(r->t, s);
   return special(r, s, mask);
 }
-/** Goes on in translated code, if there's some from s on. What's next then, or NULL: there's nothing. */
-static bool translated(struct run *r, struct step **s, u64 end, enum ran *ran) {
+/** Goes on in translated code, if there's some from s on. What's next then, or NULL: there's nothing. enough: the turn's to end there. */
+static bool translated(struct run *r, struct step **s, u64 end, enum ran *ran, bool *enough) {
   struct thread *const t = r->t;
-  struct whose w = {r->active, r->waiting, r->left, r};
+  struct whose w = {.active = r->active, .waiting = r->waiting, .left = r->left, .run = r};
   if (!eu_jit_run(mine->jit, r->c, t, (*s)->landing, &w, end - t->ran, ran)) return false;
   r->active = w.active;
   r->waiting = w.waiting;
   r->left = w.left;
   sort_lanes(r);
   r->before = NULL;
-  if (*ran == RUNS) *s = step_at(r->c, t, t->ip);
+  *enough = w.spent;
+  if (*ran == RUNS && !w.spent) *s = step_at(r->c, t, t->ip);
   return true;
 }
 /** So many instructions of its program were done one by one, by a thread that isn't looked at: once that's often it's translated. */
@@ -881,9 +883,11 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most) {
   while (t->ran < end && s != NULL) {
     if (!r.close) {
       const u64 before = t->ran;
-      if (s->landing != NULL && eu_ways.jit != NOT_TRANSLATED && translated(&r, &s, end, &ran)) {
+      bool enough;
+      if (s->landing != NULL && eu_ways.jit != NOT_TRANSLATED && translated(&r, &s, end, &ran, &enough)) {
         slowly -= t->ran - before;
-        if (ran != RUNS || s == NULL || t->ran >= end) break;
+        // (Those few that are left of the turn aren't done one by one, but in the next.)
+        if (ran != RUNS || s == NULL || t->ran >= end || enough) break;
       }
       s = hurry(&r, s, end);
       if (s == NULL || t->ran >= end) break;
