@@ -187,6 +187,9 @@ struct gpu *gpu_of(struct card *c) {
   c->gpu_none = false;
   return c->gpu = g;
 }
+void gpu_look(struct card *c) {
+  if (c->gpu != NULL) gpu_table_epoch(c->gpu->table);
+}
 void gpu_is_lost(struct gpu *g) {
   if (g->c->gpu_none) return;
   // (What it has isn't given back: nobody knows what it's still at.)

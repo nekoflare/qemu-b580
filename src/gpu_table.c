@@ -117,11 +117,18 @@ struct gpu_table {
   u64 now, epoch;
   struct space_table *spaces[SPACES];
   struct space_table *last;
-  /** Whether the space's table leads to copies; how long shaders have read memory where it is since that was last weighed, in ns, and
-   *  what of memory the copies there are would be, or are. */
+  /** Whether the space's table leads to copies: those that were found good in this epoch. How many there are. */
   bool copies;
   u32 copies_n;
-  u64 spent;
+  /** It leads to something that's only read where it is. */
+  bool direct;
+  /** How long shaders have read memory where it is, in ns: in this epoch, and since pieces were last copied for the first time. */
+  u64 spent, spent_in_all;
+  /** For tests: whatever's read is copied at once. */
+  bool eager;
+  /** The epoch that `spent` and `copies` are of. */
+  u64 told;
+  u64 copied, compared;
 };
 
 struct gpu_table *gpu_table_new(struct card *c, struct gpu_device *d) {
@@ -278,7 +285,9 @@ static void region_tell(struct gpu_table *t, struct space_table *s, u32 n) {
     row[i] = 0;
     if (piece != 0) {
       const struct piece *const p = &t->pieces[piece - 1];
-      const u64 at = t->copies && !p->written && p->epoch == t->epoch ? p->copy.at : p->there.at;
+      const bool copy = t->copies && !p->written && p->epoch == t->epoch;
+      const u64 at = copy ? p->copy.at : p->there.at;
+      t->direct |= !copy && !r->writes && !p->written;
       row[i] = (at + page * (u64)PAGE) | GPU_THERE | (r->writes && (r->to[i].page & MAY_WRITE) ? GPU_WRITES : 0);
       any = true;
     }
@@ -393,6 +402,106 @@ bool gpu_table_want(struct gpu_table *t, const struct space *space, u64 va, bool
   return r->to[page].piece != 0 && (!write || (r->to[page].page & MAY_WRITE) != 0);
 }
 
+// ---------------------------------------------------------------- copies
+
+/** What it takes to compare 2 MiB with its copy, and to make one, in ns (measured; see above). */
+enum { COMPARING = 150000, COPYING = 600000 };
+void gpu_table_epoch(struct gpu_table *t) { t->epoch++; }
+void gpu_table_eager(struct gpu_table *t) { t->eager = true; }
+u64 gpu_table_copied(const struct gpu_table *t) { return t->copied; }
+void gpu_table_spent(struct gpu_table *t, u64 ns) {
+  if (!t->direct) return;
+  t->spent += ns;
+  t->spent_in_all += ns;
+}
+/** Has the GPU copy so much of what's on this side of a piece's copy. */
+static bool copy_part(struct gpu_table *t, struct piece *p, u64 at, u64 bytes, bool *begun) {
+  if (!*begun) {
+    if (!gpu_begin(t->d)) return false;
+    gpu_together(t->d);
+    *begun = true;
+  }
+  gpu_copy(t->d, &p->same, at, &p->copy, at, bytes);
+  t->copied += bytes;
+  return true;
+}
+/** A piece's copy is what memory has now. */
+static bool copy_now(struct gpu_table *t, struct piece *p, bool *begun) {
+  if (p->copy.at == 0) {
+    if (!gpu_buffer_new(t->d, &p->copy, p->bytes, GPU_NEAR)) return false;
+    if (!gpu_buffer_new(t->d, &p->same, p->bytes, GPU_FAR)) {
+      gpu_buffer_free(t->d, &p->copy);
+      return false;
+    }
+    t->copies_n++;
+    memcpy(p->same.map, p->host, p->bytes);
+    if (!copy_part(t, p, 0, p->bytes, begun)) return false;
+  } else {
+    // Pages that have changed, as many as lie together in one go.
+    u8 *const same = p->same.map;
+    u64 from = 0, n = 0;
+    t->compared += p->bytes;
+    for (u64 at = 0; at < p->bytes; at += PAGE) {
+      if (memcmp(same + at, p->host + at, PAGE) == 0) continue;
+      memcpy(same + at, p->host + at, PAGE);
+      if (n != 0 && from + n != at) {
+        if (!copy_part(t, p, from, n, begun)) return false;
+        n = 0;
+      }
+      if (n == 0) from = at;
+      n += PAGE;
+    }
+    if (n != 0 && !copy_part(t, p, from, n, begun)) return false;
+  }
+  p->epoch = t->epoch;
+  return true;
+}
+/** Whether it's time to have copies of what's only read, or to look again whether those there are still hold: if so, that's done. */
+static void weigh(struct gpu_table *t, struct space_table *s) {
+  if (t->spent < COMPARING && !t->eager) return;
+  // What there is to do: pieces that aren't written, of regions that aren't.
+  static u64 seen[PIECES];
+  static u32 count;
+  count++;
+  u32 old = 0, new = 0;
+  for (int turn = 0; turn < 2; turn++) {
+    bool begun = false, good = true;
+    const bool makes = t->eager || t->spent_in_all >= (u64)new * COPYING;
+    if (turn == 1 && (old + (makes ? new : 0) == 0 || (!t->eager && t->spent < (u64)old * COMPARING))) return;
+    for (u32 i = 0; i < s->n; i++) {
+      const struct region *const r = s->regions[i];
+      for (u32 k = 0, last = 0; k < ROWS && !r->writes && good; k++) {
+        const u32 n = r->to[k].piece;
+        if (n == 0 || n == last) continue;
+        last = n;
+        struct piece *const p = &t->pieces[n - 1];
+        if (p->written || p->epoch == t->epoch || seen[n - 1] == count * 2ull + (u32)turn) continue;
+        seen[n - 1] = count * 2ull + (u32)turn;
+        const bool there = p->copy.at != 0;
+        if (turn == 0) {
+          old += there;
+          new += !there && t->copies_n + new < COPIES_MOST;
+        } else if (there || (makes && t->copies_n < COPIES_MOST)) good = copy_now(t, p, &begun);
+      }
+    }
+    if (turn == 0) continue;
+    if (begun && gpu_submit(t->d) == 0) return;
+    if (makes) t->spent_in_all = 0;
+    t->copies = true;
+    t->spent = 0;
+    t->direct = false;
+    for (u32 i = 0; i < s->n; i++) region_tell(t, s, i);
+  }
+}
+/** Copies of another epoch aren't used any more. */
+static void copies_hold(struct gpu_table *t, struct space_table *s) {
+  if (t->told == t->epoch) return;
+  t->told = t->epoch;
+  t->spent = 0;
+  if (!t->copies) return;
+  t->copies = false;
+  for (u32 i = 0; i < s->n; i++) region_tell(t, s, i);
+}
 bool gpu_table_ready(struct gpu_table *t, const struct space *space, struct gpu_push *push) {
   if (t->full || t->age != guest_age(t->c)) {
     drop_all(t);
@@ -412,6 +521,8 @@ bool gpu_table_ready(struct gpu_table *t, const struct space *space, struct gpu_
       region_tell(t, s, i);
     } else if (other) region_tell(t, s, i);
   }
+  copies_hold(t, s);
+  if (t->direct) weigh(t, s);
   push->table = s->hash.at;
   push->regions = s->slots_n - 1;
   return true;
@@ -437,7 +548,3 @@ void gpu_table_written(struct gpu_table *t, who_t who) {
     memset((u32 *)s->marks.map + m * ROWS, 0, ROWS * 4);
   }
 }
-
-// ---------------------------------------------------------------- copies
-
-void gpu_table_epoch(struct gpu_table *t) { t->epoch++; }

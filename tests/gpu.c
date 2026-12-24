@@ -308,6 +308,36 @@ static void guests(void) {
   munmap(here, PAGES * PAGE);
   close(fd);
 }
+/** What's read is copied: and copies are what memory was at the last flush, at the least. */
+static void copies(void) {
+  struct gpu *const g = open_gpu(adds);
+  gpu_table_eager(g->table);
+  u32 *const from = (u32 *)(void *)vram(c, from_at, 4 * MIB, "the test");
+  for (int turn = 0; turn < 4; turn++) {
+    memset(to_words(), 0xee, N * 4);
+    const u32 flush[6] = {0};
+    render_flush(c, &job, flush[0], flush[1]);
+    for (u32 i = (u32)turn; i < N; i += 5000) from[i] += 0x01010101;
+    OK(run(0, N / 16), "copies: a fault");
+    u32 bad = 0;
+    for (u32 i = 0; i < N; i++) bad += to_words()[i] != (from[i] ^ (i + 7));
+    OK(bad == 0, "copies: %u numbers are wrong", bad);
+  }
+  OK(gpu_table_copied(g->table) >= 2 * MIB && gpu_table_copied(g->table) < 16 * MIB, "copies: %llu KiB were copied", (unsigned long long)gpu_table_copied(g->table) / 1024);
+  // What's read is what's written: there's no copy of that.
+  const u32 groups[3] = {N / 64, 1, 1};
+  u32 *const before = malloc(N * 4);
+  for (int turn = 0; turn < 2; turn++) {
+    memcpy(before, to_words(), N * 4);
+    OK(walk(0, groups, TO, TO, false), "copies: a fault, in place");
+    u32 bad = 0;
+    for (u32 i = 0; i < N; i++) bad += to_words()[i] != (before[i] ^ (i + 7));
+    OK(bad == 0, "copies: %u numbers are wrong in place", bad);
+  }
+  free(before);
+  for (int turn = 0; turn < 4; turn++)
+    for (u32 i = (u32)turn; i < N; i += 5000) from[i] -= 0x01010101;
+}
 /** Without being told to always, whatever it decides. */
 static void rule(void) {
   struct gpu *const g = open_gpu(adds);
@@ -352,6 +382,7 @@ int main(int n, char **args) {
   tables();
   faults();
   guests();
+  copies();
   rule();
   all("translated", gpu_code, KERNELS, false);
   close_gpu();

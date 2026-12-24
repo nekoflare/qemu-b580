@@ -154,6 +154,7 @@ bool gpu_batch_run(struct gpu *g, struct gpu_batch *b, struct worker *w) {
       return false;
     }
     gpu_table_written(g->table, w->x->job.who);
+    gpu_table_spent(g->table, ns);
     g->dispatches++;
     g->ns += ns;
     all += ns;

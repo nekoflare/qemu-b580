@@ -243,6 +243,11 @@ void eu_look(struct card *c);
 /** A command invalidated the instruction cache. What was changed without that is said. */
 void eu_invalidate(struct card *c);
 
+// -------------------------------------------------------------------- gpu.c
+
+/** Memory may have changed for shaders to see it (a flush, a new batch, something that was waited for): the host's GPU has copies of some. */
+void gpu_look(struct card *c);
+
 // ------------------------------------------------------ display.c, window.c
 
 void display_new(struct card *c);

@@ -282,6 +282,7 @@ void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1) {
   struct context *x = &c->render->contexts[j->engine];
   const u32 w[2] = {flags0, flags1};
   x->job = *j;
+  gpu_look(c);
   if (on(w, PC_InstructionCacheInvalidateEnable)) eu_invalidate(c);
   if (on(w, PC_StateCacheInvalidationEnable)) x->walked = false;
   const bool flushed = on(w, PC_RenderTargetCacheFlushEnable) || on(w, PC_DepthCacheFlushEnable);
@@ -290,6 +291,7 @@ void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1) {
 }
 /** RESOURCE_BARRIER, Xe2's own: one stage waits for others, whose caches are written back or forget (anv: emit_resource_barrier()). */
 static void barrier(struct context *x, const u32 *w) {
+  gpu_look(x->c);
   const u32 stages = w[1], whose = w[2];
   const u32 kind = stages >> 30;
   if (kind == 1 || kind == 2)

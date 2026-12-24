@@ -17,3 +17,8 @@ void gpu_table_after(struct gpu_table *t);
 void gpu_table_written(struct gpu_table *t, who_t who);
 /** Memory may have been written by others, and shaders are to see that: copies aren't good any more until they were compared. */
 void gpu_table_epoch(struct gpu_table *t);
+/** How long the GPU was at a dispatch: what it has read from where it is may be worth a copy. */
+void gpu_table_spent(struct gpu_table *t, u64 ns);
+/** For tests: all that's read is copied at once. */
+void gpu_table_eager(struct gpu_table *t);
+u64 gpu_table_copied(const struct gpu_table *t);
