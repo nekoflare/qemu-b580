@@ -354,6 +354,54 @@ MI_FLUSH_DW looks at its bit 18 only if it has something to write afterwards
 (bits 15:14). Linux: emit_flush_invalidate() has MI_INVALIDATE_TLB always with
 MI_FLUSH_DW_OP_STOREDW.
 
+**... a context's descriptor is N ...**
+
+A descriptor is the GGTT address of the context's status page (bits 31:12)
+with what kind it is: bit 0 it's valid, 4:3 are 3 for 48 bits of addresses, 8
+it has page tables of its own. That's 119 in all. Linux: xe_lrc_init(),
+LRC_VALID.
+
+**... for its RING_CTL: bit 0 says there's a ring ...**
+
+RING_CTL (word b) is the ring's size less a page, in bytes, and bit 0: 3001
+for 16 KiB. Linux: xe_lrc_init().
+
+**... past the ring's end ...**
+
+RING_HEAD and RING_TAIL count bytes from the ring's beginning, and begin again
+at its size. Head and tail being the same means that the ring is empty: so
+it's never filled to the last byte. Linux: xe_lrc_ring_space().
+
+**... for its tables' top, and its descriptor says ...**
+
+PDP0 (words 31 and 33, the upper half first) is the root table's address in
+video memory, with the bits an entry that leads to a table has: 1b. Linux:
+xe_vm_pdp4_descriptor().
+
+**... empties the TLBs (bit 18) without a stall ...**
+
+PIPE_CONTROL's bit 18 only does it right with bit 20, a stall of the command
+streamer. Linux: emit_pipe_invalidate(). Mesa: iris_emit_raw_pipe_control().
+
+**... while GuC has one on it ...**
+
+Contexts are handed to an engine by GuC, or by its ports
+(RING_EXECLIST_CONTROL), as Linux does with force_execlist=1. Whoever does
+both has two that don't know of each other.
+
+**... rows of N bytes N bytes apart: they overlap ...**
+
+The pitch of a copy or a fill is how far apart rows begin, and has to be at
+least a row. In MEM_SET and MEM_COPY widths, heights and pitches are all given
+less one.
+
+**... the card may still carry out the old ones ...**
+
+Shaders' instructions are cached. Before new ones run where old ones were,
+PIPE_CONTROL's bit 11 (instruction cache invalidate) is needed. Linux has it
+in the ring before each batch: emit_pipe_invalidate(). Mesa puts new ones
+elsewhere.
+
 **... the compression's state of N, which isn't in video memory ...**
 
 Only video memory has room for what says how it's compressed. For the
