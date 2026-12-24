@@ -122,8 +122,8 @@ void guc_switched(struct card *c, enum engine e, u64 to, u64 away, bool fresh, u
  */
 enum { MEMORY_LINE = 24, MEMORY_CAUSE = 0xc5f4, MEMORY = 0xc65c, TLB_DONE = BIT(8), FAULTS = BIT(10), ANSWERS = BIT(11) };
 /**
- * The queues it gave for that at its start, by the GGTT, from what the ADS says of them (guc_um_init_params): where (31:12), how large (4 KiB,
- * twice as large for each in 3:1), and that it's on (bit 0); the upper half; its head, which it writes; and the tail, all in bytes.
+ * The queues it gave for that at its start, from what the ADS says of them (guc_um_init_params): where in video memory (31:12, base_dpa), how
+ * large (4 KiB, twice as large for each in 3:1), and that it's on (bit 0); the upper half; its head, which it writes; and the tail, in bytes.
  */
 enum { FAULT_QUEUE = 0xcf88, ANSWER_QUEUE = 0xcfa8, HEAD = 8, TAIL = 12 };
 /** How far the page faults' queue is written in memory: only when that's its tail it's read. (The others have no such register.) */
@@ -143,8 +143,10 @@ bool guc_tlb_done(struct card *c, int gt) {
 static bool memory_tells(struct ucode *k, u32 queue, const u32 *w, u32 bytes, u32 cause) {
   u32 *const q = &k->others[queue / 4];
   const u32 size = PAGE << FIELD(q[0], 3, 1), tail = q[TAIL / 4] % size, next = (tail + bytes) % size;
-  if (!(q[0] & 1) || q[1] != 0 || next == q[HEAD / 4] % size) return false;
-  if (!ggtt_write(k->u->c, (q[0] & 0xfffff000) + tail, w, bytes, "the card")) return false;
+  if (!(q[0] & 1) || next == q[HEAD / 4] % size) return false;
+  void *const to = vram(k->u->c, ((u64)q[1] << 32 | (q[0] & 0xfffff000)) + tail, bytes, uc_name(k->u));
+  if (to == NULL) return false;
+  memcpy(to, w, bytes);
   q[TAIL / 4] = next;
   if (queue == FAULT_QUEUE) k->others[FAULTS_THERE / 4] = next;
   memory_raise(k, cause);

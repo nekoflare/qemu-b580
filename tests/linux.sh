@@ -5,7 +5,7 @@
 # "configfs.gt_types_allowed=primary" has it leave the media GT alone;
 # "again=1" binds xe a second time, "after=SECONDS" waits so long before it looks at what there is; "cat=info,tile0/gt0/mocs"
 # shows files of the card's folder in debugfs. What's run in the end:
-#   test=store   tests/linux/store.c, which has only xe's own interface;
+#   test=store   tests/linux/store.c, which has only xe's own interface; hangs=1: with batches that never end, too;
 #   test=gl      the pictures of tests/mesa/gl.c, by this computer's own Mesa: iris, and its rasterizer to compare with
 #                ("only=clears,triangles,textures": those whose names begin so); test=zink: by OpenGL on Vulkan (anv);
 #   test=vulkan  tests/linux/compute.c, a compute shader on anv.

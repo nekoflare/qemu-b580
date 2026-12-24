@@ -279,7 +279,7 @@ int main(void) {
     if (strcmp(kind, "gl") == 0) draw(NULL);
     else if (strcmp(kind, "zink") == 0) draw("zink");
     else if (strcmp(kind, "vulkan") == 0) run((const char *const[]){"/compute", "/tmp/compute.ppm", NULL});
-    else run((const char *const[]){program, NULL});
+    else run((const char *const[]){program, argument("hangs") != NULL ? "hangs" : NULL, NULL});
     send();
   }
   // (xe switches the display off when the machine goes: tests/linux.sh takes its picture now.)
