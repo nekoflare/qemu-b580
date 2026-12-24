@@ -849,7 +849,7 @@ static void scenario(const char *all) {
   fprintf(stderr, "END %.6f ran 0\n", at_ms() / 1e3);
 }
 int main(int argc, char **argv) {
-  if (freopen(getenv("UC_SAID"), "w", stderr) == NULL) return 1;
+  if (getenv("UC_SAID") != NULL && freopen(getenv("UC_SAID"), "w", stderr) == NULL) return 1;
   setvbuf(stderr, NULL, _IONBF, 0); setvbuf(stdout, NULL, _IOLBF, 0);
   c->o.verbose = true; c->o.ucode = true; c->o.guc_log = getenv("UC_LOG") != NULL;
   card_new(c);
