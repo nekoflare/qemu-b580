@@ -74,8 +74,9 @@ static void set_up(void) {
   if (fd < 0 || ftruncate(fd, 256 << 20) != 0) bug("no memory");
   machine = mmap(NULL, 256 << 20, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (guest_map(c, SYSTEM, 256 * MIB, 0, fd, true) != 0) bug("the machine's memory isn't taken");
-  // PAT 1 is coherent.
+  // PAT 1 is coherent, and what's written by 2 may be compressed.
   poke(c, 0x4804, 2);
+  poke(c, 0x4808, 1 << 9);
   video = vram(c, DATA, 1, "the test");
 }
 
@@ -207,7 +208,7 @@ static void speed(void) {
 // ---------------------------------------------------------------- by chance
 
 /** What a program sees: two pieces of addresses, a hole after each; and the pages they may lead to. */
-enum { WINDOW = 2 << 20, VIDEO = 4 << 20, MACHINE = 1 << 20, STATE = VIDEO / 512 };
+enum { WINDOW = 2 << 20, VIDEO = 4 << 20, MACHINE = 1 << 20, STATE = VIDEO / 512, NOTED = VIDEO / 256 / 8 };
 static const u64 WINDOWS[2] = {VA, VA + 2 * WINDOW};
 static u8 *at_first, *by_slow;
 static FILE *said_to;
@@ -218,7 +219,7 @@ static const char *map_all(void) {
   static char how[100];
   unmap();
   for (u32 i = 0; i < COUNT(order); i++) order[i] = i;
-  const bool mixed = !one_in(4), twice = one_in(6), odd = one_in(6), machines = one_in(3), large = one_in(5);
+  const bool mixed = !one_in(4), twice = one_in(6), odd = one_in(6), machines = one_in(3), large = one_in(5), compressed = one_in(3);
   for (u32 i = COUNT(order) - 1; mixed && i > 0; i--) {
     const u32 j = below(i + 1), was = order[i];
     order[i] = order[j];
@@ -238,10 +239,11 @@ static const char *map_all(void) {
       if (kind == 1) *entry_of(va, 0) = 0x203;
       else if (machines && (machines_all || one_in(4))) map(va, SYSTEM + (u64)(twice ? page : i + w * 37) % (MACHINE / PAGE) * PAGE, false, kind != 2);
       else map(va, DATA + (u64)page * PAGE, true, kind != 2);
+      if (compressed && one_in(2) && (*entry_of(va, 0) & 0x801) == 0x801) *entry_of(va, 0) |= 1 << 4;
     }
   }
-  snprintf(how, sizeof how, "pages%s%s%s%s%s", mixed ? " mixed" : "", twice ? " twice" : "", odd ? " missing" : "", machines ? " of the machine's" : "",
-           large ? " large" : "");
+  snprintf(how, sizeof how, "pages%s%s%s%s%s%s", mixed ? " mixed" : "", twice ? " twice" : "", odd ? " missing" : "", machines ? " of the machine's" : "",
+           large ? " large" : "", compressed ? " compressed" : "");
   return how;
 }
 static u32 *put_address(u32 *w, u32 window, u32 grain) {
@@ -351,12 +353,48 @@ static void what_was_said(char *to, size_t room) {
   fseek(said_to, 0, SEEK_END);
   from = ftell(said_to);
 }
+/** What's noted of video memory, that something compressed it: a bit for each 256 bytes. */
+static void compressed(u8 *to) {
+  memset(to, 0, NOTED);
+  for (u32 i = 0; i < VIDEO / 256; i++) to[i / 8] |= (u8)(vram_is_compressed(c, DATA + i * 256) << i % 8);
+}
+static bool was_compressed[VIDEO / 256];
 static void fresh(void) {
   memcpy(video, at_first, VIDEO);
   memcpy(vram(c, VRAM_CCS + DATA / 512, STATE, "the test"), at_first + VIDEO, STATE);
   memcpy(machine, at_first + VIDEO + STATE, MACHINE);
+  // (Some of it was, before.)
+  vram_compressed(c, DATA, VIDEO, false);
+  for (u32 i = 0; i < 64; i++) vram_compressed(c, DATA + at_first[i * 2] * 0x3f00ull, at_first[i * 2 + 1] * 256ull, true);
+  for (u32 i = 0; i < VIDEO / 256; i++) was_compressed[i] = vram_is_compressed(c, DATA + i * 256);
   tlb_forget(c, ONES, 0, ~0ull);
   say_forget(c);
+}
+/**
+ * A page that either way has lost sight of it comes to again, by another of its bytes, and hears then, too, whether that's compressed, or notes that it
+ * is: so what's said of that depends on the order of things (compression() asks for it), and of what's noted only that it was written is asked here.
+ */
+static void leave_out_compression(char *words) {
+  char *to = words;
+  bool told = false;
+  for (char *line = words, *end; *line != 0; line = end) {
+    end = strchr(line, '\n');
+    end = end == NULL ? line + strlen(line) : end + 1;
+    const char was = *end;
+    *end = 0;
+    const bool of_it = strstr(line, "what compression made of it") != NULL;
+    told |= of_it;
+    const size_t n = of_it || (told && strstr(line, "said in all") != NULL) ? 0 : (size_t)(end - line);
+    *end = was;
+    memmove(to, line, n);
+    to += n;
+  }
+  *to = 0;
+}
+static bool rightly_noted(const u8 *slow, const u8 *fast) {
+  for (u32 i = 0; i < VIDEO / 256; i++)
+    if ((fast[i / 8] & ~slow[i / 8]) >> i % 8 & 1 && !was_compressed[i] && memcmp(by_slow + i * 256, at_first + i * 256, 256) == 0) return false;
+  return true;
 }
 static void by_chance(u32 rounds) {
   const size_t all = VIDEO + STATE + MACHINE;
@@ -386,6 +424,8 @@ static void by_chance(u32 rounds) {
     memcpy(by_slow, video, VIDEO);
     memcpy(by_slow + VIDEO, vram(c, VRAM_CCS + DATA / 512, STATE, "the test"), STATE);
     memcpy(by_slow + VIDEO + STATE, machine, MACHINE);
+    static u8 noted[2][NOTED];
+    compressed(noted[0]);
     fresh();
     copy_slowly = false;
     const u64 fast_before = copied_fast, slow_before = copied_slowly;
@@ -398,18 +438,51 @@ static void by_chance(u32 rounds) {
     say_summary(c, false);
     what_was_said(more, sizeof more);
     strncat(words[1], more, sizeof words[1] - strlen(words[1]) - 1);
+    compressed(noted[1]);
+    for (u32 k = 0; k < 2; k++) leave_out_compression(words[k]);
     const char *wrong = NULL;
     if (is != right) wrong = "how it ends";
     else if (memcmp(by_slow, video, VIDEO) != 0) wrong = "video memory";
     else if (memcmp(by_slow + VIDEO + STATE, machine, MACHINE) != 0) wrong = "the machine's memory";
     else if (memcmp(by_slow + VIDEO, vram(c, VRAM_CCS + DATA / 512, STATE, "the test"), STATE) != 0) wrong = "compression's state";
     else if (strcmp(words[0], words[1]) != 0) wrong = "what's said";
+    else if (!rightly_noted(noted[0], noted[1])) wrong = "what's noted as compressed";
     if (wrong == NULL) continue;
     checks_failed++;
     printf("%s isn't the same, round %u, seed %llu: %s; %s\n", wrong, i, (unsigned long long)began, name, how);
     if (strcmp(words[0], words[1]) != 0) printf("--- slow:\n%s--- fast:\n%s", words[0], words[1]);
   }
   printf("%u copies and fills, %u of them faults: all or some of %u were done fast, of %u slowly\n", rounds, results[FAULTED], fast, slow);
+}
+
+/** Of a page only what's really read is asked for, and only what's written is noted, wherever its first bytes are. */
+static void compression(void) {
+  static char words[1 << 16];
+  unmap();
+  for (u32 i = 0; i < 16; i++) map(VA + i * PAGE, DATA + i * PAGE, true, true);
+  for (u32 i = 8; i < 16; i++) *entry_of(VA + i * PAGE, 0) |= 1 << 4;
+  copy_slowly = false;
+  for (u32 tiled = 0; tiled < 2; tiled++)
+    for (u32 at = 0; at < 2; at++) {
+      // 1 KiB, or two rows of blocks, from 2 KiB into a page on, and either its beginning or that is compressed.
+      vram_compressed(c, DATA, VIDEO, false);
+      vram_compressed(c, DATA + at * 2048, 256, true);
+      tlb_forget(c, ONES, 0, ~0ull);
+      say_forget(c);
+      what_was_said(words, sizeof words);
+      const u32 plain[10] = {0x56820008, 1023, 0, 1023, 1023, AT(VA + 2048), AT(VA + 9 * PAGE + 2048)};
+      const u32 tiles[10] = {0x50800008 | 2 << 13 | 2 << 20, 3u << 24 | 32, 16 << 16, 24 << 16 | 32, AT(VA + 9 * PAGE), 16 << 16, 32, AT(VA)};
+      const u64 before = copied_fast;
+      check(run(tiled ? tiles : plain, 10, NULL) == DONE && copied_fast != before, "it isn't copied, or not fast");
+      what_was_said(words, sizeof words);
+      check((strstr(words, "what compression made of it") != NULL) == (at != 0), "of %s with compression at its byte %u it's said: %s",
+            tiled ? "a tile" : "a page", at * 2048, words[0] != 0 ? words : "nothing");
+      for (u32 i = 0; i < 16; i++) {
+        const bool is = vram_is_compressed(c, DATA + 9 * PAGE + i * 256), in = i >= 8 && i < 12;
+        check(!is || in, "%s: byte %u of what was written is noted, and it wasn't", tiled ? "a tile" : "a page", i * 256);
+        check(is || i != 8, "%s: nothing's noted where it was written first", tiled ? "a tile" : "a page");
+      }
+    }
 }
 
 /** Zeroes where there's no memory yet, with some pages here and there that were written to. */
@@ -440,6 +513,7 @@ int main(int argc, char **argv) {
   set_up();
   if (argc > 2) seed = strtoull(argv[2], NULL, 10);
   by_chance(argc > 1 ? (u32)atoi(argv[1]) : 3000);
+  compression();
   holes();
   return checks_failed != 0;
 }
