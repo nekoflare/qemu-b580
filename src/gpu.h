@@ -214,6 +214,16 @@ struct gpu_ask {
   u32 group, slm;
   bool barriers;
   struct gpu_given given[GPU_GIVEN];
+  /**
+   * Where its threads begin, in bytes. 0: at the start, with the registers that are given. Else they go on: those whose `hows` is GPU_STOPPED
+   * and whose `lefts` has this for its ip, and no others, with registers, flags, a0 and lanes' places as they were left there. (Lanes whose
+   * `at` is ip run.) It may be any instruction that a thread can stop at, and the one after such an instruction: what stops a program for the
+   * sampler, a pipeline of the runtime's own does for all threads at once, and then they go on. So a program becomes several modules, each
+   * from one such place to the next, which is also quicker to compile than all of the sampler's work within one.
+   *
+   * A thread that can't even begin leaves everything as it was, but for `why`, `address` and `more`.
+   */
+  u32 from;
   const struct gpu_can *can;
 };
 struct gpu_made {
@@ -224,7 +234,8 @@ struct gpu_made {
   u32 invocations, of_thread;
   /** The size of subgroups it wants, or 0. */
   u32 subgroup;
-  /** Registers that come back of a thread that stopped: a bit each. */
+  /** Registers that come back of a thread that stopped: a bit each. The same for all `from` of a program: whatever may be wanted at any place
+   *  a thread can stop at or go on from. */
   u64 kept[4];
   /** What the code needs that `can` may lack is its own to look at; what it can't do at all is said here, for the log. */
   char why[160];

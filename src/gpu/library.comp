@@ -3,11 +3,12 @@
 // by hand: the sampler's work, on the guest's own textures, as sampler.c,
 // surface.c and surface_texel.c do it. src/gpu/make.sh makes words of this
 // (library.h), which are part of the source: nobody needs a compiler of
-// GLSL's to build the card. gpu_library.c puts them into a translated shader,
-// which calls them by name; main() is only here as there has to be one.
+// GLSL's to build the card. gpu_code_sampler.c has them put into a translated
+// shader, which finds functions and variables that begin with library_ by
+// their names; main() is only here as there has to be one.
 //
-// What isn't here is said by `missing` not being 0: the thread stops then
-// before its message, and the CPU does that.
+// What isn't here is said by library_missing not being 0: the thread stops
+// then before its message, and the CPU does that.
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
@@ -52,28 +53,27 @@ const uint CH_NONE = 0, CH_UN = 1, CH_SN = 2, CH_SF = 3, CH_UF = 4, CH_UI = 5, C
 
 // ---------------------------------------------------------------- memory
 
-uint64_t table, slots;
-uint regions, slots_mask;
-/** What wasn't there: an address (a page's, a surface's state's), and why the thread stops. */
-uint64_t missing;
-uint missing_why;
+/** The push constants of these names (src/gpu.h). Whoever calls sets them, before each message. */
+uint64_t library_table, library_slots, library_surfaces, library_bindless, library_binding_table, library_dynamic, library_samplers;
+uint library_regions, library_slots_n;
+/** The message: its descriptors (`library_whole`: the extended one is all of a bindless surface's offset), lanes that run, how many it's for,
+ *  registers of parameters that it has, words 2 and 3 of its header (0: it has none). */
+uint library_descriptor, library_extended, library_whole, library_lanes, library_wide, library_count, library_head_2, library_head_3;
+/** Its parameters, in their order: of each, 32 lanes. And the answer: four components for each lane. */
+uint library_given[12 * 32];
+uint library_answer[4 * 32];
+/** What wasn't there: an address (a page's, a surface's state's) with bit 63, and why the thread stops. */
+uint64_t library_missing;
+uint library_missing_why;
+
 uint64_t seen_region;
 uint64_t seen_to;
 bool seen_large;
 
-void library_begin(uint64_t table_, uint regions_, uint64_t slots_, uint slots_mask_) {
-  table = table_;
-  regions = regions_;
-  slots = slots_;
-  slots_mask = slots_mask_;
-  missing = 0;
-  missing_why = 0;
-  seen_region = 0;
-}
 uint64_t missed(uint64_t what, uint why) {
-  if (missing == 0) {
-    missing = what | 1ul << 63;
-    missing_why = why;
+  if (library_missing == 0) {
+    library_missing = what | 1ul << 63;
+    library_missing_why = why;
   }
   return 0;
 }
@@ -84,7 +84,7 @@ uint64_t where(uint64_t va) {
   if (seen_region != region) {
     uint at = (region * 0x9e3779b1u) >> 12, n = 0;
     for (; n < PROBES; n++, at++) {
-      Region r = Table(table).r[at & regions];
+      Region r = Table(library_table).r[at & library_regions];
       if (r.region == 0) return missed(va, WHY_PAGE);
       if (r.region != region) continue;
       seen_region = region;
@@ -425,29 +425,23 @@ uvec4 selected(Surfaces s, uvec4 t) {
 }
 
 /** The surface of a state, made ready by the CPU: its address, or 0. */
-uint64_t library_surface(uint64_t state) {
-  state &= 0xfffffffffffful;
+uint64_t surface_of(uint64_t state) {
+  state &= 0xffffffffffc0ul;
   uint at = (uint(state >> 6) * 0x9e3779b1u) >> 12;
   for (uint n = 0; n < PROBES; n++, at++) {
-    Slot e = Slots(slots).s[at & slots_mask];
+    Slot e = Slots(library_slots).s[at & library_slots_n];
     if (e.state == state) return e.surface;
     if (e.state == 0) break;
   }
   return missed(state, WHY_SURFACE);
 }
-/** By the binding table. */
-uint64_t library_bound(uint64_t binding_table, uint64_t surfaces, uint slot) {
-  uint64_t va = binding_table + slot * 4, p = where(va & ~3ul);
-  if (p == 0) return 0;
-  return library_surface(surfaces + (Words(p).w[0] & ~63u));
-}
-/** What `flags` of library_sample() are: how the level is known, and what else there is. */
+/** What `flags` of sample_of() are: how the level is known, and what else there is. */
 const uint GROWS = 1, BIASED = 2, LEAST = 4, COMPARES = 8, GATHERS = 16, BY_LOD = 32;
 /**
  * A sample for one lane. at: u, v, r and, of cubes in an array, which one. lod: the level or the bias, the least level, the reference.
  * across and down: how much u, v and r change to the next pixel. more: bits 17:16: a gather's component.
  */
-uvec4 library_sample(uint64_t surface, uint64_t state, uint64_t dynamic, uint flags, vec4 at, vec3 lods, vec3 across, vec3 down, ivec3 move, uint more) {
+uvec4 sample_of(uint64_t surface, uint64_t state, uint64_t dynamic, uint flags, vec4 at, vec3 lods, vec3 across, vec3 down, ivec3 move, uint more) {
   Surfaces s = Surfaces(surface);
   if (surface == 0 || s.s.type == TYPE_NULL) return uvec4(0);
   uvec4 how = words4(state);
@@ -456,7 +450,7 @@ uvec4 library_sample(uint64_t surface, uint64_t state, uint64_t dynamic, uint fl
   bool edged = false;
   for (uint i = 0; i < 3; i++) edged = edged || wrap_of(how, i) == 4 || wrap_of(how, i) == 6;
   if (edged) border = words4(dynamic + (how.z & ~63u));
-  if (missing != 0) return uvec4(0);
+  if (library_missing != 0) return uvec4(0);
   if (s.s.type == TYPE_BUFFER || s.s.samples > 1) {
     missed(surface, WHY_ODD);
     return uvec4(0);
@@ -542,7 +536,7 @@ uvec4 library_sample(uint64_t surface, uint64_t state, uint64_t dynamic, uint fl
   return selected(s, o);
 }
 /** A texel as it is: x, y, z (a layer or a slice), the level, and which of its samples. */
-uvec4 library_fetch(uint64_t surface, ivec3 at, uint level, uint n) {
+uvec4 fetched(uint64_t surface, ivec3 at, uint level, uint n) {
   Surfaces s = Surfaces(surface);
   if (surface == 0 || s.s.type == TYPE_NULL) return uvec4(0);
   border = uvec4(0);
@@ -556,7 +550,7 @@ uvec4 library_fetch(uint64_t surface, ivec3 at, uint level, uint n) {
   return selected(s, t);
 }
 /** resinfo. */
-uvec4 library_size(uint64_t surface, uint lod) {
+uvec4 size_of(uint64_t surface, uint lod) {
   Surfaces s = Surfaces(surface);
   if (surface == 0 || s.s.type == TYPE_NULL) return uvec4(0);
   if (s.s.type == TYPE_BUFFER) return uvec4(s.s.width, 0, 0, 1);
@@ -567,10 +561,106 @@ uvec4 library_size(uint64_t surface, uint lod) {
                s.s.type == TYPE_3D ? minified(s.s.depth, level) : array && s.s.type != TYPE_1D ? s.s.layers : 0, s.s.levels);
 }
 
-void main() {
-  // (Each is called, so that it's there.)
-  library_begin(0, 0, 0, 0);
-  uint64_t s = library_surface(64) + library_bound(0, 0, 1);
-  uvec4 o = library_sample(s, 0, 0, 0, vec4(0), vec3(0), vec3(0), vec3(0), ivec3(0), 0) + library_fetch(s, ivec3(0), 0, 0) + library_size(s, 0);
-  if (o.x == 1) library_begin(0, 1, 0, missing_why);
+
+/** Where the parameters of a kind of message are, by the order Mesa's brw_sampler.c has them in (sampler.c's KINDS); -1: it has none. */
+struct Order {
+  int u, v, r, ai, bias, lod, mlod, ref, dudx, dudy, dvdx, dvdy, drdx, drdy, si, moves;
+};
+/** What a message is for. */
+const uint SAMPLES = 0, FETCHES = 1, GATHER = 2, ASKS_SIZE = 3;
+uint number(int i, uint lane, bool small, bool whole) {
+  if (i < 0 || uint(i) >= library_count) return 0;
+  uint v = library_given[uint(i) * 32 + lane];
+  if (!small) return v;
+  return whole ? uint(int(v << 16) >> 16) : floatBitsToUint(half_bits(v & 0xffff));
 }
+int signed_bits(uint v, uint at, uint n) { return int(v << (32 - n - at)) >> (32 - n); }
+
+/** All of a message. */
+void library_sampler() {
+  library_missing = 0;
+  seen_region = 0;
+  uint d = library_descriptor, type = (d >> 12 & 31) | (d >> 31) << 5, mode = (d >> 17 & 3) | (d >> 29 & 1) << 2, slot = d & 255;
+  bool small = mode >= 5;
+  Order o = Order(-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+  uint work = SAMPLES, flags = 0;
+  switch (type) {
+  case 0: o.u = 0, o.v = 1, o.r = 2, o.ai = 3, o.mlod = 4, flags = GROWS; break;
+  case 1: o.bias = 0, o.u = 1, o.v = 2, o.r = 3, o.mlod = 4, flags = GROWS; break;
+  case 2: o.lod = 0, o.u = 1, o.v = 2, o.r = 3; break;
+  case 3: o.ref = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, o.mlod = 5, flags = GROWS | COMPARES; break;
+  case 4: o.u = 0, o.dudx = 1, o.dudy = 2, o.v = 3, o.dvdx = 4, o.dvdy = 5, o.r = 6, o.mlod = 7, flags = GROWS; break;
+  case 5: o.ref = 0, o.bias = 1, o.u = 2, o.v = 3, o.r = 4, o.ai = 5, flags = GROWS | COMPARES; break;
+  case 6: o.ref = 0, o.lod = 1, o.u = 2, o.v = 3, o.r = 4, o.ai = 5, flags = COMPARES; break;
+  case 7: o.u = 0, o.v = 1, o.lod = 2, o.r = 3, work = FETCHES; break;
+  case 8: o.u = 0, o.v = 1, o.r = 2, o.ai = 3, work = GATHER; break;
+  case 10: o.lod = 0, work = ASKS_SIZE; break;
+  case 13: o.lod = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, work = GATHER; break;
+  case 14: o.bias = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, work = GATHER, flags = GROWS; break;
+  case 15: o.u = 0, o.v = 1, o.r = 2, o.ai = 3, work = GATHER, flags = GROWS; break;
+  case 16: o.ref = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, work = GATHER, flags = COMPARES; break;
+  case 24: o.u = 0, o.v = 1, o.r = 2, o.ai = 3; break;
+  case 25: o.ref = 0, o.u = 1, o.v = 2, o.r = 3, o.ai = 4, flags = COMPARES; break;
+  case 26: o.u = 0, o.v = 1, o.r = 2, work = FETCHES; break;
+  case 28: o.si = 0, o.u = 5, o.v = 6, o.r = 7, o.lod = 8, work = FETCHES; break;
+  case 30: o.si = 0, o.u = 2, o.v = 3, o.r = 4, o.lod = 5, work = FETCHES; break;
+  case 31: o.si = 0, o.u = 1, o.v = 2, o.r = 3, o.lod = 4, work = FETCHES; break;
+  case 32: o.u = 0, o.v = 1, o.r = 2, o.moves = 3, o.mlod = 4, flags = GROWS; break;
+  case 56: o.u = 0, o.v = 1, o.r = 2, o.moves = 3; break;
+  }
+  if (o.bias >= 0) flags |= BIASED;
+  if (o.lod >= 0) flags |= BY_LOD;
+  if (o.mlod >= 0 && uint(o.mlod) < library_count) flags |= LEAST;
+  uint64_t surface;
+  if (slot == 252 || library_whole != 0) surface = surface_of(library_bindless + (library_whole != 0 ? library_extended & ~63u : library_extended >> 12 << 6));
+  else {
+    uint64_t p = where(library_binding_table + slot * 4);
+    surface = p == 0 ? 0 : surface_of(library_surfaces + (Words(p).w[0] & ~63u));
+  }
+  if (library_missing != 0) return;
+  uint64_t state = (library_head_3 != 0xffffffff ? library_dynamic + (library_head_3 & ~31u) : library_samplers) + (d >> 8 & 15) * 16;
+  bool whole = work == FETCHES || work == ASKS_SIZE;
+  ivec3 move = ivec3(signed_bits(library_head_2, 8, 4), signed_bits(library_head_2, 4, 4), signed_bits(library_head_2, 0, 4));
+  for (uint l = 0; l < library_wide; l++) {
+    if ((library_lanes >> l & 1) == 0) continue;
+    uvec4 at = uvec4(number(o.u, l, small, whole), number(o.v, l, small, whole), number(o.r, l, small, whole), number(o.ai, l, small, whole)), t;
+    uint lod = number(o.lod >= 0 ? o.lod : o.bias, l, small, whole);
+    if (work == FETCHES) {
+      Surfaces s = Surfaces(surface);
+      if (s.s.type == TYPE_1D) t = fetched(surface, ivec3(int(at.x) + move.x, at.y, 0), lod, 0);
+      else t = fetched(surface, ivec3(at.xyz) + ivec3(move.xy, s.s.type == TYPE_3D ? move.z : 0), lod, number(o.si, l, small, whole));
+    } else if (work == ASKS_SIZE) t = size_of(surface, lod);
+    else {
+      vec3 across = vec3(0), down = vec3(0);
+      if (o.dudx >= 0) {
+        across = uintBitsToFloat(uvec3(number(o.dudx, l, small, false), number(o.dvdx, l, small, false), 0));
+        down = uintBitsToFloat(uvec3(number(o.dudy, l, small, false), number(o.dvdy, l, small, false), 0));
+      } else if ((flags & GROWS) != 0) {
+        uint q = l & ~3u;
+        vec3 a = uintBitsToFloat(uvec3(number(o.u, q, small, false), number(o.v, q, small, false), number(o.r, q, small, false)));
+        across = uintBitsToFloat(uvec3(number(o.u, q + 1, small, false), number(o.v, q + 1, small, false), number(o.r, q + 1, small, false))) - a;
+        down = uintBitsToFloat(uvec3(number(o.u, q + 2, small, false), number(o.v, q + 2, small, false), number(o.r, q + 2, small, false))) - a;
+      }
+      if (o.moves >= 0) {
+        uint m = number(o.moves, l, false, false);
+        move = ivec3(signed_bits(m, 0, 4), signed_bits(m, 4, 4), signed_bits(m, 8, 4));
+      }
+      vec3 lods = uintBitsToFloat(uvec3(lod, number(o.mlod, l, small, false), number(o.ref, l, small, false)));
+      vec4 place = uintBitsToFloat(at);
+      if (work == SAMPLES && (o.lod >= 0 || o.bias >= 0) && Surfaces(surface).s.type == TYPE_CUBE && (Surfaces(surface).s.flags & IS_ARRAY) != 0) {
+        // (The level shares its word with which cube it is.)
+        uint both = small ? 0 : lod;
+        place.w = float(both & 511);
+        lods.x = uintBitsToFloat(both & ~511u);
+      }
+      t = sample_of(surface, state, library_dynamic, flags | (work == GATHER ? GATHERS : 0), place, lods, across, down, move, library_head_2);
+    }
+    if (library_missing != 0) return;
+    if ((d >> 30 & 1) != 0) {
+      bool f = (Surfaces(surface).s.flags & IS_FLOATS) != 0 || Surfaces(surface).s.type == TYPE_NULL;
+      for (int k = 0; k < 4; k++) t[k] = f ? packHalf2x16(vec2(uintBitsToFloat(t[k]), 0)) & 0xffff : t[k] & 0xffff;
+    }
+    for (uint k = 0; k < 4; k++) library_answer[l * 4 + k] = t[k];
+  }
+}
+void main() { library_sampler(); }
