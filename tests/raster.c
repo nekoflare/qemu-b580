@@ -14,7 +14,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -974,9 +973,8 @@ int main(int n, char **args) {
   card_with("eight threads", "8", "", SHADERS_SOME);
   for (u32 i = 0; i < cards_n; i++) cards[i]->c.o.verbose = true;
   load_shaders();
-  mkdir("tmp", 0777);
-  FILE *said = fopen("tmp/raster-said.txt", "w+");
-  if (said == NULL || dup2(fileno(said), 2) < 0) return printf("no tmp/raster-said.txt\n"), 1;
+  FILE *said = tmpfile();
+  if (said == NULL || dup2(fileno(said), 2) < 0) return printf("no file for what's said\n"), 1;
   static struct scene s;
   u64 pixels = 0, round = only != NULL ? strtoull(only, NULL, 0) : 1;
   u32 bad = 0;
