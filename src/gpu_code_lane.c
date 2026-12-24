@@ -536,6 +536,14 @@ static bool can_be_own(const struct gc *g, const struct gc_step *step) {
   const struct inst *const i = &step->i;
   if (i->lanes < 2 || step->halves || i->first + i->lanes > (int)g->a->lanes) return false;
   if (gc_sets_flags(i) && (half_of(g, i) == ONES || i->lanes < 8)) return false;
+  // One that leaves something in accumulators as it goes, lane after lane, and reads other lanes' by name: a later lane sees what's new.
+  const bool leaves = i->op == OP_ADDC || i->op == OP_SUBB || i->op == OP_MACH || i->op == OP_MACL;
+  for (u32 k = 0; k < i->sources && leaves; k++) {
+    const struct operand *const o = &i->src[k];
+    if (o->file != ARF || o->nr >> 4 != A_ACC) continue;
+    for (u32 n = 0; n < i->lanes; n++)
+      if (type_size(o->type) != 4 || eu_lane(g->who, i, o, true, n) != (i32)(ARF0 + ACC + (n + i->first % 16) * 4 % 1024)) return false;
+  }
   // What isn't among the registers here (sr0 and its like) is the same for all lanes, or they're done one after the other.
   for (u32 k = 0; k < i->sources; k++) {
     const struct operand *const o = &i->src[k];
@@ -767,6 +775,13 @@ void gl_leave(struct gc *g, const u8 *live) {
     }
     spv_fi(s, merge);
   }
+  // Where each lane's own part of a row of them is, by how far they're apart.
+  u32 rows[17] = {0};
+  bool strides[17] = {0};
+  for (u32 w = 0; w < g->a->grfs * 16; w++)
+    if (!done[w]) strides[l->now[w].stride] = true;
+  for (u32 n = 1; n <= 16; n *= 2)
+    if (strides[n]) rows[n] = MAKE(s, OpIAdd, T(U64_), to, MAKE(s, OpUConvert, T(U64_), spv_mul(s, l->lane, N(n))));
   for (u32 w = 0; w < g->a->grfs * 16; w++) {
     if (done[w]) continue;
     const struct gc_home h = l->now[w];
@@ -790,9 +805,15 @@ void gl_leave(struct gc *g, const u8 *live) {
     const i32 step = (i32)h.stride, first = (i32)__builtin_ctz(mine);
     bool orderly = true;
     for (u32 n = 0; n < lanes; n++) orderly &= !(mine >> n & 1) || far[n] == far[first] + ((i32)n - first) * step;
-    for (u32 n = 0; n < lanes && orderly; n++) far[n] = far[first] + ((i32)n - first) * step;
     const u32 only = mine == every(g) ? 0 : spv_if(s, is_in(g, mine));
-    const u32 at = MAKE(s, OpIAdd, T(U64_), to, MAKE(s, OpSConvert, T(U64_), gl_by_lane(g, far))), v = spv_load(s, T(U32_), variable(g, h, part));
+    // (What's different for each word is a constant then, and nothing has to be kept for this all through the program.)
+    u32 at;
+    if (orderly) {
+      u32 *const row = &rows[h.stride];
+      if (*row == 0) gc_fail(g, "a stride that isn't one");
+      at = MAKE(s, OpIAdd, T(U64_), *row, spv_u64(s, (u64)(i64)(far[first] - first * step)));
+    } else at = MAKE(s, OpIAdd, T(U64_), to, MAKE(s, OpSConvert, T(U64_), gl_by_lane(g, far)));
+    const u32 v = spv_load(s, T(U32_), variable(g, h, part));
     if (size == 4) spv_poke(s, T(U32_), at, v, 4);
     else {
       spv_capability(s, size == 2 ? CanStorage16 : CanStorage8);
