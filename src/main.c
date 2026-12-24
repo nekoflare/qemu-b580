@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t ends;
@@ -151,6 +152,8 @@ int main(int n, char **args) {
     return 1;
   }
   fprintf(stderr, "an Arc B580 waits for QEMU at %s\n", c->o.socket);
+  // (The kernel lets sleeps last 50 us longer than they were asked for, which is longer than most of what the card waits for.)
+  prctl(PR_SET_TIMERSLACK, 1000);
   const char *why = "it was told to, by a signal";
   while (!ends) {
     i64 next = card_turn(c);
