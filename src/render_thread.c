@@ -133,6 +133,7 @@ bool thread_run(struct worker *w, struct thread *t, bool *waits) {
     default:
       // (Why was said, with the instruction.)
       if (t->faulted) pool_fault(w, t->fault, t->writing, "a shader's message met an address that isn't there");
+      else if (w->reach.faulted) pool_goes_on(w);
       else pool_fault(w, 0, false, "a shader's thread is stuck");
       return false;
     }

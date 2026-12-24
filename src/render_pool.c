@@ -278,6 +278,7 @@ enum result pool_start(struct pool *p, struct context *x, work_fn *f, void *arg)
   }
   return pool_more(p);
 }
+u64 pool_faulted(const struct pool *p) { return p->fault; }
 void pool_stop(struct pool *p) {
   if (!atomic_load(&p->busy)) return;
   atomic_store(&p->off, true);

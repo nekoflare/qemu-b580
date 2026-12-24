@@ -66,6 +66,7 @@ void render_reset(struct card *c) {
     r->contexts[e].written_n = 0;
   }
 }
+u64 render_faulted(const struct card *c) { return pool_faulted(c->render->pool); }
 void render_stop(struct card *c, enum engine e) {
   struct render *r = c->render;
   if (r->working == &r->contexts[e]) pool_stop(r->pool);

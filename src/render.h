@@ -327,6 +327,10 @@ enum result pool_more(struct pool *p);
 bool pool_busy(struct pool *p);
 /** What's being worked on is given up. */
 void pool_stop(struct pool *p);
+/** Where the last one that was FAULTED met its fault. */
+u64 pool_faulted(const struct pool *p);
+/** The same of a card (for tests). */
+u64 render_faulted(const struct card *c);
 /** For worker 0: has all of them do f that come, itself too, and waits until they're through. f shares the work out by itself. */
 void pool_all(struct worker *w, work_fn *f, void *arg);
 /** The same, for so many of them at the most. */
