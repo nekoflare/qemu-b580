@@ -40,7 +40,11 @@ enum {
 static const u32 PACK[] = {
 #include "gpu/pack.h"
 };
-struct gpu_pipeline *gpu_pack_new(struct gpu_device *d) { return gpu_pipeline_new(d, PACK, COUNT(PACK), 0, NULL, 0); }
+struct gpu_pipeline *gpu_pack_new(struct gpu_device *d) {
+  struct gpu_pipeline *const p = gpu_pipeline_new(d, PACK, COUNT(PACK), 0, NULL, 0);
+  gpu_name(d, p, "pack");
+  return p;
+}
 struct packing {
   u64 starts, hows, lefts, registers, briefs, wanted;
   u32 threads, kept, packed, ip[2], many[2];

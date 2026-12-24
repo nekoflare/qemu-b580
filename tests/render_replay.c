@@ -275,6 +275,10 @@ static int times(const char *name, int counter) {
     if (counter >= 0 && read(counter, &n1, 8) != 8) counter = -1;
     const double used = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
     if (i == 0) first = took;
+    if (getenv("GPU_TIMES") != NULL) {
+      fprintf(stderr, "-- time %d: %.1f ms, %.1f of the CPU's\n", i, took * 1e3, used * 1e3);
+      gpu_summary(c);
+    }
     // (Only if there's no other the first is one of them.)
     if (i == 1) wall = cpu = 1e9, count = 1e18;
     if (took < wall) wall = took;

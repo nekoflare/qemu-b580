@@ -255,8 +255,8 @@ struct gpu_made {
  */
 bool gpu_code(const struct gpu_ask *a, struct gpu_made *m);
 /**
- * Which registers are still wanted of a thread that's at `ip`, where it stopped: a bit each, all of them among `kept`. false: that's no such
- * place, or something else is wanted there but flags. Of threads there no more than these come back.
+ * Which registers are still wanted of a thread that's at `ip`, where it stopped, all of its lanes: a bit each, all of them among `kept`. false:
+ * that's no such place, or something else is wanted there but flags. Of threads there no more than these come back.
  */
 bool gpu_code_wants(const struct gpu_ask *a, u32 ip, u64 regs[4]);
 /** What the runtime calls: gpu_code(), or what a test has instead. */

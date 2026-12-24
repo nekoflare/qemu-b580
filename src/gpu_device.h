@@ -61,3 +61,6 @@ void gpu_dispatch(struct gpu_device *d, const struct gpu_pipeline *p, const void
 u64 gpu_submit(struct gpu_device *d);
 /** Waits until they're done, and all the GPU wrote is seen by the CPU. ns: how long the GPU was at it (NULL: whatever). false: it's lost. */
 bool gpu_wait(struct gpu_device *d, u64 number, u64 *ns);
+/** With $GPU_TIMES set each dispatch's time is taken: what a pipeline is called there; and to say how long each took, all in all since the last time. */
+void gpu_name(struct gpu_device *d, const struct gpu_pipeline *p, const char *name);
+void gpu_times(struct gpu_device *d);
