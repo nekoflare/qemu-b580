@@ -43,9 +43,15 @@ With `--gpu` compute and pixel shaders are translated to SPIR-V, and the host's
 GPU runs many of their threads at once, if it has Vulkan 1.3. The rest stays as
 it is: vertices, triangles, tests of depth and stencil, blending, everything
 that's written to targets, and what comes out is the same but for the last bits
-of math functions, and of what a texture's filter rounds. Shaders that can't be translated run on the CPU, and so do
-those that are faster there: that's measured all the time. A thread that meets
-something the GPU can't do stops there, and the CPU goes on with it.
+of math functions, and of what a texture's filter rounds. (Ray tracing makes more
+of those: a ray that grazes an edge meets something else.) Shaders that can't be
+translated run on the CPU, and so do those that are faster there: that's measured
+all the time, and a shader that loses is tried again only now and then. A thread
+that meets something the GPU can't do stops there, and the CPU goes on with it.
+
+A shader is translated and compiled beside, on a thread of its own, and the CPU
+runs it until that's done: a second or less for most, half a minute for the
+largest. It's kept in `$XDG_CACHE_HOME/qemu-b580/pipelines` for the next time.
 
 What a driver does wrong is told all the same: the first threads of each shader
 and one in 256 after them are run on the CPU, and looked at closely. `--shaders
@@ -53,7 +59,9 @@ all` has all of them there, and leaves the GPU nothing to do.
 
 | Variable | |
 |---|---|
-| `GPU_SAYS=1` | which programs were translated, and why others weren't |
+| `GPU_SAYS=1` | which programs were translated, and why others weren't; `draws`: how long each draw took, too, and how long it would have by the CPU |
+| `GPU_TIMES=1` | how long each dispatch took, by program |
+| `GPU_CACHE=DIR` | where compiled shaders are kept; `none`: nowhere |
 | `GPU_RULE=always` | the GPU does all it can, however long that takes, compiling, too; `ready`: all it can but what isn't compiled yet |
 | `GPU_VALIDATE=1` | Vulkan's validation layer looks on |
 
