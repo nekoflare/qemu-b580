@@ -1,0 +1,226 @@
+// What has to be waited for, and whether it was. On Xe2 instructions of
+// several pipes, and messages, are under way at once, and nothing in the
+// hardware keeps one from reading a register that another has yet to write:
+// each says what it waits for ("SWSB"). One that doesn't, but should, reads
+// something else on the card, now and then.
+//
+// The rules are those that Mesa's compilers go by when they put the waits
+// there (brw_lower_scoreboard.cpp, jay_lower_scoreboard.c). Where the two
+// differ, the one that waits less is taken for right: nobody's to be told of a
+// mistake that isn't one. An instruction that waits keeps all after it
+// waiting, so what was waited for once is done, for everybody.
+#include "eu.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { BYTES = ARF0 + ARF_BYTES, TOKENS = 32 };
+struct board {
+  /** Instructions begun in each pipe, and how many of them are known to be done. */
+  u32 begun[PIPES], done[PIPES];
+  /** Who wrote each byte last: which pipe, and its how manieth. */
+  u8 writer[BYTES];
+  u32 wrote[BYTES];
+  /** The last of each pipe that read it. */
+  u32 read[PIPES][BYTES];
+  struct {
+    /** What it will write, and what it reads: from, to. */
+    u32 to[2], from[2][2];
+  } tokens[TOKENS];
+  char words[96];
+};
+/** So many instructions of a pipe back one is surely done, though nobody waited: brw goes by it (jay by 11, 11, 15 and 18, as IGC). */
+static const u8 SURE[PIPES] = {0, 10, 10, 14, 10};
+static const char NAMES[PIPES] = {0, 'F', 'I', 'L', 'M'};
+
+struct board *eu_board_new(void) {
+  struct board *b = calloc(1, sizeof *b);
+  if (b == NULL) bug("no memory");
+  return b;
+}
+void eu_board_jumped(struct board *b) { memcpy(b->done, b->begun, sizeof b->done); }
+void eu_board_clear(struct board *b) {
+  // (Numbers go on: nothing that was written has to be forgotten.)
+  if (b->begun[FLOATS] > ONES / 2 || b->begun[INTS] > ONES / 2 || b->begun[LONGS] > ONES / 2 || b->begun[MATHS] > ONES / 2)
+    memset(b, 0, sizeof *b);
+  eu_board_jumped(b);
+  memset(b->tokens, 0, sizeof b->tokens);
+}
+
+static u32 pipe_of(const struct inst *i) {
+  if (i->form == FORM_SEND || i->form == FORM_DPAS || i->form == FORM_NOP || i->op == OP_SYNC) return NO_PIPE;
+  if (i->op == OP_MATH) return MATHS;
+  if (i->form == FORM_BRANCH) return INTS;
+  return i->dst.type == DF ? LONGS : type_float(i->dst.type) ? FLOATS : INTS;
+}
+/** Pipes it waits for if it doesn't say which: by its sources, about which the two compilers think differently. */
+static u32 unsaid(const struct inst *i) {
+  u32 all = 0;
+  for (u32 k = 0; k < i->sources; k++) {
+    const u32 t = i->src[k].type;
+    if (i->src[k].file == ARF && i->src[k].nr == 0) continue;
+    all |= type_size(t) == 8 ? BIT(LONGS) : type_float(t) ? BIT(FLOATS) : BIT(INTS);
+  }
+  return all;
+}
+static bool within(const u32 r[2], u32 at) { return at >= r[0] && at < r[1]; }
+static bool pending(const struct board *b, u32 at) {
+  const u32 w = b->writer[at];
+  return w != NO_PIPE && b->wrote[at] > b->done[w] && b->wrote[at] + SURE[w] > b->begun[w];
+}
+/** Of accumulators and flags the hardware knows itself what's under way in one pipe. */
+static bool known(u32 at) { return at >= ARF0 + ACC && at < ARF0 + ADDRESS; }
+
+static bool read_early(struct board *b, u32 at, u32 pipe, const char *who, u32 n) {
+  char what[40];
+  what[0] = 0;
+  for (u32 k = 0; k < TOKENS && what[0] == 0; k++)
+    if (within(b->tokens[k].to, at)) snprintf(what, sizeof what, "what $%u gives", k);
+  if (what[0] == 0) {
+    const u32 w = b->writer[at];
+    if (!pending(b, at) || (w == pipe && known(at))) return false;
+    snprintf(what, sizeof what, "%c@%u", NAMES[w], b->begun[w] + 1 - b->wrote[at]);
+  }
+  snprintf(b->words, sizeof b->words, who, n);
+  const size_t used = strlen(b->words);
+  snprintf(b->words + used, sizeof b->words - used, " has to wait for %s", what);
+  return true;
+}
+static bool written_early(struct board *b, u32 at, u32 pipe) {
+  for (u32 k = 0; k < TOKENS; k++) {
+    if (within(b->tokens[k].to, at)) {
+      snprintf(b->words, sizeof b->words, "what it writes has to wait for $%u, which writes there too", k);
+      return true;
+    }
+    if (within(b->tokens[k].from[0], at) || within(b->tokens[k].from[1], at)) {
+      snprintf(b->words, sizeof b->words, "what it writes has to wait until $%u has read what was there", k);
+      return true;
+    }
+  }
+  const u32 w = b->writer[at];
+  if (w != pipe && pending(b, at)) {
+    snprintf(b->words, sizeof b->words, "what it writes has to wait for %c@%u, which writes there too", NAMES[w],
+             b->begun[w] + 1 - b->wrote[at]);
+    return true;
+  }
+  for (u32 p = FLOATS; p < PIPES; p++)
+    if (p != pipe && b->read[p][at] > b->done[p] && b->read[p][at] + SURE[p] > b->begun[p]) {
+      snprintf(b->words, sizeof b->words, "what it writes has to wait until %c@%u has read what was there", NAMES[p],
+               b->begun[p] + 1 - b->read[p][at]);
+      return true;
+    }
+  return false;
+}
+
+static void waited(struct board *b, const struct inst *i) {
+  const struct wait *const w = &i->wait;
+  if (w->distance != 0) {
+    const u32 which = w->pipe == ALL_PIPES ? ONES : w->pipe != NO_PIPE ? BIT(w->pipe) : unsaid(i);
+    for (u32 p = FLOATS; p < PIPES; p++)
+      if (which >> p & 1 && b->begun[p] + 1 > b->done[p] + w->distance) b->done[p] = b->begun[p] + 1 - w->distance;
+  }
+  // (Who has a token again waits for who had it.)
+  if (w->mode == T_DST || w->mode == T_SET) memset(&b->tokens[w->token], 0, sizeof b->tokens[0]);
+  if (w->mode == T_SRC) memset(b->tokens[w->token].from, 0, sizeof b->tokens[0].from);
+  if (i->op != OP_SYNC || (i->function != S_ALLWR && i->function != S_ALLRD)) return;
+  const u32 mask = i->src[0].file == IMM ? (u32)i->src[0].imm : ONES;
+  for (u32 k = 0; k < TOKENS; k++) {
+    if (!(mask >> k & 1)) continue;
+    if (i->function == S_ALLWR) memset(&b->tokens[k], 0, sizeof b->tokens[0]);
+    else memset(b->tokens[k].from, 0, sizeof b->tokens[0].from);
+  }
+}
+
+const char *eu_board_step(struct board *b, const struct thread *t, const struct inst *i, u32 mask, const struct sent *m) {
+  waited(b, i);
+  if (i->op == OP_SYNC || i->form == FORM_NOP) return NULL;
+  const u32 pipe = pipe_of(i);
+  bool early = false;
+  if (i->wait.mode != T_NONE && i->wait.token >= (t->grfs > 128 ? 32 : 16)) {
+    snprintf(b->words, sizeof b->words, "there are 16 tokens, with 128 registers, and it names $%u", i->wait.token);
+    early = true;
+  }
+  u16 from[3][256], to[256], flags[8];
+  u32 many[3] = {0}, written = 0, flagged = 0;
+
+  // Flags that are read, and address registers.
+  const u32 f = ARF0 + FLAGS + i->flag * 2 + i->first / 8, bytes = i->lanes > 8 ? i->lanes / 8 : 1;
+  if (i->predicate != P_NONE)
+    for (u32 k = 0; k < bytes && !early; k++) early = read_early(b, f + k, pipe, "its predicate", 0);
+  if (m != NULL) {
+    if (i->descriptor_in_a0) early |= !early && read_early(b, ARF0 + ADDRESS, NO_PIPE, "its descriptor", 0);
+    if (i->extended_in_a0)
+      early |= !early && read_early(b, ARF0 + ADDRESS + i->extended_from, NO_PIPE, "its extended descriptor", 0);
+    for (u32 k = 0; k < 2; k++)
+      for (u32 at = m->from[k]; at < m->from[k] + m->used[k] && !early; at += 2)
+        early = read_early(b, at, NO_PIPE, "its payload %u", k);
+    for (u32 at = m->to; at < m->to + m->to_bytes && !early; at += 2) early = written_early(b, at, NO_PIPE);
+    for (u32 at = m->to; at < m->to + m->to_bytes; at++) b->writer[at] = NO_PIPE;
+    if (i->wait.mode == T_SET && i->wait.token < TOKENS) {
+      b->tokens[i->wait.token].to[0] = m->to;
+      b->tokens[i->wait.token].to[1] = m->to + m->to_bytes;
+      for (u32 k = 0; k < 2; k++) {
+        b->tokens[i->wait.token].from[k][0] = m->from[k];
+        b->tokens[i->wait.token].from[k][1] = m->from[k] + m->bytes[k];
+      }
+    } else if (!i->ends && !early) {
+      snprintf(b->words, sizeof b->words, "a message needs a token ($0 to $15), so that what comes of it can be waited for");
+      early = true;
+    }
+    return early ? b->words : NULL;
+  }
+  if (i->form == FORM_BRANCH) {
+    const u32 now = ++b->begun[pipe];
+    if (i->predicate != P_NONE)
+      for (u32 k = 0; k < bytes; k++) b->read[pipe][f + k] = now;
+    return early ? b->words : NULL;
+  }
+  for (u32 k = 0; k < i->sources; k++) {
+    if (i->src[k].indirect)
+      for (u32 n = 0; n < 2 && !early; n++)
+        early = read_early(b, ARF0 + ADDRESS + (i->src[k].sub & 15u) * 2 + n, pipe, "the address of source %u", k);
+    many[k] = eu_bytes(t, i, &i->src[k], true, mask, from[k]);
+    for (u32 n = 0; n < many[k] && !early; n++) early = read_early(b, from[k][n], pipe, "source %u", k);
+  }
+  const bool sums = i->op == OP_MAC || i->op == OP_MACH || i->op == OP_MACL;
+  if (sums && !early) early = read_early(b, ARF0 + ACC, pipe, "the accumulator", 0);
+  written = eu_bytes(t, i, &i->dst, false, mask, to);
+  if (i->cond != C_NONE && i->op != OP_SEL && i->op != OP_CSEL)
+    for (u32 k = 0; k < bytes; k++) flags[flagged++] = (u16)(f + k);
+  for (u32 n = 0; n < written && !early; n++) early = written_early(b, to[n], pipe);
+  for (u32 n = 0; n < flagged && !early; n++) early = written_early(b, flags[n], pipe);
+
+  // It's begun.
+  if (pipe != NO_PIPE) {
+    const u32 now = ++b->begun[pipe];
+    for (u32 k = 0; k < i->sources; k++)
+      for (u32 n = 0; n < many[k]; n++) b->read[pipe][from[k][n]] = now;
+    if (i->predicate != P_NONE)
+      for (u32 k = 0; k < bytes; k++) b->read[pipe][f + k] = now;
+    for (u32 n = 0; n < written; n++) {
+      b->writer[to[n]] = (u8)pipe;
+      b->wrote[to[n]] = now;
+    }
+    for (u32 n = 0; n < flagged; n++) {
+      b->writer[flags[n]] = (u8)pipe;
+      b->wrote[flags[n]] = now;
+    }
+    if (sums)
+      for (u32 at = ARF0 + ACC; at < ARF0 + ACC + 64; at++) {
+        b->read[pipe][at] = now;
+        if (i->op == OP_MAC) continue;
+        b->writer[at] = (u8)pipe;
+        b->wrote[at] = now;
+      }
+  } else if (i->form == FORM_DPAS && i->wait.mode == T_SET && i->wait.token < TOKENS) {
+    // The systolic array is waited for by a token.
+    const u32 size = i->repeat * GRF_BYTES * type_size(i->dst.type) / 4;
+    b->tokens[i->wait.token].to[0] = i->dst.nr * GRF_BYTES + i->dst.sub;
+    b->tokens[i->wait.token].to[1] = i->dst.nr * GRF_BYTES + i->dst.sub + size;
+    b->tokens[i->wait.token].from[0][0] = i->src[1].nr * GRF_BYTES;
+    b->tokens[i->wait.token].from[0][1] = (i->src[1].nr + i->depth) * GRF_BYTES;
+    b->tokens[i->wait.token].from[1][0] = i->src[2].nr * GRF_BYTES + i->src[2].sub;
+    b->tokens[i->wait.token].from[1][1] = i->src[2].nr * GRF_BYTES + i->src[2].sub + i->repeat * i->depth * 4;
+  }
+  return early ? b->words : NULL;
+}

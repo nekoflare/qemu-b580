@@ -228,6 +228,8 @@ struct options {
   enum { MONITOR_HDMI, MONITOR_DP, MONITOR_NONE } monitor;
   /** Where a picture of the monitor is written at the end, and at SIGUSR1; NULL: nowhere. */
   const char *picture;
+  /** Which of a shader's threads are looked at closely (registers nobody wrote, waits that lack): the first ones, all, or none. */
+  enum { SHADERS_SOME, SHADERS_ALL, SHADERS_NONE } shaders;
   /** Every access is said, in words. */
   bool trace;
   /** What's behind a message is said, too. */

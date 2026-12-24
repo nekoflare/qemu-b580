@@ -20,6 +20,7 @@ card is another `b580`, with another socket.
 | `--picture FILE` | the same, as a PNG or PPM in the end, and whenever the process gets `SIGUSR1` |
 | `--fatal wrong` | the card stops at the first mistake: it does nothing more, and every register reads as all ones, as with a card that's gone. The other kinds are `danger` and `unknown` |
 | `--explain` | below a message, the first time, what the hardware does there, and where Linux does it right |
+| `--shaders HOW` | which of a shader's threads are looked at closely, for registers that nobody wrote and waits (SWSB) that lack: `some` (the first ones, and a few of the others), `all` (slow) or `none` |
 | `--trace` | every access to a register, the GGTT and configuration space, in words, and the messages to GuC |
 | `--watch-ggtt` | every write of the GGTT's table comes to the card, instead of to memory QEMU maps: only so does it notice an entry that's used before it's sure to be there, or more than 1100 in one go (Wa_22019338487). It takes 80 µs for each, so more than a minute for the whole table |
 | `--verbose` | notes, too: what's unusual, but not wrong |

@@ -45,6 +45,7 @@ static _Noreturn void usage(int e) {
           "  --bar2 SIZE         how large BAR 2 is, the window to video memory: 256M to 16G (as it is unless said)\n"
           "  --vram SIZE         how much video memory there is: 1G to 12G (as it is unless said)\n"
           "  --explain           says what's behind a message, too (--messages: all of that, and ends)\n"
+          "  --shaders HOW       which threads of a shader are looked at closely: some (the first ones), all (slow), none\n"
           "  --trace             says every access to a register, the GGTT and configuration space, in words\n"
           "  --watch-ggtt        looks at each write of an entry of the GGTT (that enough is waited for, Wa_22019338487), 80 us each\n"
           "  --verbose           says more\n");
@@ -70,6 +71,7 @@ int main(int n, char **args) {
       {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
       {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
       {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
+      {"shaders", required_argument, NULL, 's'},
       {NULL, 0, NULL, 0},
   };
   for (int o; (o = getopt_long(n, args, "vh", options, NULL)) != -1;) switch (o) {
@@ -88,6 +90,11 @@ int main(int n, char **args) {
       break;
     case 'e': c->o.explain = true; break;
     case 'M': explain_all(); return 0;
+    case 's':
+      if (strcmp(optarg, "all") == 0) c->o.shaders = SHADERS_ALL;
+      else if (strcmp(optarg, "none") == 0) c->o.shaders = SHADERS_NONE;
+      else if (strcmp(optarg, "some") != 0) usage(2);
+      break;
     case 'b':
       c->o.bar2 = size_of(optarg);
       if (c->o.bar2 < 256 * MIB || c->o.bar2 > 16 * GIB || (c->o.bar2 & (c->o.bar2 - 1)) != 0) usage(2);

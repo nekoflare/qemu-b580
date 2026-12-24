@@ -191,8 +191,12 @@ struct thread {
   bool begun, ended;
   /** Instructions it has carried out. */
   u64 ran;
-  /** Where each lane goes on: eu.c's. */
-  u32 at[LANES];
+  /** If it's stuck as an address isn't there: which one, and whether it was written to. */
+  bool faulted, writing;
+  u64 fault;
+  // The rest is eu.c's: where each lane goes on, those that left a loop whose end hasn't come yet, and whether it's looked at closely.
+  u32 at[LANES], left;
+  bool close;
 };
 enum ran {
   /** Its last message was sent. */
@@ -205,7 +209,7 @@ enum ran {
   STUCK,
 };
 void eu_new(struct card *c);
-/** All as at the start, but what's in the registers. */
+/** It's at its start, and nobody wrote to its registers. What's filled in, before that or after, stays. */
 void eu_begin(struct thread *t);
 /** Puts n bytes where register `grf` begins, `at` bytes on. */
 void eu_give(struct thread *t, u32 grf, u32 at, const void *from, u32 n);
