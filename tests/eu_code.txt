@@ -250,14 +250,14 @@ mov (8|M0) r8.0<1>:ud acc0.0<1;1,0>:ud
 .code 800c0961 10010228 00100304 00000000 80080040 10218110 01100904 000000c0
 .code 80080961 06050220 00714000 00000000 800c0031 00000004 3020000c 00000000
 
-== bfi, as Mesa's example has it
-.lanes 1
-.give r2 c
-.give r3 c
-.give r4 aaaaaaaa
-.give r5 bbbbbbbb
-.want r6 fff000
-.want r7 bbaaabbb
+== bfi: the part that's put in is moved to where the mask begins
+.lanes 7
+.give r2 c d 0
+.give r3 c f 5
+.give r4 aaaaaaaa ffffffdd 1234
+.give r5 bbbbbbbb ffffffdd 5678
+.want r6 fff000 fff8000 0
+.want r7 bbaaabbb ffeeffdd 5678
 bfi1 (8|M0) r6.0<1>:ud r2.0<1;1,0>:ud r3.0<1;1,0>:ud
 bfi2 (8|M0) r7.0<1>:ud r6.0<1;0>:ud r4.0<1;0>:ud r5.0<1>:ud {I@1}
 (W) send.gtwy (8|M0) null r0:1 null:0 0x0 0x02000010 {EOT}
@@ -821,3 +821,21 @@ store.ugm.d32.a32.bti[5] (16|M0) r3 r6 {I@1,$2}
 .code 80001940 0b058220 02000b04 00000001 80001970 00010220 52000b04 00000a04
 .code 84000020 00004000 00000000 ffffff90 80000001 00010200 30100000 00000000
 .code 800c0031 00000004 3020000c 00000000
+
+== minus the smallest number, which is itself
+.give r3 80000000 80000000 5 ffffffff
+.give r9 80000000 7fff8000 8000 1
+.lanes f
+.want r4 80000000 80000000 fffffffb 1
+.want r5 80000000 80000000 fffffffb 1
+.want r6 7fffffff 7fffffff fffffffb 1
+.want r7 0 ffff8000 ffff8000 ffffffff
+mov (4|M0) r4.0<1>:d -r3.0<1;1,0>:d
+sel (4|M0) (lt)f0.0 r5.0<1>:d -r3.0<1;1,0>:d 65535:d
+mov (4|M0) acc0.0<1>:d r3.0<1;1,0>:d
+add.sat (4|M0) r6.0<1>:d -acc0.0<1;1,0>:d 0:d
+mov (4|M0) r7.0<1>:d -r9.0<2;1,0>:w
+(W) send.gtwy (8|M0) null r0:1 null:0 0x0 0x02000010 {EOT}
+.code 00080061 04052660 00100304 00000000 00080062 0505a660 56100304 0000ffff
+.code 00080061 20010660 00100304 00000000 00080040 0605a664 06102000 00000000
+.code 00080061 07052560 00200904 00000000 800c0031 00000004 3020000c 00000000

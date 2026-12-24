@@ -143,7 +143,7 @@ static bool logic(u32 op) { return op == OP_AND || op == OP_OR || op == OP_XOR |
 /** Those that take bits as they are. */
 static bool copies(u32 op) { return op == OP_MOV || op == OP_SEL || op == OP_CSEL || op == OP_MOVI || op == OP_SMOV; }
 
-static struct number number_of(u64 raw, u32 type, bool negate, bool abs, bool bits, bool flush) {
+static struct number number_of(u64 raw, u32 type, bool negate, bool abs, bool bits, bool flush, bool wide_one) {
   struct number x = {0};
   const u32 size = type_size(type);
   if (type_float(type)) {
@@ -165,8 +165,12 @@ static struct number number_of(u64 raw, u32 type, bool negate, bool abs, bool bi
   if (bits) {
     if (negate) x.i = integer(~raw, type);
   } else {
-    if (abs && x.i < 0) x.i = -x.i;
-    if (negate) x.i = -x.i;
+    // The smallest number there is of a type with a sign is its own minus: it's made in as many bits as the source has, as
+    // brw_lower_sub_sat() found. (One without a sign becomes less than 0, though: brw_opt_copy_propagation.cpp, "33-bit".)
+    // An accumulator has more bits than 32.
+    const bool same = type_signed(type) && !wide_one;
+    if (abs && x.i < 0) x.i = same ? integer((u64)(i64)-x.i, type) : -x.i;
+    if (negate) x.i = same ? integer((u64)(i64)-x.i, type) : -x.i;
   }
   x.raw = (u64)x.i;
   return x;
@@ -183,7 +187,8 @@ static struct number read(const struct thread *t, const struct inst *i, u32 k, u
   }
   u32 cr0;
   memcpy(&cr0, t->arf + CONTROL, 4);
-  return number_of(raw, type, o->negate, o->abs, logic(i->op), !copies(i->op) && !(cr0 & CR_KEEP_HF));
+  return number_of(raw, type, o->negate, o->abs, logic(i->op), !copies(i->op) && !(cr0 & CR_KEEP_HF),
+                   o->file == ARF && o->nr >> 4 == A_ACC && !o->indirect);
 }
 static float single(const struct number *x) {
   return x->is == SINGLE ? x->f : x->is == DOUBLE ? (float)x->d : x->i > INT64_MAX ? (float)(u64)x->i : (float)(i64)x->i;
@@ -370,7 +375,8 @@ static struct number compute(struct thread *t, const struct inst *i, const struc
     return type_signed(i->src[2].type) ? of_integer((i32)(v << drop) >> by) : of_integer(v << drop >> by);
   }
   case OP_BFI1: return of_integer((BIT((u32)a->i & 31) - 1) << ((u32)b->i & 31));
-  case OP_BFI2: return of_integer(((u32)a->i & (u32)b->i) | (~(u32)a->i & (u32)c->i));
+  // The part that's put in is moved to where the mask begins, first: so has NIR its bfi, which it hands to this as it is.
+  case OP_BFI2: return of_integer(((u32)a->i & (u32)b->i * ((u32)a->i & (0 - (u32)a->i))) | (~(u32)a->i & (u32)c->i));
   case OP_AVG: return of_integer((a->i + b->i + 1) >> 1);
   case OP_ADD3: return of_integer(a->i + b->i + c->i);
   case OP_DP4A: return of_integer(dot(i, x));

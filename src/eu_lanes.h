@@ -234,7 +234,8 @@ KERNEL2(max_i, ints, where(a >= b, a, b))
 KERNEL2(min_u, uints, where((ints)(a < b), (ints)a, (ints)b))
 KERNEL2(max_u, uints, where((ints)(a >= b), (ints)a, (ints)b))
 KERNEL2(bfi1_i, uints, (((uints){0} + 1 << (a & 31)) - 1) << (b & 31))
-KERNEL3(bfi2_i, uints, (a & b) | (~a & c))
+// The part that's put in is moved to where the mask begins, first: so has NIR its bfi, which it hands to this as it is.
+KERNEL3(bfi2_i, uints, (a & b * (a & (0 - a))) | (~a & c))
 
 COMPARE(eq_f, floats, a == b)
 COMPARE(ne_f, floats, a != b)
@@ -649,6 +650,11 @@ static bool prepare_source(struct step *s, u32 k, enum sort sort, u32 grfs) {
   }
   // (Of what has no sign the absolute value is itself.)
   const bool abs = o->abs && (type_float(o->type) || type_signed(o->type));
+  // (A minus is made in as many bits as the source has: here it would have more.)
+  if (sort != FLOATING && (o->negate || abs) && type_signed(o->type) && type_size(o->type) < (sort == LONG ? 8u : 4u) && s->i.op != OP_AND &&
+      s->i.op != OP_OR && s->i.op != OP_XOR && s->i.op != OP_NOT)
+    return false;
+  if (sort != FLOATING && (o->negate || abs) && o->file == ARF) return false;
   if (sort == FLOATING) in->change = !abs ? o->negate ? minus_float : NULL : o->negate ? minus_abs_float : abs_float;
   else if (s->i.op == OP_AND || s->i.op == OP_OR || s->i.op == OP_XOR || s->i.op == OP_NOT) {
     // A minus turns the bits around of what's there, before it's made any longer.
@@ -701,8 +707,8 @@ static kernel_fn *whole_kernel(const struct inst *i) {
     const bool narrow = type_size(o->type) < 4 || o->type == UV || o->type == V;
     if (!narrow && !type_signed(o->type)) sign = false;
     if (!narrow && type_signed(o->type)) none = false;
-    // (A minus makes of 32 bits what has no room in them.)
-    if ((o->negate || o->abs) && !narrow) changed = true;
+    // (A minus makes of 32 bits without a sign what has no room in them.)
+    if ((o->negate || o->abs) && !narrow && !type_signed(o->type)) changed = true;
     if ((o->negate || o->abs) && narrow && !type_signed(o->type)) none = false;
     if (narrow && (type_signed(o->type) || o->type == V)) none = false;
   }
