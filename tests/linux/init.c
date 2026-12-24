@@ -186,6 +186,17 @@ int main(void) {
   const char *after = argument("after");
   sleep(after != NULL ? (unsigned)atoi(after) : 1);
   what_there_is();
+  if (argument("again") != NULL) {
+    // xe lets go of the card, and starts on it a second time, as the first left it.
+    char at[64];
+    snprintf(at, sizeof at, "%s", card() != NULL ? card() : "");
+    write_file("/sys/bus/pci/drivers/xe/unbind", at);
+    tell("xe has let go of the card, after %.1f s", seconds());
+    write_file("/sys/bus/pci/drivers/xe/bind", at);
+    tell("and has it again, after %.1f s", seconds());
+    sleep(1);
+    what_there_is();
+  }
   const char *cat = argument("cat");
   if (cat != NULL) show(cat);
   const char *test = argument("test");

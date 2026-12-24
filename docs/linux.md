@@ -5,6 +5,7 @@ VM with the card, and loads its `xe`, unmodified, with the firmware that's
 installed. Its log is in `tmp/NAME-serial.txt` then, what the card said of it
 in `tmp/NAME-card.txt`. Of the arguments, which go to the kernel's command line: `configfs.gt_types_allowed=primary`
 leaves the media GT out, `test=store` runs `tests/linux/store.c` in the end,
+`again=1` has xe unbound and bound a second time,
 `cat=info,tile0/gt0/mocs` shows files of the card's folder in debugfs,
 `drm.debug=0` makes xe say less, `MODULES="mei-gsc mtd-intel-dg"` in the
 environment loads those, too.
@@ -28,6 +29,7 @@ real B580:
 - A program that has only xe's interface (`test=store`) makes an address space,
   and on render, copy, compute, decode and enhance engines a queue; its batches
   store numbers in both kinds of memory, and the copy engine copies a page.
+- xe lets go of the card, and starts on it a second time (`again=1`).
 - The security controller answers `mei-gsc`, whose `mei_lb` is bound to xe, and
   `mtd-intel-dg` finds the flash's descriptor and its option ROM.
 
@@ -44,9 +46,6 @@ What's different, and why:
   already looks at it (`intel_dmc_enable_pipe`, which goes by the firmware's file
   having been read). A write takes far longer here, as each one leaves the VM;
   so the race is Linux's, and the card has nothing to do with it.
-- "OAG_OACONTROL is written without its forcewake domain", and the media GT's
-  `OAM_CONTROL`, said by the card: xe does that (`__xe_oa_init_oa_units`), and
-  writes only what's there anyway.
 - `tile0/gt1/pat` is all zeroes on a real card, though xe writes the media GT's
   table there as it does the main one's, and here it reads as written. Why isn't
   known.
