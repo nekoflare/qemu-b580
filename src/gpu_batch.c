@@ -234,6 +234,8 @@ static void send(struct gpu *g, struct gpu_batch *b, struct worker *w, bool begi
   gpu_surfaces_ready(g->surfaces, w, push);
   for (u32 i = 0; i < p->links_n; i++)
     if (p->links[i].wanted && p->links[i].slot < 240) gpu_surface_want_slot(g->surfaces, w, b->shader, p->links[i].slot);
+  if (p->made.samples && p->ask.textures_n != 0)
+    gpu_surfaces_bind(g->surfaces, w, gpu_device_can(g->d), g->table, b->shader, p->ask.textures, p->asked, p->ask.textures_n, (u64)b->threads * p->ask.lanes, push);
   if (!gpu_begin(g->d)) return;
   gpu_together(g->d);
   for (push->first = 0; begins && push->first < groups; push->first += 65535)

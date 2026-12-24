@@ -62,6 +62,8 @@ struct gpu_program {
   /** What came of the translator, but for the words. */
   struct gpu_made made;
   u32 kept;
+  /** The messages of its `ask.textures`, one for each. */
+  const struct gpu_message **asked;
   /** Its messages to the sampler, by where they are in it, and those that are done there. */
   struct gpu_message *messages;
   struct gpu_link *links;

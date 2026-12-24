@@ -63,6 +63,9 @@ enum kind {
 /** Said once for the same words, and counted. With --fatal=KIND the card then stops, as it is. */
 void say(struct card *c, enum kind kind, const char *fmt, ...)
     __attribute__((format(printf, 3, 4)));
+/** This thread looks at something that no driver has asked for yet: what there would be to say of it is only counted, from here to say_quiet(false). */
+void say_quiet(bool on);
+u32 say_unsaid(void);
 /** What was said how often. If nothing was, that's said only if `always`. */
 void say_summary(struct card *c, bool always);
 /** With --explain, below a message, the first time: more of it (explain.c). fmt: the message's, as it's in the source. */

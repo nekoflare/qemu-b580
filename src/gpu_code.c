@@ -542,7 +542,7 @@ static const u8 PUSH[] = {offsetof(struct gpu_push, table),    offsetof(struct g
                           offsetof(struct gpu_push, given[3]), offsetof(struct gpu_push, hows),      offsetof(struct gpu_push, lefts),
                           offsetof(struct gpu_push, registers), offsetof(struct gpu_push, slm),      offsetof(struct gpu_push, surfaces),
                           offsetof(struct gpu_push, bindless), offsetof(struct gpu_push, binding_table), offsetof(struct gpu_push, general),
-                          offsetof(struct gpu_push, instructions)};
+                          offsetof(struct gpu_push, instructions), offsetof(struct gpu_push, bound)};
 static void make_push(struct gc *g) {
   struct spirv *const s = &g->s;
   u32 types[COUNT(PUSH)], offsets[COUNT(PUSH)];
@@ -908,6 +908,7 @@ static bool make_form(const struct gpu_ask *a, struct gpu_made *m, bool keep_all
   g->dispatch = spv_local(s, U);
   g->vector = spv_local(s, U);
   g->number = spv_local(s, U);
+  g->textured = lanes;
   bool good = gc_read(g);
   if (good) {
     g->lane = lanes;
@@ -988,6 +989,7 @@ static bool make_form(const struct gpu_ask *a, struct gpu_made *m, bool keep_all
     PUT(s, MODES, OpExecutionMode, main, ModeLocalSize, m->invocations, 1, 1);
     float_modes(g, main);
     memcpy(m->kept, g->kept, sizeof m->kept);
+    m->samples = g->textured;
     if (!g->failed) m->words = spv_whole(s, main, &m->count);
   }
   good = !g->failed;

@@ -18,6 +18,8 @@ enum {
   BUCKETS = 256,
   /** As many programs as there are at most: then no new ones are made. */
   PROGRAMS_MOST = 4096,
+  /** Programs of the same code, for other surfaces each. */
+  KINDS_MOST = 12,
   BUDGET_FIRST = 256,
 };
 bool (*gpu_translate)(const struct gpu_ask *a, struct gpu_made *m) = gpu_code;
@@ -47,7 +49,6 @@ static struct gpu_pipeline *module_of(struct gpu *g, struct gpu_program *p, u32 
   u64 told = 0;
   if (gpu_translate(&a, m)) {
     told = pool_clock();
-    if (getenv("GPU_SAYS") != NULL) fprintf(stderr, "  %u bytes from %x: translated in %.1f ms\n", p->ask.bytes, from, (double)(told - begins) / 1e6);
     if ((made = gpu_pipeline_new(g->d, m->words, m->count, m->subgroup, NULL, 0)) == NULL)
       snprintf(m->why, sizeof m->why, "the host's driver doesn't take what was made of it");
   }
@@ -96,6 +97,10 @@ static void make(struct gpu *g, struct gpu_program *p) {
   if (p->pipeline != NULL && p->messages_n != 0) p->links = calloc(p->messages_n, sizeof *p->links);
   for (u32 i = 0; p->links != NULL && i < p->messages_n; i++) {
     struct gpu_link *const l = &p->links[p->links_n];
+    // (Those it does itself never stop.)
+    bool within = false;
+    for (u32 n = 0; n < p->ask.textures_n && p->made.samples; n++) within |= p->ask.textures[n].ip == p->messages[i].ip;
+    if (within) continue;
     l->sampler = gpu_sampling_of(g->samplers, &p->messages[i], p->made.kept, &l->sampling);
     if (says) fprintf(stderr, "  its message to the sampler at byte %x (%08x): %s\n", p->messages[i].ip, p->messages[i].descriptor, l->sampler != NULL ? "made" : "the CPU's");
     if (l->sampler == NULL) continue;
@@ -106,7 +111,9 @@ static void make(struct gpu *g, struct gpu_program *p) {
     if (l->goes_on != NULL && memcmp(m.kept, p->made.kept, sizeof m.kept) != 0) bug("a program's modules don't leave the same registers");
     if (says && l->goes_on == NULL) fprintf(stderr, "  behind it: %s\n", m.why);
   }
-  if (says) fprintf(stderr, "a program of %u bytes for the GPU: %s\n", p->ask.bytes, p->pipeline != NULL ? "made" : p->made.why);
+  if (says)
+    fprintf(stderr, "a program of %u bytes for the GPU, with %u of %u messages to the sampler: %s\n", p->ask.bytes, p->made.samples ? p->ask.textures_n : 0, p->messages_n,
+            p->pipeline != NULL ? "made" : p->made.why);
   atomic_store(&p->state, p->pipeline != NULL ? GPU_READY : GPU_NEVER);
 }
 static void *maker(void *arg) {
@@ -132,6 +139,28 @@ static void *maker(void *arg) {
 static bool same_ask(const struct gpu_ask *a, const struct gpu_ask *b) {
   return a->bytes == b->bytes && a->grfs == b->grfs && a->lanes == b->lanes && a->cr0 == b->cr0 && a->group == b->group && a->slm == b->slm &&
          a->barriers == b->barriers && memcmp(a->given, b->given, sizeof a->given) == 0 && memcmp(a->code, b->code, a->bytes) == 0;
+}
+static bool same_textures(const struct gpu_ask *a, const struct gpu_ask *b) {
+  return a->textures_n == b->textures_n && (a->textures_n == 0 || memcmp(a->textures, b->textures, a->textures_n * sizeof *a->textures) == 0);
+}
+/** What a program can be made for, of what's bound for its messages to the sampler: which of them it can do by itself then. */
+static u32 textures_of(struct gpu *g, struct worker *w, const struct shader *s, const struct gpu_text *k, struct gpu_texture *t, u8 *which) {
+  u32 n = 0, slots[GPU_BOUND], places = 0;
+  if (k->messages_n == 0) return 0;
+  struct gpu_push unused;
+  gpu_surfaces_ready(g->surfaces, w, &unused);
+  for (u32 i = 0; i < k->messages_n && n < GPU_TEXTURES; i++) {
+    const struct gpu_message *const m = &k->messages[i];
+    if (!gpu_texture_of(g->surfaces, w, gpu_device_can(g->d), s, m, &t[n])) continue;
+    const u32 slot = m->descriptor & 255;
+    u32 place = 0;
+    while (place < places && slots[place] != slot) place++;
+    if (place == GPU_BOUND) continue;
+    if (place == places) slots[places++] = slot;
+    t[n].place = place;
+    which[n++] = (u8)i;
+  }
+  return n;
 }
 struct gpu_scratch {
   u64 at;
@@ -172,26 +201,46 @@ struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct
     hash = (hash ^ word) * 16777619u;
   }
   struct gpu_program **const bucket = &all->buckets[(hash ^ hash >> 16) % BUCKETS];
+  struct gpu_texture textures[GPU_TEXTURES];
+  u8 which[GPU_TEXTURES];
+  a->textures = textures;
+  a->textures_n = textures_of(g, w, s, k, textures, which);
   struct gpu_program *p = *bucket;
-  while (p != NULL && !same_ask(&p->ask, a)) p = p->more;
+  u32 kinds = 0;
+  for (; p != NULL; p = p->more) {
+    if (!same_ask(&p->ask, a)) continue;
+    if (same_textures(&p->ask, a)) break;
+    kinds++;
+  }
+  if (p == NULL && kinds >= KINDS_MOST && a->textures_n != 0) {
+    // (Something else is bound each time: then there's one for whatever that is.)
+    a->textures_n = 0;
+    for (p = *bucket; p != NULL && !(same_ask(&p->ask, a) && same_textures(&p->ask, a));) p = p->more;
+  }
   if (p == NULL) {
     if (all->many == PROGRAMS_MOST) return NULL;
     pthread_mutex_lock(&all->lock);
     const bool room = all->waiting < COUNT(all->line);
     pthread_mutex_unlock(&all->lock);
     if (!room) return NULL;
+    struct gpu_texture *mine = NULL;
     p = calloc(1, sizeof *p);
-    if (p == NULL || (p->code = malloc(k->n + 16)) == NULL || (k->messages_n != 0 && (p->messages = malloc(k->messages_n * sizeof *p->messages)) == NULL)) {
-      if (p != NULL) free(p->code);
+    if (p == NULL || (p->code = malloc(k->n + 16)) == NULL || (p->messages = calloc(k->messages_n + 1, sizeof *p->messages)) == NULL ||
+        (mine = calloc(a->textures_n + 1, sizeof *mine)) == NULL || (p->asked = calloc(a->textures_n + 1, sizeof *p->asked)) == NULL) {
+      free(mine);
+      if (p != NULL) free(p->code), free(p->messages);
       free(p);
       return NULL;
     }
     memcpy(p->code, k->bytes, k->n + 16);
-    if (k->messages_n != 0) memcpy(p->messages, k->messages, k->messages_n * sizeof *p->messages);
+    memcpy(p->messages, k->messages, k->messages_n * sizeof *p->messages);
+    memcpy(mine, textures, a->textures_n * sizeof *mine);
+    for (u32 n = 0; n < a->textures_n; n++) p->asked[n] = &p->messages[which[n]];
     p->messages_n = k->messages_n;
     memcpy(p->targets, k->targets, sizeof p->targets);
     p->ask = *a;
     p->ask.code = p->code;
+    p->ask.textures = mine;
     p->atomics = k->atomics;
     p->budget = BUDGET_FIRST;
     p->more = *bucket;
@@ -262,7 +311,7 @@ struct gpu *gpu_of(struct card *c) {
   g->c = c;
   g->table = gpu_table_new(c, g->d);
   g->programs = calloc(1, sizeof *g->programs);
-  g->surfaces = gpu_surfaces_new(g->d);
+  g->surfaces = gpu_surfaces_new(c, g->d);
   g->samplers = gpu_samplers_new(g->d);
   g->pack = gpu_pack_new(g->d);
   if (g->table == NULL || g->surfaces == NULL || g->samplers == NULL || g->pack == NULL || g->programs == NULL || (g->programs->texts = gpu_texts_new()) == NULL) bug("no memory");
@@ -305,6 +354,8 @@ void gpu_free(struct gpu *g) {
       for (u32 n = 0; n < p->links_n; n++) gpu_pipeline_free(g->d, p->links[n].goes_on);
       free(p->links);
       free(p->messages);
+      free(p->asked);
+      free((void *)(uintptr_t)p->ask.textures);
       free(p->code);
       free(p);
     }
