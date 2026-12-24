@@ -44,7 +44,8 @@ void pci_reset(struct card *c) {
   put(p, 0x34, 0x40, 0);
   // Intel's own.
   put(p, 0x40, 0x010c7009, 0);
-  // PCI Express 2, an endpoint: 256 bytes, extended tags, function level reset. Its link is one to a switch on the card: 2.5 GT/s x1.
+  // PCI Express 2, an endpoint: 256 bytes, extended tags, function level reset. Its link is one to a switch on the
+  // card: 2.5 GT/s x1.
   put(p, 0x70, 0x0002ac10, 0);
   put(p, 0x74, 0x10008fe1, 0);
   put(p, 0x78, 0x00002910, 0x0000ffff);
@@ -63,8 +64,9 @@ void pci_reset(struct card *c) {
   // Power management: D0 and D3hot.
   put(p, 0xd0, 0x48030001, 0);
   put(p, 0xd4, 0x00000008, 0x00000103);
-  // Alternative routing IDs; address translation; a resizable BAR 2, 256 MiB to 16 GiB; latency tolerance. (QEMU shows a guest the one
-  // size it has, and nothing else to choose: resizing it takes the host's side, too. So its size is an option here.)
+  // Alternative routing IDs; address translation; a resizable BAR 2, 256 MiB to 16 GiB; latency tolerance. (QEMU shows
+  // a guest the one size it has, and nothing else to choose: resizing it takes the host's side, too. So its size is an
+  // option here.)
   put(p, 0x100, 0x2001000e, 0);
   put(p, 0x200, 0x4201000f, 0);
   put(p, 0x204, 0, 0x801f0000);
@@ -83,12 +85,17 @@ bool bus_master(struct card *c) { return (c->pci->bytes[COMMAND] & 4) != 0; }
 bool pci_decodes(struct card *c, const char *what) {
   const struct pci *p = c->pci;
   if ((p->bytes[POWER] & 3) != 0) {
-    say(c, WRONG, "%s is used while the card is in D3hot (PCI's power management, %x bits 1:0): it only answers to configuration space there, and reads are all ones",
+    say(c, WRONG,
+        "%s is used while the card is in D3hot (PCI's power management, %x bits 1:0): it only answers to configuration "
+        "space there, and reads are all ones",
         what, POWER);
     return false;
   }
   if (now_ns(c) < p->rests)
-    say(c, WRONG, "%s is used within 100 ms of a function level reset: PCI Express gives the card that long, and until then it needn't answer", what);
+    say(c, WRONG,
+        "%s is used within 100 ms of a function level reset: PCI Express gives the card that long, and until then it "
+        "needn't answer",
+        what);
   return true;
 }
 
@@ -99,7 +106,9 @@ bool msi_goes(struct card *c) {
     return false;
   }
   if (!bus_master(c)) {
-    say(c, WRONG, "there's an interrupt, and the card isn't a bus master (PCI's command register, bit 2): an MSI is a write to memory, and isn't sent");
+    say(c, WRONG,
+        "there's an interrupt, and the card isn't a bus master (PCI's command register, bit 2): an MSI is a write to "
+        "memory, and isn't sent");
     return false;
   }
   if (p->bytes[MSI_MASK] & 1) {

@@ -225,7 +225,17 @@ int client_ask(struct client *k, u16 command, const void *data, u32 n, void *to,
 
 // -------------------------------------------------------- what QEMU does
 
-enum { VERSION = 1, DMA_MAP, DMA_UNMAP, GET_INFO, GET_REGION_INFO, SET_IRQS = 8, REGION_READ, REGION_WRITE, RESET = 13 };
+enum {
+  VERSION = 1,
+  DMA_MAP,
+  DMA_UNMAP,
+  GET_INFO,
+  GET_REGION_INFO,
+  SET_IRQS = 8,
+  REGION_READ,
+  REGION_WRITE,
+  RESET = 13
+};
 enum { BAR0 = 0, BAR2 = 2, CONFIG = 7 };
 
 u8 *client_share(struct client *k, u64 address, u64 size, bool writable) {
@@ -238,7 +248,8 @@ u8 *client_share(struct client *k, u64 address, u64 size, bool writable) {
   u8 *at = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
   const int e = client_send(k, DMA_MAP, 0, &map, sizeof map, &fd, 1) ? client_reply(k, NULL, 0, NULL) : NOBODY;
   close(fd);
-  check(e == 0, "%llx bytes of memory at %llx aren't taken: %d", (unsigned long long)size, (unsigned long long)address, e);
+  check(e == 0, "%llx bytes of memory at %llx aren't taken: %d", (unsigned long long)size, (unsigned long long)address,
+        e);
   return at;
 }
 int client_unshare(struct client *k, u64 address, u64 size) {
@@ -251,9 +262,10 @@ int client_unshare(struct client *k, u64 address, u64 size) {
 }
 void client_greet(struct client *k) {
   // (As QEMU 11.1's caps_json() has it.)
-  static const char version[] = "\0\0\0\0{\"capabilities\": {\"migration\": {\"max_bitmap_size\": 268435456, \"pgsize\": 4096}, "
-                                "\"max_msg_fds\": 16, \"max_data_xfer_size\": 1048576, \"pgsizes\": 4096, "
-                                "\"max_dma_maps\": 65535, \"write_multiple\": true}}";
+  static const char version[] =
+      "\0\0\0\0{\"capabilities\": {\"migration\": {\"max_bitmap_size\": 268435456, \"pgsize\": 4096}, "
+      "\"max_msg_fds\": 16, \"max_data_xfer_size\": 1048576, \"pgsizes\": 4096, "
+      "\"max_dma_maps\": 65535, \"write_multiple\": true}}";
   char theirs[512] = {0};
   if (client_ask(k, VERSION, version, sizeof version, theirs, sizeof theirs - 1) < 4) give_up(k, "it doesn't greet");
   k->ram = client_share(k, 0, RAM, true);
@@ -325,7 +337,8 @@ bool wait32(struct client *k, u32 at, u32 mask, u32 v, int ms) {
   }
 }
 void client_enable(struct client *k) {
-  // Command: memory, bus master; the MSI capability is at 0xac: an address and data (the machine's business), and its enable.
+  // Command: memory, bus master; the MSI capability is at 0xac: an address and data (the machine's business), and its
+  // enable.
   cfg_write(k, 0x04, 0x0006, 2);
   cfg_write(k, 0xb0, 0xfee00000, 4);
   cfg_write(k, 0xb8, 0x0041, 2);

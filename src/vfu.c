@@ -43,7 +43,8 @@ enum command {
 enum { REPLY = 1, NO_REPLY = 0x10, FAILED = 0x20 };
 /** VFIO's regions and interrupts of a PCI device. */
 enum { BAR0 = 0, BAR2 = 2, ROM = 6, CONFIG = 7, REGIONS = 9 };
-/** (The fourth is for errors that take the card off the bus. It never has any, but QEMU warns if they couldn't be told.) */
+/** (The fourth is for errors that take the card off the bus. It never has any, but QEMU warns if they couldn't be
+ * told.) */
 enum { MSI = 1, ERRORS = 3, INTERRUPTS = 5 };
 enum { READABLE = 1, WRITABLE = 2, MAPPABLE = 4, CAPABILITIES = 8 };
 
@@ -137,8 +138,8 @@ static void anew(struct card *c, bool always) {
   card_reset(c);
 }
 /**
- * Closes the socket with nothing left in it that wasn't read: else whoever is there gets an error at the next read instead of its end, and
- * QEMU 11.1 doesn't survive that (vfio_user_recv_hdr sets an error that's set already).
+ * Closes the socket with nothing left in it that wasn't read: else whoever is there gets an error at the next read
+ * instead of its end, and QEMU 11.1 doesn't survive that (vfio_user_recv_hdr sets an error that's set already).
  */
 static void shut(struct vfu *v) {
   shutdown(v->client, SHUT_RD);
@@ -158,7 +159,8 @@ static void hang_up(struct card *c) {
   anew(c, true);
 }
 
-// (Nothing here waits: a message may come in pieces, with anything between them, and whoever is there may take no answer.)
+// (Nothing here waits: a message may come in pieces, with anything between them, and whoever is there may take no
+// answer.)
 
 enum how { ALL, SOME, GONE };
 /** Reads until n bytes of the message are there. */
@@ -258,10 +260,12 @@ static void bar0_read(struct card *c, u64 at, u8 *to, u32 n) {
     }
     return;
   }
-  // What's due happens first: a driver that waits for a bit gives up after some time of its own, however busy this computer is.
+  // What's due happens first: a driver that waits for a bit gives up after some time of its own, however busy this
+  // computer is.
   timers_run(c);
   // (A byte of a register is that byte; few drivers want one.)
-  if (at % 4 != 0 || n % 4 != 0) say(c, NOTE, "%u bytes of BAR 0 are read at %llx: registers have 4", n, (unsigned long long)at);
+  if (at % 4 != 0 || n % 4 != 0)
+    say(c, NOTE, "%u bytes of BAR 0 are read at %llx: registers have 4", n, (unsigned long long)at);
   for (u32 i = 0; i < n;) {
     const u32 skip = (u32)((at + i) % 4), part = n - i < 4 - skip ? n - i : 4 - skip;
     const u32 v = mmio_read(c, (u32)(at + i - skip));
@@ -278,10 +282,13 @@ static void bar0_write(struct card *c, u64 at, const u8 *from, u32 n) {
       const u64 old = ggtt_entry_read(c, page);
       u64 e = old;
       memcpy((u8 *)&e + skip, from + i, part);
-      // Linux writes them whole (xe_ggtt_set_pte's writeq). In halves, the one with the present bit last, nobody sees the difference.
+      // Linux writes them whole (xe_ggtt_set_pte's writeq). In halves, the one with the present bit last, nobody sees
+      // the difference.
       if (part != 8 && (old & e & 1))
-        say(c, WRONG, "the GGTT's entry %x is there, and %u bytes of its 8 are written: until the others are, it leads somewhere else", page,
-            part);
+        say(c, WRONG,
+            "the GGTT's entry %x is there, and %u bytes of its 8 are written: until the others are, it leads somewhere "
+            "else",
+            page, part);
       ggtt_entry_write(c, page, e);
       if (c->o.trace) trace_entry(c, true, page, e);
       i += part;
@@ -295,7 +302,9 @@ static void bar0_write(struct card *c, u64 at, const u8 *from, u32 n) {
     if (part != 4) {
       const struct reg *r = reg_find(c, reg);
       if (r != NULL) v = r->value;
-      say(c, UNKNOWN, "%u bytes of the register at %x are written: it has 4, and whether the card takes less isn't known", part, reg);
+      say(c, UNKNOWN,
+          "%u bytes of the register at %x are written: it has 4, and whether the card takes less isn't known", part,
+          reg);
     }
     memcpy((u8 *)&v + skip, from + i, part);
     if (c->o.trace) trace_register(c, true, reg, v);
@@ -337,7 +346,9 @@ static bool region_access(struct card *c, u32 region, u64 at, u8 *bytes, u32 n, 
       memcpy(write ? p : bytes, write ? bytes : p, n);
       return true;
     }
-    say(c, WRONG, "the CPU %s BAR 2 at %llx, and the card has %llu GiB of memory: BAR 2 is larger than that, SG_TILE_ADDR_RANGE (1083a0) says how much there is",
+    say(c, WRONG,
+        "the CPU %s BAR 2 at %llx, and the card has %llu GiB of memory: BAR 2 is larger than that, SG_TILE_ADDR_RANGE "
+        "(1083a0) says how much there is",
         write ? "writes" : "reads", (unsigned long long)at, (unsigned long long)(VRAM / GIB));
     if (!write) memset(bytes, 0xff, n);
     return true;
@@ -421,8 +432,9 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
     const u32 length = n - (u32)sizeof theirs;
     if (length == 0) return answer(v, q, sizeof ours, -1);
     const bool several = memmem(caps, length, "\"write_multiple\"", 16) != NULL;
-    const int size = snprintf((char *)out + sizeof ours, 200, "{\"capabilities\":{\"max_msg_fds\":%d,\"max_data_xfer_size\":%d%s}}", FDS, MOST,
-                              several ? ",\"write_multiple\":true" : "");
+    const int size =
+        snprintf((char *)out + sizeof ours, 200, "{\"capabilities\":{\"max_msg_fds\":%d,\"max_data_xfer_size\":%d%s}}",
+                 FDS, MOST, several ? ",\"write_multiple\":true" : "");
     return answer(v, q, (u32)(sizeof ours + (size_t)size + 1), -1);
   }
   case DMA_MAP: {
@@ -456,8 +468,8 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
     const u32 room = r.argsz;
     const u64 size = region_size(c, r.index);
     r = (struct region){sizeof r, size == 0 ? 0 : READABLE | (r.index == ROM ? 0 : WRITABLE), r.index, 0, size, 0};
-    // The GGTT's table, the upper half of BAR 0, is mapped as well, since a write that QEMU has to bring here takes it 80 us, and drivers
-    // fill all of the million entries. --watch-ggtt has it so all the same.
+    // The GGTT's table, the upper half of BAR 0, is mapped as well, since a write that QEMU has to bring here takes it
+    // 80 us, and drivers fill all of the million entries. --watch-ggtt has it so all the same.
     const bool table = r.index == BAR0 && !c->o.watch_ggtt;
     if (r.index != BAR2 && !table) {
       memcpy(out, &r, sizeof r);
@@ -509,7 +521,8 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
       if ((i.flags & WITH_EVENTFD) && i.count > 0 && v->nfds > 0) {
         v->msi = v->fds[0];
         v->fds[0] = -1;
-        // (So that writing to it never waits, whatever it is. An eventfd's flags are of all who have it, but QEMU's are like that anyway.)
+        // (So that writing to it never waits, whatever it is. An eventfd's flags are of all who have it, but QEMU's are
+        // like that anyway.)
         fcntl(v->msi, F_SETFL, fcntl(v->msi, F_GETFL) | O_NONBLOCK);
       }
     }
@@ -517,14 +530,16 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
   }
   case REGION_READ: {
     TAKE(struct access, a);
-    if (a.count > MOST || !region_access(c, a.region, a.offset, out + sizeof a, a.count, false)) return refuse(v, q, EINVAL);
+    if (a.count > MOST || !region_access(c, a.region, a.offset, out + sizeof a, a.count, false))
+      return refuse(v, q, EINVAL);
     memcpy(out, &a, sizeof a);
     return answer(v, q, (u32)sizeof a + a.count, -1);
   }
   case REGION_WRITE: {
     TAKE(struct access, a);
     // (region_access only reads what's to be written.)
-    if (a.count > n - sizeof a || !region_access(c, a.region, a.offset, (u8 *)in + sizeof a, a.count, true)) return refuse(v, q, EINVAL);
+    if (a.count > n - sizeof a || !region_access(c, a.region, a.offset, (u8 *)in + sizeof a, a.count, true))
+      return refuse(v, q, EINVAL);
     memcpy(out, &a, sizeof a);
     return answer(v, q, sizeof a, -1);
   }
@@ -542,7 +557,8 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
   case DEVICE_RESET:
     anew(c, false);
     return answer(v, q, 0, -1);
-  // (QEMU 11.1 asks for features, DMA buffers of BAR 2 among them. This is what it takes for "there's none": any other error it reports.)
+  // (QEMU 11.1 asks for features, DMA buffers of BAR 2 among them. This is what it takes for "there's none": any other
+  // error it reports.)
   case DEVICE_FEATURE: return refuse(v, q, ENOTTY);
   default: return refuse(v, q, ENOTSUP);
   }
@@ -591,7 +607,8 @@ void vfu_serve(struct card *c, i64 ns) {
   if (came < 0) return;
   if (v->client >= 0) {
     // (It would wait for its answers in vain.)
-    fprintf(stderr, "a second QEMU came, and was sent away: the card is one machine's at a time (start another b580, with a socket of its own)\n");
+    fprintf(stderr, "a second QEMU came, and was sent away: the card is one machine's at a time (start another b580, "
+                    "with a socket of its own)\n");
     close(came);
     return;
   }

@@ -12,8 +12,21 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-enum { VERSION = 1, DMA_MAP, DMA_UNMAP, GET_INFO, GET_REGION_INFO, GET_IRQ_INFO = 7, SET_IRQS, REGION_READ, REGION_WRITE, RESET = 13,
-       WRITE_MULTI = 15, FEATURE = 16, NO_REPLY = 0x10 };
+enum {
+  VERSION = 1,
+  DMA_MAP,
+  DMA_UNMAP,
+  GET_INFO,
+  GET_REGION_INFO,
+  GET_IRQ_INFO = 7,
+  SET_IRQS,
+  REGION_READ,
+  REGION_WRITE,
+  RESET = 13,
+  WRITE_MULTI = 15,
+  FEATURE = 16,
+  NO_REPLY = 0x10
+};
 
 /** File descriptors the card has. */
 static int files(struct client *k) {
@@ -53,7 +66,8 @@ static void greetings(struct client *k) {
   u8 to[600];
   // Without capabilities, as the protocol lets a client; and one that's too new.
   const u32 plain = 0, new = 1;
-  check(client_ask(k, VERSION, &plain, 4, to, sizeof to) == 4, "a version without capabilities isn't answered with one");
+  check(client_ask(k, VERSION, &plain, 4, to, sizeof to) == 4,
+        "a version without capabilities isn't answered with one");
   check(client_ask(k, VERSION, &new, 4, to, sizeof to) == -ENOTSUP, "it takes version 1.0");
   check(client_ask(k, VERSION, &plain, 2, to, sizeof to) == -EINVAL, "it takes half a version");
   // (QEMU's own features: ENOTTY is what it takes for "no".)
@@ -140,7 +154,8 @@ static void memory(struct client *k) {
   const u64 at = 16 * GIB;
   check(map(k, 0, at, 1 << 20, 3, f) == 0, "a piece of memory isn't taken");
   check(map(k, 0, at + 0x1000, 0x1000, 3, f) == -EEXIST, "a piece over another is taken");
-  check(map(k, 0, at - 0x1000, 0x2000, 3, f) == -EEXIST, "a piece that begins before another, and overlaps it, is taken");
+  check(map(k, 0, at - 0x1000, 0x2000, 3, f) == -EEXIST,
+        "a piece that begins before another, and overlaps it, is taken");
   check(map(k, 0, at + (1 << 20), 0x1000, 1, f) == 0, "the piece after it isn't taken");
   check(map(k, 0, 32 * GIB, 0, 3, f) == -EINVAL, "an empty piece is taken");
   check(map(k, 0, 32 * GIB + 1, 0x1000, 3, f) == -EINVAL, "half a page's address is taken");
@@ -182,12 +197,14 @@ static void interrupts(struct client *k) {
   trigger(k);
   check(!client_msi(k, 0) && (cfg32(k, 0xc0) & 1), "an MSI that's masked is sent, or isn't pending");
   cfg_write(k, 0xbc, 0, 4);
-  check(client_msi(k, 100) && !client_msi(k, 0) && cfg32(k, 0xc0) == 0, "it isn't sent once when the mask is taken off");
+  check(client_msi(k, 100) && !client_msi(k, 0) && cfg32(k, 0xc0) == 0,
+        "it isn't sent once when the mask is taken off");
   cfg_write(k, 4, 2, 2);
   trigger(k);
   check(!client_msi(k, 0) && client_said(k, "isn't a bus master"), "it's sent though the card isn't a bus master");
   // Others than the one there is, and none.
-  const u32 second[5] = {20, 0x24, 1, 1, 1}, off[5] = {20, 0x21, 1, 0, 0}, intx[5] = {20, 0x24, 0, 0, 1}, odd[5] = {20, 0xffffffff, 9, 5, 7};
+  const u32 second[5] = {20, 0x24, 1, 1, 1}, off[5] = {20, 0x21, 1, 0, 0}, intx[5] = {20, 0x24, 0, 0, 1},
+            odd[5] = {20, 0xffffffff, 9, 5, 7};
   check(client_ask(k, SET_IRQS, second, 20, NULL, 0) == -EINVAL, "there's a second MSI");
   check(client_ask(k, SET_IRQS, intx, 20, NULL, 0) == -EINVAL, "there's an INTx");
   check(client_ask(k, SET_IRQS, odd, 20, NULL, 0) == -EINVAL, "there's interrupt 9");
@@ -219,10 +236,12 @@ static void accesses(struct client *k) {
     u32 region, count;
     u8 data[8192];
   } a = {0xd8f, 0, 1, {0}};
-  check(client_ask(k, REGION_READ, &a, 16, &a, 17) == 17 && a.data[0] == 0x05, "a register's last byte is %02x", a.data[0]);
+  check(client_ask(k, REGION_READ, &a, 16, &a, 17) == 17 && a.data[0] == 0x05, "a register's last byte is %02x",
+        a.data[0]);
   wr64(k, 0x800010, 0x1122334455667788ull);
   a.offset = 0x800013, a.count = 8;
-  check(client_ask(k, REGION_READ, &a, 16, &a, 24) == 24 && a.data[0] == 0x55 && a.data[4] == 0x11, "eight bytes across two entries");
+  check(client_ask(k, REGION_READ, &a, 16, &a, 24) == 24 && a.data[0] == 0x55 && a.data[4] == 0x11,
+        "eight bytes across two entries");
   a.offset = 16 * MIB - 4, a.count = 8;
   check(client_ask(k, REGION_READ, &a, 16, &a, 24) == -EINVAL, "BAR 0 goes on after its end");
   a.offset = ~0ull, a.count = 1;
@@ -263,14 +282,19 @@ static void video_memory(struct client *k, u64 bar2, u64 memory) {
         "BAR 2 is %llx", (unsigned long long)r.size);
   r.argsz = 64;
   check(client_ask(k, GET_REGION_INFO, &r, 32, &r, sizeof r) == (part ? 64 : 32), "BAR 2 as a whole");
-  if (part) check((r.flags & 8) && r.cap == 32 && r.id == 1 && r.areas == 1 && r.from == 0 && r.length == memory, "BAR 2's part");
+  if (part)
+    check((r.flags & 8) && r.cap == 32 && r.id == 1 && r.areas == 1 && r.from == 0 && r.length == memory,
+          "BAR 2's part");
   struct {
     u64 offset;
     u32 region, count;
     u32 data;
   } a = {memory, 2, 4, 0};
-  if (part) check(client_ask(k, REGION_READ, &a, 16, &a, sizeof a) == 20 && a.data == ONES && client_said(k, "the card has"), "past video memory");
-  check(cfg32(k, 0x424) == 0x7f000 && (256 * MIB << ((cfg32(k, 0x428) >> 8 & 63) - 8)) == bar2, "its size in configuration space");
+  if (part)
+    check(client_ask(k, REGION_READ, &a, 16, &a, sizeof a) == 20 && a.data == ONES && client_said(k, "the card has"),
+          "past video memory");
+  check(cfg32(k, 0x424) == 0x7f000 && (256 * MIB << ((cfg32(k, 0x428) >> 8 & 63) - 8)) == bar2,
+        "its size in configuration space");
   cfg_write(k, 0x18, ONES, 4);
   cfg_write(k, 0x1c, ONES, 4);
   check(~(((u64)cfg32(k, 0x1c) << 32 | cfg32(k, 0x18)) & ~15ull) + 1 == bar2, "its size by its address");
@@ -288,11 +312,17 @@ static void noise(struct client *k) {
       seed ^= seed << 17;
       const u32 v = (u32)(seed >> 16);
       // Mostly small numbers and addresses there are.
-      words[j] = v % 7 == 0 ? v : v % 7 == 1 ? ONES : v % 7 == 2 ? 0 : v % 7 == 3 ? v % 16 : v % 7 == 4 ? (v & 0xfff) : (v & 0xfff000);
+      words[j] = v % 7 == 0   ? v
+                 : v % 7 == 1 ? ONES
+                 : v % 7 == 2 ? 0
+                 : v % 7 == 3 ? v % 16
+                 : v % 7 == 4 ? (v & 0xfff)
+                              : (v & 0xfff000);
     }
     const u16 command = (u16)(seed % 19);
     const int fds[3] = {2, k->socket, k->msi};
-    if (!client_send(k, command, seed % 50 == 0 ? (u32)seed & ~(u32)NO_REPLY : 0, words, (u32)(seed >> 40) % sizeof words, fds, seed % 5 == 0 ? 3 : 0) ||
+    if (!client_send(k, command, seed % 50 == 0 ? (u32)seed & ~(u32)NO_REPLY : 0, words,
+                     (u32)(seed >> 40) % sizeof words, fds, seed % 5 == 0 ? 3 : 0) ||
         client_reply(k, to, sizeof to, NULL) == -10000)
       still_there(k, "a message by chance");
   }

@@ -31,8 +31,8 @@ void trace(struct card *c, const char *fmt, ...) {
 // --------------------------------------------------------------- registers
 
 /**
- * What a register's bits are: "high:low name" is a number, "bit name" is said if it's set, and "bit name/other" says the other if it isn't.
- * A hexadecimal number has an x after the bits.
+ * What a register's bits are: "high:low name" is a number, "bit name" is said if it's set, and "bit name/other" says
+ * the other if it isn't. A hexadecimal number has an x after the bits.
  */
 struct fields {
   u32 at;
@@ -68,7 +68,8 @@ static const struct fields FIELDS[] = {
     {0x1901f0, "0 for the main GT's"},
     // Interrupts.
     {0x190008, "31 on/off, 0 tile 0"},
-    {0x190010, "31 on, 0 GT 0, 1 GT 1, 16 display, 26 correctable error, 27 nonfatal error, 28 fatal error, 29 GU_MISC"},
+    {0x190010,
+     "31 on, 0 GT 0, 1 GT 1, 16 display, 26 correctable error, 27 nonfatal error, 28 fatal error, 29 GU_MISC"},
     {0x190018, "0 rcs0, 4 ccs0, 5 ccs1, 15 bcs0, 23 bcs8, 24 media GuC, 25 GuC, 31 GSC"},
     {0x19001c, "0 vcs0, 2 vcs2, 31 vecs0, 30 vecs1"},
     {0x190060, "31 valid, 18:16 class, 25:20 instance, 15:0x reasons"},
@@ -154,7 +155,8 @@ void trace_register(struct card *c, bool write, u32 at, u32 v) {
   char words[400] = "";
   const char *fields = fields_of(at);
   if (fields != NULL) describe(words, sizeof words, fields, v);
-  trace(c, "%s %s (%x): %08x%s%s", write ? "writes" : "reads ", r != NULL ? r->name : "?", at, v, *words ? "  " : "", words);
+  trace(c, "%s %s (%x): %08x%s%s", write ? "writes" : "reads ", r != NULL ? r->name : "?", at, v, *words ? "  " : "",
+        words);
 }
 
 void trace_entry(struct card *c, bool write, u32 page, u64 entry) {
@@ -171,10 +173,22 @@ void trace_config(struct card *c, bool write, u32 at, const u8 *bytes, u32 n) {
     u32 from, to;
     const char *name;
   } parts[] = {
-      {0x00, 0x04, "IDs"},           {0x04, 0x06, "command"},      {0x06, 0x08, "status"},      {0x08, 0x0c, "class"},
-      {0x10, 0x18, "BAR 0"},         {0x18, 0x20, "BAR 2"},        {0x2c, 0x30, "subsystem"},   {0x30, 0x34, "option ROM"},
-      {0x34, 0x35, "capabilities"},  {0x3c, 0x3d, "interrupt line"}, {0x3d, 0x3e, "interrupt pin"}, {0x70, 0xac, "PCI Express"},
-      {0xac, 0xc4, "MSI"},           {0xd0, 0xd8, "power"},        {0x200, 0x208, "ATS"},       {0x400, 0x408, "LTR"},
+      {0x00, 0x04, "IDs"},
+      {0x04, 0x06, "command"},
+      {0x06, 0x08, "status"},
+      {0x08, 0x0c, "class"},
+      {0x10, 0x18, "BAR 0"},
+      {0x18, 0x20, "BAR 2"},
+      {0x2c, 0x30, "subsystem"},
+      {0x30, 0x34, "option ROM"},
+      {0x34, 0x35, "capabilities"},
+      {0x3c, 0x3d, "interrupt line"},
+      {0x3d, 0x3e, "interrupt pin"},
+      {0x70, 0xac, "PCI Express"},
+      {0xac, 0xc4, "MSI"},
+      {0xd0, 0xd8, "power"},
+      {0x200, 0x208, "ATS"},
+      {0x400, 0x408, "LTR"},
       {0x420, 0x42c, "resizable BAR"},
   };
   const char *name = "";
@@ -184,8 +198,9 @@ void trace_config(struct card *c, bool write, u32 at, const u8 *bytes, u32 n) {
   memcpy(&v, bytes, n < 8 ? n : 8);
   char words[100] = "";
   if (at == 4 && n >= 2) describe(words, sizeof words, "1 memory, 2 bus master, 10 no INTx", (u32)v & 0xffff);
-  trace(c, "%s configuration space %x%s%s%s: %0*llx%s%s%s", write ? "writes" : "reads ", at, *name ? " (" : "", name, *name ? ")" : "",
-        (int)(n < 8 ? n : 8) * 2, (unsigned long long)v, n > 8 ? "..." : "", *words ? "  " : "", words);
+  trace(c, "%s configuration space %x%s%s%s: %0*llx%s%s%s", write ? "writes" : "reads ", at, *name ? " (" : "", name,
+        *name ? ")" : "", (int)(n < 8 ? n : 8) * 2, (unsigned long long)v, n > 8 ? "..." : "", *words ? "  " : "",
+        words);
 }
 
 // ---------------------------------------------------------- messages of GuC
@@ -248,10 +263,12 @@ void trace_message(struct card *c, bool to_guc, const u32 *words, u32 n) {
   int at = 0;
   all[0] = 0;
   // (An answer has no action: 27:0 are its first data, or the error and a hint.)
-  for (u32 i = 1; i < n && at < (int)sizeof all - 10; i++) at += snprintf(all + at, sizeof all - (size_t)at, " %x", words[i]);
+  for (u32 i = 1; i < n && at < (int)sizeof all - 10; i++)
+    at += snprintf(all + at, sizeof all - (size_t)at, " %x", words[i]);
   const char *who = to_guc ? "the host" : "GuC";
   if (kind <= 2)
-    trace(c, "%s %s%s: %s (%x)%s%s", who, kinds[kind], kind == 2 ? ", without an answer" : "", name, words[0] & 0xffff, *all ? ":" : "", all);
+    trace(c, "%s %s%s: %s (%x)%s%s", who, kinds[kind], kind == 2 ? ", without an answer" : "", name, words[0] & 0xffff,
+          *all ? ":" : "", all);
   else if (kind == 6)
     trace(c, "%s refuses: error %x, hint %x%s", who, words[0] & 0xffff, FIELD(words[0], 27, 16), all);
   else

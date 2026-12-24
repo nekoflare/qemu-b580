@@ -33,7 +33,8 @@ struct state {
   bool done;
 };
 static struct state *state;
-/** One step may take that long at most, of a CPU's time: a guest's stands still meanwhile. (The sanitizers make it slower.) */
+/** One step may take that long at most, of a CPU's time: a guest's stands still meanwhile. (The sanitizers make it
+ * slower.) */
 enum { MOST_US = 300000 };
 
 static u64 seed;
@@ -110,9 +111,10 @@ static u64 table_entry(void) {
 /** Words as a ring or a batch has them: some commands with their right lengths, and what goes with them. */
 static u32 command(void) {
   static const u32 known[] = {
-      0x00000000, 0x01000000, 0x02800000, 0x02800101, 0x04000000, 0x04000001, 0x05000000, 0x05000001, 0x10400002, 0x10000002, 0x11080001,
-      0x11081001, 0x12480002, 0x13004002, 0x13000001, 0x14800002, 0x15000001, 0x17000003, 0x18800001, 0x18800101, 0x1a000001, 0x1c004003,
-      0x5c000000, 0x6904000a, 0x7a000004, 0x7a000204, 0x54c00008, 0x51000010, 0x52000010, 0x5240000e, 0x5a000000, 0x60040000,
+      0x00000000, 0x01000000, 0x02800000, 0x02800101, 0x04000000, 0x04000001, 0x05000000, 0x05000001,
+      0x10400002, 0x10000002, 0x11080001, 0x11081001, 0x12480002, 0x13004002, 0x13000001, 0x14800002,
+      0x15000001, 0x17000003, 0x18800001, 0x18800101, 0x1a000001, 0x1c004003, 0x5c000000, 0x6904000a,
+      0x7a000004, 0x7a000204, 0x54c00008, 0x51000010, 0x52000010, 0x5240000e, 0x5a000000, 0x60040000,
   };
   switch (below(8)) {
   case 0: return (u32)any();
@@ -162,7 +164,8 @@ static u32 put_context(struct card *c, enum engine e) {
   const u32 page = below(AREA / PAGE - 8), at = (GGTT_VRAM + page) * PAGE;
   u32 *w = (u32 *)(a + (page + 1) * PAGE);
   const u32 base = ENGINE[e].base;
-  static const u16 first[] = {0x244, 0x34, 0x30, 0x38, 0x3c, 0x168, 0x140, 0x110, 0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
+  static const u16 first[] = {0x244, 0x34,  0x30,  0x38,  0x3c,  0x168, 0x140, 0x110,
+                              0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
   static const u16 second[] = {0x3a8, 0x3ac, 0x108, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270};
   memset(w, 0, PAGE);
   w[1] = 0x11081000 | (2 * COUNT(first) - 1);
@@ -256,8 +259,8 @@ static void put_back(struct card *c) {
 }
 
 /**
- * The guest's other CPUs, which write to memory at any time, also while the card reads there: whatever it looks at twice may be something
- * else the second time.
+ * The guest's other CPUs, which write to memory at any time, also while the card reads there: whatever it looks at
+ * twice may be something else the second time.
  */
 static void *others(void *arg) {
   struct card *c = arg;
@@ -358,9 +361,13 @@ int main(int n, char **args) {
     kill(child, SIGKILL);
     waitpid(child, &status, 0);
   }
-  printf("%llu steps, the longest %llu us: %s\n", (unsigned long long)state->step, (unsigned long long)state->longest, state->slow);
+  printf("%llu steps, the longest %llu us: %s\n", (unsigned long long)state->step, (unsigned long long)state->longest,
+         state->slow);
   if (!stuck && WIFEXITED(status) && WEXITSTATUS(status) == 0 && state->done && state->longest < MOST_US) return 0;
   printf("%s in step %llu of seed %llu: it %s; what the card said: tmp/fuzz-card.txt\n",
-         stuck ? "stuck" : state->done ? "too slow" : "ended", (unsigned long long)state->step, (unsigned long long)began, state->doing);
+         stuck         ? "stuck"
+         : state->done ? "too slow"
+                       : "ended",
+         (unsigned long long)state->step, (unsigned long long)began, state->doing);
   return 1;
 }

@@ -109,7 +109,9 @@ static void look_at_it(void) {
       (unsigned long long)(size / GIB), (unsigned long long)end_of_memory);
 }
 
-/** What the CPU wrote to video memory may still be on its way (in the CPU's write-combining buffers, or on the bus). Whoever tells the card to look at it calls this before: a store fence, which the client doesn't need, and a write to a register nobody minds (xe_device_wmb). */
+/** What the CPU wrote to video memory may still be on its way (in the CPU's write-combining buffers, or on the bus).
+ * Whoever tells the card to look at it calls this before: a store fence, which the client doesn't need, and a write to
+ * a register nobody minds (xe_device_wmb). */
 static void published(void) {
   __sync_synchronize();
   wr32(k, 0x1901f8, 0); // VF_CAP_REG
@@ -200,8 +202,8 @@ static struct piece take(u32 bytes) {
   memset(p.words, 0, bytes);
   for (u32 i = 0; i < bytes / PAGE; i++) {
     wr64(k, 0x800000 + (next_page + i) * 8, (at + i * PAGE) | 3ull | 2ull << 52);
-    // The card loses some if more than 1100 come without a pause (Wa_22019338487: ggtt_update_access_counter). Writing GMD_ID, which
-    // can't be written, has it finish those that are under way.
+    // The card loses some if more than 1100 come without a pause (Wa_22019338487: ggtt_update_access_counter). Writing
+    // GMD_ID, which can't be written, has it finish those that are under way.
     static u32 written;
     if (++written % 1024 == 0) wr32(k, GMD_ID, 0);
   }
@@ -218,8 +220,9 @@ static void ggtt_changed(void) {
 }
 
 static void caches(void) {
-  static const u16 pat[28] = {0x00c, 0x00e, 0x00f, 0x03c, 0x032, 0x03e, 0x41c, 0x033, 0x030, 0x20c, 0x230, 0x61c, 0x23c, 0x000,
-                              0x200, 0x614, 0x000, 0x000, 0x000, 0x000, 0x04c, 0x24c, 0x04e, 0x04f, 0x08c, 0x28c, 0x08e, 0x08f};
+  static const u16 pat[28] = {0x00c, 0x00e, 0x00f, 0x03c, 0x032, 0x03e, 0x41c, 0x033, 0x030, 0x20c,
+                              0x230, 0x61c, 0x23c, 0x000, 0x200, 0x614, 0x000, 0x000, 0x000, 0x000,
+                              0x04c, 0x24c, 0x04e, 0x04f, 0x08c, 0x28c, 0x08e, 0x08f};
   static const u16 mocs[16] = {0x00c, 0x10c, 0x130, 0x13c, 0x100, 0x100, 0x100, 0x100,
                                0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100, 0x100};
   steer();
@@ -228,7 +231,8 @@ static void caches(void) {
   wr32(k, 0x47fc, 0x00f); // PAT_ATS: for addresses the computer's IOMMU translates
   wr32(k, 0x4820, 0x00c); // PAT_PTA: for page tables themselves
   for (u32 i = 0; i < 16; i++) wr32(k, 0x4000 + i * 4, mocs[i]);
-  // That writes arrive at all is worth a look, as nothing would say otherwise. Reading is of one copy: here the first is as good as any.
+  // That writes arrive at all is worth a look, as nothing would say otherwise. Reading is of one copy: here the first
+  // is as good as any.
   wr32(k, MCR_SELECTOR, 0);
   const u32 is = rd32(k, 0x4000 + 3 * 4);
   wr32(k, MCR_SELECTOR, BIT(31));
@@ -270,8 +274,8 @@ static void set_up_engines(void) {
   wr32(k, 0x14800, 0x00010001); // RCU_MODE: there are compute engines
   for (u32 i = 0; i < COUNT(engines); i++) {
     const u32 base = engines[i].base;
-    // What copy engines need of Linux's list: 16021639441, no reports of contexts in the status page; and 16023105232, a wait for a
-    // semaphore doesn't count as idle.
+    // What copy engines need of Linux's list: 16021639441, no reports of contexts in the status page; and 16023105232,
+    // a wait for a semaphore doesn't count as idle.
     wr32(k, base + 0xd4, 0xc080c080); // CSFE_CHICKEN1
     wr32(k, base + 0x50, 0x10001000); // RING_PSMI_CTL
     wr32(k, base + 0x98, ONES);                   // RING_HWSTAM: nothing's written to the status page unasked
@@ -290,8 +294,9 @@ static void set_up_engines(void) {
 // has the hardware move it to GuC's own memory (WOPCM), where a boot ROM checks
 // its signature and starts it. The file:
 //
-//   128 bytes   the header, in words: [1] its size with the key's, [6] that and the code's, [7] the key's; and, in bytes,
-//               [30] how much memory GuC wants for itself
+//   128 bytes   the header, in words: [1] its size with the key's, [6] that
+//               and the code's, [7] the key's; and, in bytes, [30] how much
+//               memory GuC wants for itself
 //   ...         the code
 //   384 bytes   the key
 //
@@ -342,8 +347,16 @@ static void put(const struct piece *p, u32 at, u32 v) { p->words[at / 4] = v; }
 /** What GuC reads as it starts. */
 static struct piece make_ads(u32 private_bytes) {
   // Where things are in it. The first three are structures' places, the rest is this driver's choice.
-  enum { POLICIES = 4572, SYSTEM = 4668, FAULTS = 21692, LISTS = 21820, FIRST_CONTEXTS = 0xc000, KEYS = 0x18000, CAPTURE = 0x19000,
-         PRIVATE = 0x1a000 };
+  enum {
+    POLICIES = 4572,
+    SYSTEM = 4668,
+    FAULTS = 21692,
+    LISTS = 21820,
+    FIRST_CONTEXTS = 0xc000,
+    KEYS = 0x18000,
+    CAPTURE = 0x19000,
+    PRIVATE = 0x1a000
+  };
   const struct piece ads = take(PRIVATE + private_bytes);
 
   // How it shares engines out: Linux's numbers.
@@ -378,7 +391,8 @@ static struct piece make_ads(u32 private_bytes) {
     }
   }
 
-  // A context of each kind as it is at first, which it uses to clean an engine up. Zeroes are a context that sets nothing.
+  // A context of each kind as it is at first, which it uses to clean an engine up. Zeroes are a context that sets
+  // nothing.
   u32 first = FIRST_CONTEXTS;
   for (u32 i = 0; i < COUNT(engines); i++) {
     if (engines[i].logical != 0) continue;
@@ -426,8 +440,8 @@ static bool load_guc(void) {
   memcpy(firmware.words, file, bytes);
   free(file);
 
-  // Its part of WOPCM. Both registers can be written once, and are locked (bit 0) until the power is off: somebody may have been here
-  // before, a driver before a reboot for example, and then what's there has to do.
+  // Its part of WOPCM. Both registers can be written once, and are locked (bit 0) until the power is off: somebody may
+  // have been here before, a driver before a reboot for example, and then what's there has to do.
   if (!(rd32(k, WOPCM_SIZE) & 1)) wr32(k, WOPCM_SIZE, 0x007f3000);
   if (!(rd32(k, WOPCM_OFFSET) & 1)) wr32(k, WOPCM_OFFSET, 0x00004000);
   if ((rd32(k, WOPCM_SIZE) & 0xfffff000) < 128 + code + 0x6000) stop("GuC's part of WOPCM is too small");
@@ -469,7 +483,8 @@ static bool load_guc(void) {
     fprintf(stderr, "GUC_STATUS is %08x\n", rd32(k, GUC_STATUS));
     stop("GuC doesn't start");
   }
-  say_so(" 6. GuC runs: %u.%u.%u", firmware.words[16] >> 16 & 0xff, firmware.words[16] >> 8 & 0xff, firmware.words[16] & 0xff);
+  say_so(" 6. GuC runs: %u.%u.%u", firmware.words[16] >> 16 & 0xff, firmware.words[16] >> 8 & 0xff,
+         firmware.words[16] & 0xff);
   return true;
 }
 
@@ -512,7 +527,8 @@ static void open_rings(void) {
   rings = take(0x22000);
   ggtt_changed();
   published();
-  // HOST2GUC_SELF_CFG: a key and how many words its value has (guc_klvs_abi.h). It answers 1: that's how many keys it took.
+  // HOST2GUC_SELF_CFG: a key and how many words its value has (guc_klvs_abi.h). It answers 1: that's how many keys it
+  // took.
   const struct {
     u32 key, words, value;
   } config[] = {
@@ -523,7 +539,8 @@ static void open_rings(void) {
       {0x0905, 2, rings.ggtt + 0x2000}, {0x0907, 1, FROM_WORDS * 4},
   };
   for (u32 i = 0; i < COUNT(config); i++)
-    if (ask_by_registers(0x0508, config[i].key << 16 | config[i].words, config[i].value, 0) != 1) stop("GuC doesn't take a key");
+    if (ask_by_registers(0x0508, config[i].key << 16 | config[i].words, config[i].value, 0) != 1)
+      stop("GuC doesn't take a key");
   ask_by_registers(0x4509, 1, 0, 0); // HOST2GUC_CONTROL_CTB: on
   say_so(" 7. GuC's rings are on");
 }
@@ -597,7 +614,8 @@ static void make_space(void) {
   // An entry for a table: present, may be written, PAT index 3 (uncached).
   root[0] = (tables.at + PAGE) | 0x1b;
   level3[0] = (tables.at + 2 * PAGE) | 0x1b;
-  // The last GiB isn't mapped like that: the hardware's own memory is in it, which no page may share (xe_migrate_program_identity).
+  // The last GiB isn't mapped like that: the hardware's own memory is in it, which no page may share
+  // (xe_migrate_program_identity).
   for (u64 i = 0; (i + 1) * GIB <= end_of_memory && i < 11; i++) level2[i] = i * GIB | 0x893 | 1 << 4;
   published();
   say_so(" 8. an address space with all of video memory");
@@ -625,19 +643,28 @@ static void make_space(void) {
 // though what's there isn't carried out.
 // =========================================================================
 
-enum { RING_BYTES = 0x4000, STATUS_AT = 0x4000, STATE_AT = 0x5000, NUMBER_AT = 0x6000, BATCH_AT = 0x7000, RESULT_AT = 0x8000 };
+enum {
+  RING_BYTES = 0x4000,
+  STATUS_AT = 0x4000,
+  STATE_AT = 0x5000,
+  NUMBER_AT = 0x6000,
+  BATCH_AT = 0x7000,
+  RESULT_AT = 0x8000
+};
 enum { CONTEXT = 1 };
 static struct piece context;
 static u32 ring_tail;
 
-/** What the context is called: the GGTT address of its status page, and of what kind it is: valid, with an address space of its own, of 48 bits. */
+/** What the context is called: the GGTT address of its status page, and of what kind it is: valid, with an address
+ * space of its own, of 48 bits. */
 static u32 descriptor(void) { return (context.ggtt + STATUS_AT) | 0x119; }
 
 static void make_context(void) {
   const u32 base = 0x22000; // bcs0
   context = take(9 * PAGE);
   // Registers by their offsets from the engine's base: control, the ring, batches, the address space.
-  static const u16 first[] = {0x244, 0x34, 0x30, 0x38, 0x3c, 0x168, 0x140, 0x110, 0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
+  static const u16 first[] = {0x244, 0x34,  0x30,  0x38,  0x3c,  0x168, 0x140, 0x110,
+                              0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
   static const u16 second[] = {0x3a8, 0x3ac, 0x108, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270};
   static const u16 third[] = {0x200, 0x204};
   const struct {
@@ -686,7 +713,8 @@ static void give_to_guc(bool first) {
   hear(0x1002, which, 2);
   if (which[0] != CONTEXT || which[1] != 1) stop("GuC switches something else on");
 }
-/** To the engine itself (__start_lrc in xe_execlist.c): the descriptor, with a number of the context's in bits 54:39, and "take it". */
+/** To the engine itself (__start_lrc in xe_execlist.c): the descriptor, with a number of the context's in bits 54:39,
+ * and "take it". */
 static void give_directly(void) {
   const u32 base = 0x22000; // bcs0
   wr32(k, base + 0x510, descriptor());
@@ -702,9 +730,12 @@ static void run(const u32 *batch, u32 words) {
   memcpy(context.words + BATCH_AT / 4, batch, words * 4);
   const u64 at = context.at + BATCH_AT;
   const u32 commands[] = {
-      0x18800101, (u32)at, (u32)(at >> 32),                  // MI_BATCH_BUFFER_START, in the context's address space
-      0x13004002, (context.ggtt + NUMBER_AT) | 4, 0, number, // MI_FLUSH_DW: what was written has arrived; then the number, by the GGTT
-      0x01000000,                                            // MI_USER_INTERRUPT
+      // MI_BATCH_BUFFER_START, in the context's address space
+      0x18800101, (u32)at, (u32)(at >> 32),
+      // MI_FLUSH_DW: what was written has arrived; then the number, by the GGTT
+      0x13004002, (context.ggtt + NUMBER_AT) | 4, 0, number,
+      // MI_USER_INTERRUPT
+      0x01000000,
   };
   // (An even number of words: the tail is in units of 8 bytes.)
   _Static_assert(COUNT(commands) % 2 == 0, "the ring's tail");
@@ -767,8 +798,10 @@ static void fill_a_rectangle(void) {
     };
     run(batch, COUNT(batch));
     const u32 *row = (const u32 *)(k->vram + to);
-    if (row[0] != 0xc0c0c0c0 || row[w - 1] != 0xc0c0c0c0 || row[-1] == 0xc0c0c0c0 || row[w] == 0xc0c0c0c0) stop("the rectangle isn't there");
-    return say_so("11. a gray rectangle, %ux%u, in the middle of a picture of %ux%u on pipe %c", w, h, width, height, 'A' + pipe);
+    if (row[0] != 0xc0c0c0c0 || row[w - 1] != 0xc0c0c0c0 || row[-1] == 0xc0c0c0c0 || row[w] == 0xc0c0c0c0)
+      stop("the rectangle isn't there");
+    return say_so("11. a gray rectangle, %ux%u, in the middle of a picture of %ux%u on pipe %c", w, h, width, height,
+                  'A' + pipe);
   }
   say_so("11. no pipe shows anything: nothing's drawn");
 }
@@ -799,8 +832,8 @@ static void take_an_interrupt(void) {
   // What's from before is cleared; the display's stay off.
   wr32(k, 0x44200, 0);
   wr32(k, INTR_DW, rd32(k, INTR_DW));
-  // Errors the card had before the driver came stay until they're cleared at their source, and would keep the line up, so that nothing new
-  // is ever heard (process_hw_errors in xe_hw_error.c). A real card had one, after each boot.
+  // Errors the card had before the driver came stay until they're cleared at their source, and would keep the line up,
+  // so that nothing new is ever heard (process_hw_errors in xe_hw_error.c). A real card had one, after each boot.
   static const char *const kinds[] = {"correctable", "nonfatal", "fatal"};
   for (u32 i = 0; i < 3; i++) {
     const u32 at = 0x10017c - i * 4; // DEV_ERR_STAT_CORRECTABLE, _NONFATAL, _FATAL
@@ -809,8 +842,10 @@ static void take_an_interrupt(void) {
     if (errors != 0) wr32(k, at, errors);
   }
   wr32(k, MSTR_IRQ, ONES);
-  wr32(k, 0x190030, 0x00010001);  // RENDER_COPY_INTR_ENABLE: bit 0 is the user interrupt; the lower half is the copy engines'
-  wr32(k, 0x1900a0, 0xfffeffff);  // BCS_RSVD_INTR_MASK: bcs0's is the upper half here
+  // RENDER_COPY_INTR_ENABLE: bit 0 is the user interrupt; the lower half is the copy engines'.
+  wr32(k, 0x190030, 0x00010001);
+  // BCS_RSVD_INTR_MASK: bcs0's is the upper half here.
+  wr32(k, 0x1900a0, 0xfffeffff);
   wr32(k, MSTR_TILE, BIT(31));
 
   while (client_msi(k, 0)) {}
@@ -869,7 +904,8 @@ int main(int n, char **args) {
   caches();
   set_up_engines();
   if (by_guc && !load_guc()) {
-    say_so(" 6. there's no bmg_guc_70.bin (or no zstd to unpack it): GUC=FILE says where one is. It goes on without GuC");
+    say_so(
+        " 6. there's no bmg_guc_70.bin (or no zstd to unpack it): GUC=FILE says where one is. It goes on without GuC");
     by_guc = false;
   }
   if (by_guc) open_rings();
