@@ -516,6 +516,16 @@ static void hangs(void) {
   was_said("");
 }
 
+/** Has a page of a space, whose top table that is, lead to video memory: 4 KiB, five levels (as tests/engines.c has it). */
+static void map(u32 top, u64 va, u32 to) {
+  u32 table = top;
+  for (int level = 4; level > 0; level--) {
+    u32 *e = at32(table + (u32)(va >> (12 + 9 * level)) % 512 * 8);
+    if (e[0] == 0) e[0] = take(PAGE) | 3;
+    table = e[0] & ~(PAGE - 1);
+  }
+  at32(table + (u32)(va >> 12) % 512 * 8)[0] = to | 0x803;
+}
 /** A context with an address space that has nothing in it writes there: GuC tells the host, and the host refuses. */
 static void page_faults(void) {
   u32 w[8];
@@ -532,12 +542,48 @@ static void page_faults(void) {
   // {engine's class 27:25 and instance 24:19, ASID 31:12, write 0 | the address}.
   check(FIELD(w[1], 27, 25) == 3 && FIELD(w[1], 24, 19) == 0 && w[2] >> 12 == 42 && w[3] == 0x12345001 && w[4] == 0x7f,
         "the page fault is %08x %08x %08x %08x", w[1], w[2], w[3], w[4]);
-  check((REQUEST(0x6003, 1 | 1 << 10 | 42 << 12, 1 << 7 | 3 << 13, 0) & 0xffff) == 0x0a, "an answer for bcs8 is taken");
+  // (Its own code hands any answer on to the card.)
+  if (!own) check((REQUEST(0x6003, 1 | 1 << 10 | 42 << 12, 1 << 7 | 3 << 13, 0) & 0xffff) == 0x0a, "an answer for bcs8 is taken");
   says("which has none told");
   // As Linux answers for a VM that isn't in fault mode: it failed (bit 1). That's a CAT error then.
   TELL(2, 0x6003, 1 | 2 | 1 << 2 | 1 << 10 | 42 << 12, 3 << 13, 0);
-  check(hear(0x6000, 0, w, 2, 1000) && w[1] == 8, "there's no CAT error");
+  if (own) {
+    // How the card tells GuC of a CAT error isn't known: the context stands, and is reset once it's switched off, as Linux does after a while.
+    check(REQUEST(0x100b, 8, 0x20020001, 5000) == took(1), "context 8's policy isn't taken");
+    TELL(2, 0x1001, 8, 0);
+    check(hear(0x1008, 0, w, 2, 1000) && w[1] == 8, "context 8 isn't reset");
+    check(hear(0x1002, 0, w, 3, 1000) && w[1] == 8 && w[2] == 0, "context 8 isn't switched off");
+  } else
+    check(hear(0x6000, 0, w, 2, 1000) && w[1] == 8, "there's no CAT error");
   check(mmio_read(c, 0x2229c) & BIT(3), "RING_MODE isn't kept through the reset: %x", mmio_read(c, 0x2229c));
+  was_said("");
+}
+
+/** One whose page the host puts there: it goes on. (Of render, too, whose faults GuC keeps account of.) */
+static void faults_mended(void) {
+  static const struct {
+    u32 base, class, irq_class;
+  } on[] = {{0x22000, 3, 3}, {0x2000, 0, 0}};
+  u32 w[8];
+  for (u32 i = 0; i < COUNT(on); i++) {
+    const u32 top = take(PAGE), out = take(PAGE), id = 30 + i;
+    struct context x = engine_context(id, on[i].base), y = engine_context(id + 10, on[i].base);
+    x.descriptor |= 0x100;
+    at32(x.page + PAGE)[0x33] = top | 0x1b, at32(x.page + PAGE)[0x2f] = 43;
+    check(REQUEST(0x4502, 1, id, on[i].class, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context %u isn't registered", id);
+    check(REQUEST(0x4502, 1, id + 10, on[i].class, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context %u isn't registered", id + 10);
+    PUSH(&x, 0x10000002, 0x12345010, 0x7f, 77 + i);
+    TELL(2, 0x1001, id, 1);
+    check(hear(0x6002, 0, w, 5, 1000) && w[1] == on[i].irq_class << 25 && w[2] >> 12 == 43 && w[3] == 0x12345001 && w[4] == 0x7f,
+          "context %u's page fault is %08x %08x %08x %08x", id, w[1], w[2], w[3], w[4]);
+    map(top, 0x7f12345000, out);
+    TELL(2, 0x6003, 1 | 1 << 10 | 43 << 12, on[i].irq_class << 13, 0);
+    check(becomes(out + 0x10, 77 + i), "context %u doesn't go on: %x", id, at32(out + 0x10)[0]);
+    // The engine is free again.
+    PUSH(&y, 0x10400002, out, 0, 5);
+    TELL(2, 0x1001, id + 10, 1);
+    check(becomes(out, 5), "context %u doesn't run after it", id + 10);
+  }
   was_said("");
 }
 
@@ -745,7 +791,11 @@ int main(int argc, char **argv) {
     registers();
     contexts();
     hangs();
+    page_faults();
+    faults_mended();
     time_slices();
+    // (Not parallel() yet: it registers the context and reads its queue, but doesn't load any engine's ports, whatever it waits for.)
+    activity();
     soft_reset();
     if (checks_failed == 0) printf("GuC's own code runs as it should\n");
     return checks_failed != 0;

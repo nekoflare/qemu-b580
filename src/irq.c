@@ -83,6 +83,7 @@ static void signal_now(struct card *c) {
 }
 void irq_raise(struct card *c, enum source from, u32 reasons) {
   if ((u32)from >= COUNT(LINES)) return;
+  if ((u32)from < ENGINES) guc_engine_interrupt(c, (enum engine)from, reasons);
   const struct line *l = &LINES[from];
   const u32 let = reasons & half(c, l->enable) & ~half(c, l->mask);
   if (let == 0) return;

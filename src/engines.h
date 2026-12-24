@@ -65,6 +65,8 @@ struct engine_state {
   bool arbitrates, leaves, point;
   /** Something it can't go on from was met: it stands until it's reset. */
   bool stuck;
+  /** It stands at a page fault, and goes on once that's answered. */
+  bool faulted;
   /** Asked to be ready for its reset (RING_RESET_CTL): it does nothing until that's taken back, or done. */
   bool halted;
   /** MI_SET_PREDICATE has commands passed over. */

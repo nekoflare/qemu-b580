@@ -700,6 +700,8 @@ static void fresh(void) {
 
 // ---- scenarios: `ucprobe -s STEP,STEP,...`, each argument from a fresh start; see step()
 static void fresh_bare(void) {
+  for (enum engine e = 0; e < ENGINES; e++) engine_kill(c, e);
+  poke(c, 0x2229c, 8);
   struct load l = right(); l.params[3] = getenv("UC_LOG") ? 3 : 0x40;
   const u32 s = load(l); if (s != 0x8002f034) printf("status %08x\n", s);
   rings = take(0x22000);
@@ -715,7 +717,7 @@ static void rings_again(bool told) {
   printf("  rings: %08x\n", asks(0x4509, 1, 0, 0));
 }
 static struct context many[64];
-static u32 out_at;
+static u32 out_at, wq_at;
 static double at_ms(void) { return (double)now_ns(c) / 1e6; }
 static void heard(void) {
   u32 *d = from_desc();
@@ -750,6 +752,22 @@ static void step(const char *w) {
   } else if (sscanf(w, "ccs:%u:%u", &a, &b) == 2) {
     many[a] = engine_context(a, b ? 0x1c000 : 0x1a000);
     TELL(0, 0x4502, 1, a, 4, 1 << b, 0, 0, 0, 0, 0, many[a].descriptor, 0);
+  } else if (sscanf(w, "par:%u:%u:%x:%u", &a, &b, &d, &e) >= 1) { // a parallel one of class b's first two (ids a and a + 1), a store in each
+    if (b == 0) b = 3;
+    if (d == 0) d = 1;
+    many[a] = engine_context(a, b == 3 ? 0x22000 : 0x1a000), many[a + 1] = engine_context(a, b == 3 ? 0x3ee000 : 0x1c000);
+    const u32 q = take(2 * PAGE); u32 *desc = at32(q), *items = at32(q + 1024);
+    desc[3] = 1;
+    TELL(0, 0x4601, 1, a, b, d, q, 0, q + 1024, 0, 1024, 2, many[a].descriptor, 0, many[a + 1].descriptor, 0);
+    PUSH(&many[a], 0x10400002, out_at + a * 4, 0, 1); PUSH(&many[a + 1], 0x10400002, out_at + a * 4 + 4, 0, 2);
+    items[0] = 5 | 4 << 16, items[1] = many[a].descriptor, items[2] = a | many[a].tail / 8 << 18, items[3] = 0, items[4] = many[a + 1].tail / 8;
+    at32(many[a].page + PAGE)[0x07] = at32(many[a + 1].page + PAGE)[0x07] = 0;
+    desc[1] = e ? 0 : 20, wq_at = q;
+  } else if (sscanf(w, "wq:%u", &a) == 1) { at32(wq_at)[1] = a; printf("  head %u, status %u\n", at32(wq_at)[0], at32(wq_at)[3]);
+  } else if (sscanf(w, "vmr:%u", &a) == 1) { // the same on render
+    const u32 top = take(PAGE); many[a] = engine_context(a, 0x2000); many[a].descriptor |= 0x100;
+    at32(many[a].page + PAGE)[0x33] = top | 0x1b, at32(many[a].page + PAGE)[0x2f] = 42;
+    TELL(0, 0x4502, 1, a, 0, 1, 0, 0, 0, 0, 0, many[a].descriptor, 0);
   } else if (sscanf(w, "vm:%u", &a) == 1) { // an address space with nothing in it
     const u32 top = take(PAGE); many[a] = engine_context(a, 0x22000); many[a].descriptor |= 0x100;
     at32(many[a].page + PAGE)[0x33] = top | 0x1b, at32(many[a].page + PAGE)[0x2f] = 42;
@@ -772,6 +790,43 @@ static void step(const char *w) {
   else if (sscanf(w, "t:%f", &ms) == 1) spend(ms);
   else if (sscanf(w, "line%u", &l) == 1) { xt_interrupt(K()->x, l, true); spend(0.3); xt_interrupt(K()->x, l, false); }
   else if (sscanf(w, "irq:%u:%x", &a, &b) == 2) { guc_irq_raise(&K()->irq, a, b); for (u32 k = 0; k < 2; k++) xt_interrupt(K()->x, 22 + k, K()->irq.set[k] != 0); }
+  else if (sscanf(w, "rep:%x:%x", &a, &b) == 2) { // a report of bcs0's, as it is
+    struct queue *q = &K()->from[1]; q->words[(q->first + q->n++) % 128] = a, q->words[(q->first + q->n++) % 128] = b;
+    xt_interrupt(K()->x, 17, true);
+  }
+  else if (sscanf(w, "qw:%x:%u:%x", &a, &b, &d) == 3) at32(K()->others[(0xcf88 + a) / 4] & 0xfffff000)[b] = d;
+  else if (sscanf(w, "card:%x:%x", &a, &b) == 2) poke(c, a, b);
+  else if (sscanf(w, "klv:%x", &a) == 1) { const u32 k = take(PAGE); at32(k)[0] = a << 16; TELL(0, 0x550e, k, 0, 1); }
+  else if (sscanf(w, "dw:%u:%u:%x", &a, &b, &d) == 3) { // bank A's bit B, with that identity
+    K()->irq.identity[a] = BIT(31) | d, K()->irq.set[a] = BIT(b);
+    xt_interrupt(K()->x, 22 + a, true);
+  }
+  else if (sscanf(w, "fill:%x:%x:%u", &a, &b, &d) == 3) { // all lower halves of a reply's first word
+    u32 *q = at32(K()->others[(0xcf88 + a) / 4] & 0xfffff000);
+    for (u32 i = 0; i < 4096; i++) q[i * 2] = d << 12 | i, q[i * 2 + 1] = b;
+    set(0xcf94 + a, 32768);
+  }
+  else if (sscanf(w, "pf:%x:%x:%x:%x", &a, &b, &d, &e) == 4) { // a page fault's four words, told as the card tells it
+    u32 *q = at32(K()->others[0xcf88 / 4] & 0xfffff000) + K()->others[0xcf94 / 4] / 4;
+    q[0] = a, q[1] = b, q[2] = d, q[3] = e;
+    set(0xcf94, K()->others[0xcf94 / 4] + 16), set(0xcfbc, K()->others[0xcf94 / 4]), set(0xc65c, 0x400), set(0xc5f4, 0x2000);
+    xt_interrupt(K()->x, 24, true); spend(0.3); xt_interrupt(K()->x, 24, false);
+  }
+  else if (sscanf(w, "pr:%x:%x", &a, &b) == 2) { // an entry of the queue of page faults' responses
+    u32 *q = at32(K()->others[0xcfa8 / 4] & 0xfffff000) + K()->others[0xcfb4 / 4] / 4;
+    q[0] = a, q[1] = b;
+    set(0xcfb4, K()->others[0xcfb4 / 4] + 8), set(0xc65c, 0x800), set(0xc5f4, 0x2000);
+    xt_interrupt(K()->x, 24, true); spend(0.3); xt_interrupt(K()->x, 24, false);
+  }
+  else if (sscanf(w, "queue:%x:%x", &a, &b) == 2) { // its fault queue (0, 10, 20: cf88 + a's) has words, and that tail
+    u32 *q = at32(K()->others[(0xcf88 + a) / 4] & 0xfffff000);
+    if (q[1] == 0) for (u32 i = 0; i < 64; i++) q[i] = i % 4 == 0 ? 3 << 25 : i % 4 == 1 ? (42 + i / 4) << 12 : i % 4 == 2 ? 0x12345001 + i / 4 * 0x1000 : 0x7f;
+    set(0xcf94 + a, b);
+  }
+  else if (sscanf(w, "id:%u:%u:%x", &a, &b, &d) == 3) { // an identity as it is, whoever's
+    K()->irq.identity[0] = BIT(31) | b << 20 | a << 16 | d, K()->irq.set[0] = BIT(31);
+    xt_interrupt(K()->x, 22, true);
+  }
   else if (sscanf(w, "%x=%x", &a, &b) == 2) { set(a, b); }
   else if (sscanf(w, "out:%u", &a) == 1) printf("  %9.3f out %u is %x\n", at_ms(), a, at32(out_at)[a]);
   else printf("what is %s?\n", w);

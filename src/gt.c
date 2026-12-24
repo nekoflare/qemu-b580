@@ -220,6 +220,11 @@ static u32 gmd_id_write(struct card *c, struct reg *r, u32 now, u32 old) {
   return old;
 }
 static u32 tlb_write(struct card *c, struct reg *r, u32 now, u32 old) {
+  // Its type (11:10) 1: it's an answer to a page fault, as the host gave it (xe_guc_fwif.h FAULT_RESPONSE_DESC).
+  if (FIELD(now, 11, 10) == 1) {
+    guc_page_fault_answered(c, gt_of(r->at) == 1, now, peek(c, r->at + 4));
+    return 0;
+  }
   // DESC0's bit 0 has it done; DESC1's bit 6 says it's the GGTT's, all of it (xe_guc_tlb_inval.c).
   if (now & 1) {
     if (!(peek(c, r->at + 4) & BIT(6)))
