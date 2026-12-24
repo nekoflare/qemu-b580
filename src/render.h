@@ -334,6 +334,8 @@ void pool_some(struct worker *w, work_fn *f, void *arg, u32 most);
 int pool_workers(const struct pool *p);
 /** Everything's drawn the plain way, a pixel at a time (B580_DRAW=slow): what's right is what comes of that. */
 bool pool_slowly(const struct pool *p);
+/** Nanoseconds, by a clock that always goes on. */
+u64 pool_clock(void);
 /** false: give up (a fault, or it's been called off). */
 bool pool_goes_on(struct worker *w);
 /** It can't go on: an address that isn't there, or what was said. */

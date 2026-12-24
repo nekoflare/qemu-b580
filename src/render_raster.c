@@ -545,10 +545,12 @@ u32 raster_tile(struct worker *w, struct draw *d, u32 n, u32 from) {
 static void tiles(struct worker *w, void *arg) {
   struct draw *d = arg;
   const u32 all = d->fast ? d->batch.bins.n : (u32)(d->tiles[2] - d->tiles[0]) * (u32)(d->tiles[3] - d->tiles[1]);
+  const u64 began = pool_clock();
   for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < all;) {
     if (!pool_goes_on(w)) break;
     raster_tile(w, d, n, 0);
   }
+  atomic_fetch_add(&d->spent, pool_clock() - began);
   raster_count(w, d);
   pool_goes_on(w);
 }
@@ -613,9 +615,15 @@ void raster_draw(struct worker *w, struct draw *d) {
     return;
   }
   struct bins *const b = &d->batch.bins;
-  // (A few hundred pixels are done sooner than somebody else has come.)
-  const u32 most = area <= 256 ? 1 : (u32)((area < 1 << 20 ? area : 1 << 20) / 256);
-  bin(d, box, least(most, (u32)pool_workers(w->pool)));
-  pool_some(w, tiles, d, least(most, b->n));
+  // Others come if there's enough for each of them: a few us, by what pixels of that shader took before. (Sooner than that it's done already.)
+  const u64 shader = d->shades ? d->ps[d->ps_there[0] ? 0 : 1].instructions + 1 : 0;
+  const u32 place = (u32)(shader >> 6 ^ shader >> 14) % COUNT(d->costs);
+  if (d->costs[place].shader != shader) d->costs[place].shader = shader, d->costs[place].ns = 20;
+  const double took = (double)area * (double)d->costs[place].ns;
+  const u32 most = 1 + (u32)(took < 1e6 ? took / 4000 : 250), workers = least(most, (u32)pool_workers(w->pool));
+  bin(d, box, workers);
+  atomic_store(&d->spent, 0);
+  pool_some(w, tiles, d, least(workers, b->n));
+  d->costs[place].ns += ((float)atomic_load(&d->spent) / (float)area - d->costs[place].ns) / 4;
   for (u32 i = 0; i < b->n; i++) b->which[b->some[i]] = 0;
 }

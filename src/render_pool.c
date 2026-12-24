@@ -17,8 +17,8 @@
 #include <time.h>
 #include <unistd.h>
 
-/** How long the main loop waits; and how long anybody looks before it sleeps. */
-enum { SLICE = 4 * MS, LOOKS = 60 * US };
+/** How long the main loop waits; how long anybody looks before it sleeps, and the main loop, which has nothing else to do until then. */
+enum { SLICE = 4 * MS, LOOKS = 60 * US, LOOKS_LONG = 250 * US };
 /** What's for all: whether one may still come, which piece of work it is, and how many are at it. */
 #define OPEN (1ull << 63)
 #define CREW 0xffffull
@@ -60,7 +60,7 @@ static inline void relax(void) {
   __builtin_ia32_pause();
 #endif
 }
-static u64 clock_ns(void) {
+u64 pool_clock(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (u64)t.tv_sec * 1000000000 + (u64)t.tv_nsec;
@@ -69,7 +69,7 @@ static u64 clock_ns(void) {
 #define LOOK_UNTIL(so, ns)                                             \
   for (u64 until_ = 0; !(so);) {                                       \
     for (int i_ = 0; i_ < 32 && !(so); i_++) relax();                  \
-    const u64 now_ = clock_ns();                                       \
+    const u64 now_ = pool_clock();                                       \
     if (until_ == 0) until_ = now_ + (ns);                             \
     else if (now_ >= until_) break;                                    \
   }
@@ -142,6 +142,21 @@ static bool for_all(struct pool *p, u64 last) {
   const u64 c = atomic_load(&p->crew);
   return (c & OPEN) && WHICH(c) != last && (c & CREW) < atomic_load(&p->most);
 }
+/** If more are wanted than are awake, one of those who sleep is waked, who does the same: so nobody has to wake them all. */
+static void wake_one(struct pool *p) {
+  const int sleep = atomic_load(&p->sleepers), wanted = (int)least(atomic_load(&p->most), (u32)p->n - 1);
+  if (sleep == 0 || p->n - 1 - sleep >= wanted) return;
+  pthread_mutex_lock(&p->lock);
+  for (int i = 1; i < p->n; i++)
+    if (atomic_load(&p->asleep[i])) {
+      // (It counts as awake from now on.)
+      atomic_store(&p->asleep[i], false);
+      atomic_fetch_sub(&p->sleepers, 1);
+      pthread_cond_signal(&p->wake[i]);
+      break;
+    }
+  pthread_mutex_unlock(&p->lock);
+}
 static void *other(void *arg) {
   struct worker *w = arg;
   struct pool *p = w->pool;
@@ -151,10 +166,10 @@ static void *other(void *arg) {
       pthread_mutex_lock(&p->lock);
       atomic_store(&p->asleep[w->n], true);
       atomic_fetch_add(&p->sleepers, 1);
-      while (!for_all(p, last)) pthread_cond_wait(&p->wake[w->n], &p->lock);
-      atomic_fetch_sub(&p->sleepers, 1);
-      atomic_store(&p->asleep[w->n], false);
+      while (!for_all(p, last) && atomic_load(&p->asleep[w->n])) pthread_cond_wait(&p->wake[w->n], &p->lock);
+      if (atomic_exchange(&p->asleep[w->n], false)) atomic_fetch_sub(&p->sleepers, 1);
       pthread_mutex_unlock(&p->lock);
+      if (for_all(p, last)) wake_one(p);
     }
     u64 c = atomic_load(&p->crew);
     if (!(c & OPEN) || WHICH(c) == last || (c & CREW) >= atomic_load(&p->most) || !atomic_compare_exchange_strong(&p->crew, &c, c + 1)) continue;
@@ -226,14 +241,14 @@ static bool are_gone(struct pool *p) { return (atomic_load(&p->crew) & CREW) == 
 
 enum result pool_more(struct pool *p) {
   if (!atomic_load(&p->busy)) return DONE;
-  const u64 late = clock_ns() + SLICE;
+  const u64 late = pool_clock() + SLICE;
   if (atomic_load(&p->still)) {
     pthread_mutex_lock(&p->lock);
     atomic_store(&p->still, false);
     pthread_cond_broadcast(&p->go);
     pthread_mutex_unlock(&p->lock);
   }
-  LOOK_UNTIL(is_done(p), LOOKS)
+  LOOK_UNTIL(is_done(p), LOOKS_LONG)
   if (!is_done(p) && !sleep_until(p, is_done, late)) {
     atomic_fetch_add(&p->stills, 1);
     atomic_store(&p->still, true);
@@ -279,17 +294,7 @@ void pool_some(struct worker *w, work_fn *f, void *arg, u32 most) {
   p->all_arg = arg;
   atomic_store(&p->most, most - 1);
   atomic_store(&p->crew, OPEN | (WHICH(atomic_load(&p->crew)) + 1) << 16);
-  if (atomic_load(&p->sleepers) > 0) {
-    // As many as are wanted besides those who are awake.
-    int more = (int)least(most - 1, (u32)p->n - 1) - (p->n - 1 - atomic_load(&p->sleepers));
-    pthread_mutex_lock(&p->lock);
-    for (int i = 1; i < p->n && more > 0; i++)
-      if (atomic_load(&p->asleep[i])) {
-        pthread_cond_signal(&p->wake[i]);
-        more--;
-      }
-    pthread_mutex_unlock(&p->lock);
-  }
+  wake_one(p);
   f(w, arg);
   if ((atomic_fetch_and(&p->crew, ~OPEN) & CREW) == 0) return;
   // (It doesn't look at the card meanwhile, so the main loop needn't wait for it.)

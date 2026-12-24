@@ -197,6 +197,12 @@ struct draw {
   // The raster stage's: tiles that are to be drawn yet.
   i32 tiles[4];
   _Atomic u32 next;
+  /** How long all workers together were at it, in ns; and what pixels by one shader took so far, where that's kept by its address. */
+  _Atomic u64 spent;
+  struct {
+    u64 shader;
+    float ns;
+  } costs[64];
   /** The shader writes to memory: it runs also for pixels that nothing else comes of. */
   bool side_effects;
 };
