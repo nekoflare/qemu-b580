@@ -28,6 +28,20 @@ _Static_assert(sizeof(struct gpu_push) <= PUSH_MOST, "push constants don't fit")
   f(CreateQueryPool) f(DestroyQueryPool) f(CmdResetQueryPool) f(CmdWriteTimestamp) f(GetQueryPoolResults) f(DeviceWaitIdle)          \
   f(GetMemoryHostPointerPropertiesEXT)
 
+/** $GPU_TIMES: how long each dispatch takes, by its pipeline. */
+enum { MARKS_MOST = 512, NAMES_MOST = 1024 };
+struct marks {
+  VkQueryPool pool;
+  /** What each time of a submission is of: a pipeline, or NULL: copies. */
+  const void *of[FLIGHTS][MARKS_MOST];
+  u32 n[FLIGHTS];
+  struct {
+    const void *what;
+    char name[64];
+    u64 ns, times, groups;
+  } names[NAMES_MOST];
+  _Atomic u32 names_n;
+};
 struct gpu_device {
   void *library;
   PFN_vkGetInstanceProcAddr get;
@@ -50,6 +64,7 @@ struct gpu_device {
   VkCommandBuffer flights[FLIGHTS];
   VkSemaphore done;
   VkQueryPool times;
+  struct marks *marks;
   u64 number;
   bool together, began;
   const char *_Atomic lost;
@@ -381,6 +396,12 @@ static bool device(struct gpu_device *d, const char *name, char *why, size_t n) 
   good = good && d->CreateCommandPool(d->device, &pool, NULL, &d->pool) == VK_SUCCESS;
   good = good && d->CreateSemaphore(d->device, &semaphore, NULL, &d->done) == VK_SUCCESS;
   good = good && d->CreateQueryPool(d->device, &times, NULL, &d->times) == VK_SUCCESS;
+  if (good && getenv("GPU_TIMES") != NULL && (d->marks = calloc(1, sizeof *d->marks)) != NULL) {
+    const VkQueryPoolCreateInfo marks = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = MARKS_MOST * FLIGHTS};
+    good = d->CreateQueryPool(d->device, &marks, NULL, &d->marks->pool) == VK_SUCCESS;
+    d->marks->names_n = 1;
+    strcpy(d->marks->names[0].name, "copies");
+  }
   if (good) {
     const VkCommandBufferAllocateInfo flights = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = d->pool,
                                                  .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = FLIGHTS};
@@ -403,6 +424,8 @@ void gpu_device_close(struct gpu_device *d) {
     // (Of one that's lost nothing is to be waited for.)
     if (d->lost == NULL && d->DeviceWaitIdle != NULL) d->DeviceWaitIdle(d->device);
     if (d->times != VK_NULL_HANDLE) d->DestroyQueryPool(d->device, d->times, NULL);
+    if (d->marks != NULL) d->DestroyQueryPool(d->device, d->marks->pool, NULL);
+    free(d->marks);
     if (d->done != VK_NULL_HANDLE) d->DestroySemaphore(d->device, d->done, NULL);
     if (d->pool != VK_NULL_HANDLE) d->DestroyCommandPool(d->device, d->pool, NULL);
     if (d->layout != VK_NULL_HANDLE) d->DestroyPipelineLayout(d->device, d->layout, NULL);
@@ -528,6 +551,50 @@ static void between(struct gpu_device *d, VkPipelineStageFlags after, VkAccessFl
                                .dstAccessMask = seen};
   d->CmdPipelineBarrier(flight(d), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, after, 0, 1, &all, 0, NULL, 0, NULL);
 }
+static u32 name_of(struct marks *m, const void *what) {
+  u32 i = m->names_n - 1;
+  while (i > 0 && m->names[i].what != what) i--;
+  return i;
+}
+void gpu_name(struct gpu_device *d, const struct gpu_pipeline *p, const char *name) {
+  struct marks *const m = d->marks;
+  if (m == NULL || p == NULL) return;
+  const u32 i = m->names_n++;
+  if (i >= NAMES_MOST) {
+    m->names_n = NAMES_MOST;
+    return;
+  }
+  m->names[i].what = p;
+  snprintf(m->names[i].name, sizeof m->names[i].name, "%s", name);
+}
+static void mark(struct gpu_device *d, const void *what, u32 groups) {
+  struct marks *const m = d->marks;
+  const u32 f = (u32)((d->number + 1) % FLIGHTS);
+  if (m == NULL || m->n[f] == MARKS_MOST) return;
+  m->names[name_of(m, what)].groups += groups;
+  m->of[f][m->n[f]] = what;
+  d->CmdWriteTimestamp(flight(d), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m->pool, f * MARKS_MOST + m->n[f]++);
+}
+static void marked(struct gpu_device *d, u32 f, u64 from) {
+  struct marks *const m = d->marks;
+  static u64 t[MARKS_MOST];
+  if (m == NULL || m->n[f] == 0 || d->GetQueryPoolResults(d->device, m->pool, f * MARKS_MOST, m->n[f], sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
+  for (u32 i = 0; i < m->n[f]; from = t[i++]) {
+    const u32 n = name_of(m, m->of[f][i]);
+    m->names[n].times++;
+    if (t[i] > from) m->names[n].ns += (u64)((double)(t[i] - from) * d->tick);
+  }
+  m->n[f] = 0;
+}
+void gpu_times(struct gpu_device *d) {
+  struct marks *const m = d->marks;
+  for (u32 i = 0; m != NULL && i < m->names_n; i++) {
+    if (m->names[i].times != 0)
+      fprintf(stderr, "%8.2f ms %5llu times %8llu groups  %s\n", (double)m->names[i].ns / 1e6, (unsigned long long)m->names[i].times, (unsigned long long)m->names[i].groups,
+              m->names[i].name);
+    m->names[i].ns = m->names[i].times = m->names[i].groups = 0;
+  }
+}
 static void next(struct gpu_device *d) {
   if (d->together && d->began) return;
   d->began = true;
@@ -551,6 +618,11 @@ bool gpu_begin(struct gpu_device *d) {
   const u32 q = clocks(d, d->number + 1);
   d->CmdResetQueryPool(flight(d), d->times, q, 2);
   d->CmdWriteTimestamp(flight(d), VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d->times, q);
+  if (d->marks != NULL) {
+    const u32 f = (u32)((d->number + 1) % FLIGHTS);
+    d->CmdResetQueryPool(flight(d), d->marks->pool, f * MARKS_MOST, MARKS_MOST);
+    d->marks->n[f] = 0;
+  }
   return true;
 }
 void gpu_together(struct gpu_device *d) {
@@ -562,12 +634,14 @@ void gpu_copy(struct gpu_device *d, const struct gpu_buffer *from, u64 from_at, 
   next(d);
   const VkBufferCopy part = {from_at, to_at, size};
   d->CmdCopyBuffer(flight(d), from->buffer, to->buffer, 1, &part);
+  mark(d, NULL, 0);
 }
 void gpu_dispatch(struct gpu_device *d, const struct gpu_pipeline *p, const void *push, u32 bytes, u32 groups) {
   next(d);
   d->CmdBindPipeline(flight(d), VK_PIPELINE_BIND_POINT_COMPUTE, (VkPipeline)p);
   d->CmdPushConstants(flight(d), d->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, bytes, push);
   d->CmdDispatch(flight(d), groups, 1, 1);
+  mark(d, p, groups);
 }
 u64 gpu_submit(struct gpu_device *d) {
   const VkCommandBuffer b = flight(d);
@@ -593,6 +667,7 @@ bool gpu_wait(struct gpu_device *d, u64 number, u64 *ns) {
     if (d->number < number + FLIGHTS &&
         d->GetQueryPoolResults(d->device, d->times, clocks(d, number), 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && t[1] > t[0])
       *ns = (u64)((double)(t[1] - t[0]) * d->tick);
+    marked(d, (u32)(number % FLIGHTS), t[0]);
   }
   return true;
 }
@@ -620,4 +695,6 @@ void gpu_in_turn(struct gpu_device *d) {}
 void gpu_dispatch(struct gpu_device *d, const struct gpu_pipeline *p, const void *push, u32 bytes, u32 groups) {}
 u64 gpu_submit(struct gpu_device *d) { return 0; }
 bool gpu_wait(struct gpu_device *d, u64 number, u64 *ns) { return false; }
+void gpu_name(struct gpu_device *d, const struct gpu_pipeline *p, const char *name) {}
+void gpu_times(struct gpu_device *d) {}
 #endif

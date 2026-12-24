@@ -4,6 +4,7 @@
 // looked up by the shader. So there are few, and each is some hundred
 // milliseconds of the driver's compiler, once.
 #include "gpu_sampler.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -40,7 +41,11 @@ static struct gpu_pipeline *pipeline_of(struct gpu_samplers *a, const u32 what[5
     if (memcmp(a->kind[n].what, what, sizeof a->kind[n].what) == 0) return a->kind[n].pipeline;
   if (a->n == KINDS_MOST) return NULL;
   memcpy(a->kind[a->n].what, what, sizeof a->kind[a->n].what);
-  return a->kind[a->n++].pipeline = gpu_pipeline_new(a->d, WORDS, COUNT(WORDS), 0, what, 5);
+  struct gpu_pipeline *const p = a->kind[a->n++].pipeline = gpu_pipeline_new(a->d, WORDS, COUNT(WORDS), 0, what, 5);
+  char name[64];
+  snprintf(name, sizeof name, "sampler: type %u, mode %u, %u lanes", what[1], what[2], what[0]);
+  gpu_name(a->d, p, name);
+  return p;
 }
 
 /** Which of the registers that are there is that one; NONE: it isn't. */

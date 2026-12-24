@@ -43,12 +43,21 @@ static struct gpu_pipeline *module_of(struct gpu *g, struct gpu_program *p, u32 
   a.from = from;
   *m = (struct gpu_made){0};
   struct gpu_pipeline *made = NULL;
+  const u64 begins = pool_clock();
+  u64 told = 0;
   if (gpu_translate(&a, m)) {
+    told = pool_clock();
+    if (getenv("GPU_SAYS") != NULL) fprintf(stderr, "  %u bytes from %x: translated in %.1f ms\n", p->ask.bytes, from, (double)(told - begins) / 1e6);
     if ((made = gpu_pipeline_new(g->d, m->words, m->count, m->subgroup, NULL, 0)) == NULL)
       snprintf(m->why, sizeof m->why, "the host's driver doesn't take what was made of it");
   }
   free(m->words);
   m->words = NULL;
+  char name[64];
+  snprintf(name, sizeof name, "%u bytes from %x: %u words", p->ask.bytes, from, m->count);
+  gpu_name(g->d, made, name);
+  if (getenv("GPU_SAYS") != NULL && made != NULL)
+    fprintf(stderr, "  %s, in %.1f ms, and the driver took %.1f\n", name, (double)(told - begins) / 1e6, (double)(pool_clock() - told) / 1e6);
   return made;
 }
 /** Where it's likely that threads come back, and what's wanted of them there. */
@@ -320,6 +329,7 @@ void gpu_summary(struct card *c) {
   fprintf(stderr, "the %s was at %llu dispatches for %.1f ms: %llu threads of shaders ended there, %llu the CPU ended, %llu it did all of; %.1f MiB were copied to it\n",
           gpu_device_name(g->d), (unsigned long long)g->dispatches, (double)g->ns / 1e6, (unsigned long long)g->ended,
           (unsigned long long)g->stopped, (unsigned long long)g->lost, (double)gpu_table_copied(g->table) / (double)MIB);
+  gpu_times(g->d);
   if (g->shading != 0)
     fprintf(stderr, "pixels' threads were gathered in %.1f ms, shaded in %.1f, finished in %.1f\n", (double)g->gathering / 1e6, (double)g->shading / 1e6,
             (double)g->finishing / 1e6);
