@@ -25,9 +25,9 @@ struct board {
   u32 read[PIPES][BYTES];
   struct {
     /** What it will write, and what it reads: from, to. */
-    u32 to[2], from[2][2];
+    u32 to[2], from[3][2];
   } tokens[TOKENS];
-  char words[96];
+  char words[160];
 };
 /** So many instructions of a pipe back one is surely done, though nobody waited: brw goes by it (jay by 11, 11, 15 and 18, as IGC). */
 static const u8 SURE[PIPES] = {0, 10, 10, 14, 10};
@@ -92,7 +92,7 @@ static bool written_early(struct board *b, u32 at, u32 pipe) {
       snprintf(b->words, sizeof b->words, "what it writes has to wait for what writes there too ({$%u.dst}): that may come after it", k);
       return true;
     }
-    if (within(b->tokens[k].from[0], at) || within(b->tokens[k].from[1], at)) {
+    if (within(b->tokens[k].from[0], at) || within(b->tokens[k].from[1], at) || within(b->tokens[k].from[2], at)) {
       snprintf(b->words, sizeof b->words, "what it writes has to wait until what was there has been read ({$%u.src}): that may get the new", k);
       return true;
     }
@@ -129,6 +129,33 @@ static void waited(struct board *b, const struct inst *i) {
     if (i->function == S_ALLWR) memset(&b->tokens[k], 0, sizeof b->tokens[0]);
     else memset(b->tokens[k].from, 0, sizeof b->tokens[0].from);
   }
+}
+
+/** The systolic array's: waited for by a token, as messages are. */
+static const char *systolic(struct board *b, const struct inst *i) {
+  const u32 row = 16 * type_size(i->dst.type);
+  const u32 begins[4] = {i->src[1].nr * GRF_BYTES, i->src[2].nr * GRF_BYTES + i->src[2].sub, i->src[0].nr * GRF_BYTES + i->src[0].sub,
+                         i->dst.nr * GRF_BYTES + i->dst.sub};
+  const u32 bytes[4] = {i->depth * GRF_BYTES, i->repeat * i->depth * 4u, i->src[0].file == GRF ? i->repeat * 16 * type_size(i->src[0].type) : 0,
+                        i->repeat * row};
+  static const u8 WHICH[3] = {1, 2, 0};
+  bool early = false;
+  for (u32 k = 0; k < 4; k++)
+    for (u32 at = begins[k]; at < begins[k] + bytes[k] && at < ARF0 && !early; at += 2)
+      early = k < 3 ? read_early(b, at, NO_PIPE, "source %u", WHICH[k]) : written_early(b, at, NO_PIPE);
+  for (u32 at = begins[3]; at < begins[3] + bytes[3] && at < ARF0; at++) b->writer[at] = NO_PIPE;
+  if (i->wait.mode == T_SET && i->wait.token < TOKENS) {
+    b->tokens[i->wait.token].to[0] = begins[3];
+    b->tokens[i->wait.token].to[1] = begins[3] + bytes[3];
+    for (u32 k = 0; k < 3; k++) {
+      b->tokens[i->wait.token].from[k][0] = begins[k];
+      b->tokens[i->wait.token].from[k][1] = begins[k] + bytes[k];
+    }
+  } else if (!early) {
+    snprintf(b->words, sizeof b->words, "dpas needs a token ($0 to $15), so that what comes of it can be waited for");
+    early = true;
+  }
+  return early ? b->words : NULL;
 }
 
 const char *eu_board_step(struct board *b, const struct thread *t, const struct inst *i, u32 mask, const struct sent *m) {
@@ -169,6 +196,7 @@ const char *eu_board_step(struct board *b, const struct thread *t, const struct 
     }
     return early ? b->words : NULL;
   }
+  if (i->form == FORM_DPAS) return systolic(b, i);
   if (i->form == FORM_BRANCH) {
     const u32 now = ++b->begun[pipe];
     if (i->predicate != P_NONE)
@@ -212,15 +240,6 @@ const char *eu_board_step(struct board *b, const struct thread *t, const struct 
         b->writer[at] = (u8)pipe;
         b->wrote[at] = now;
       }
-  } else if (i->form == FORM_DPAS && i->wait.mode == T_SET && i->wait.token < TOKENS) {
-    // The systolic array is waited for by a token.
-    const u32 size = i->repeat * GRF_BYTES * type_size(i->dst.type) / 4;
-    b->tokens[i->wait.token].to[0] = i->dst.nr * GRF_BYTES + i->dst.sub;
-    b->tokens[i->wait.token].to[1] = i->dst.nr * GRF_BYTES + i->dst.sub + size;
-    b->tokens[i->wait.token].from[0][0] = i->src[1].nr * GRF_BYTES;
-    b->tokens[i->wait.token].from[0][1] = (i->src[1].nr + i->depth) * GRF_BYTES;
-    b->tokens[i->wait.token].from[1][0] = i->src[2].nr * GRF_BYTES + i->src[2].sub;
-    b->tokens[i->wait.token].from[1][1] = i->src[2].nr * GRF_BYTES + i->src[2].sub + i->repeat * i->depth * 4;
   }
   return early ? b->words : NULL;
 }

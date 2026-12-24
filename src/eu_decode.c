@@ -211,7 +211,7 @@ static void place(struct operand *o, u64 fourteen, u64 more, bool indirect) {
   }
   o->file = GRF;
   o->indirect = true;
-  o->add = (int16_t)((i32)((fourteen & 0x3ff) << 1 | more) << 21 >> 21);
+  o->add = (int16_t)((i32)(((u32)(fourteen & 0x3ff) << 1 | (u32)more) << 21) >> 21);
   o->sub = (u8)(fourteen >> 10);
 }
 static struct wait waits(u32 x, u32 op) {
@@ -290,6 +290,7 @@ const char *eu_decode(const u32 *words, struct inst *i) {
       i->function = i->cond;
       i->cond = C_NONE;
     }
+    if (i->cond == 7 || i->cond > C_U) return "there's no such condition";
     if (i->form == FORM_ONE) break;
     s[1].type = real_type(bits(w, 91, 88), imm1);
     if (imm1) {
@@ -348,6 +349,7 @@ const char *eu_decode(const u32 *words, struct inst *i) {
       break;
     }
     i->cond = (u8)bits(w, 95, 92);
+    if (i->cond == 7 || i->cond > C_U) return "there's no such condition";
     s[0].abs = bits(w, 44, 44);
     s[0].negate = bits(w, 45, 45);
     s[1].abs = bits(w, 86, 86);

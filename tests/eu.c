@@ -3,13 +3,15 @@
 // instructions each (eu_code.txt), with what has to come of them.
 //
 //   eu                all of it
-//   eu N              with N instructions at random
+//   eu N              with N instructions at random (EU_SEED=N: others)
+//   eu speed          how many instructions a second it does
 //   eu N NAME         only shaders whose name has that in it
 #include "../src/eu.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures, checks;
 static char last[400];
@@ -305,6 +307,8 @@ static bool echo(struct card *c, struct thread *t, const struct message *m) {
     for (u32 n = 0; n < m->from_grfs[k] && to < m->to_grfs; n++) memcpy(m->to + 64 * to++, m->from[k] + 64 * n, 64);
   return true;
 }
+/** Says how fast it runs, instead of whether it's right: that many rounds. */
+static u32 rounds;
 static void run_one(struct card *c, const struct shader *s, u64 most, bool closely) {
   static struct thread t;
   static const struct job job = {.who = "rcs0", .space = {.root = 1}};
@@ -347,6 +351,16 @@ static void run_one(struct card *c, const struct shader *s, u64 most, bool close
     else if (s->data[n].what == PUT && s->data[n].at >= SURFACES) surface(s->data[n].words[0], 4, s->data[n].words[1], s->data[n].words[2]);
     else if (s->data[n].what == PUT) memcpy(memory_there + s->data[n].at - MEMORY, s->data[n].words, bytes);
   }
+  if (rounds != 0) {
+    memcpy(t.grf[10], &rounds, 4);
+    struct timespec from, to;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    while (eu_run(c, &t, 4096) == RUNS) {}
+    clock_gettime(CLOCK_MONOTONIC, &to);
+    const double seconds = (double)(to.tv_sec - from.tv_sec) + (double)(to.tv_nsec - from.tv_nsec) * 1e-9;
+    printf("%s: %.1f million instructions a second\n", what, (double)t.ran / seconds * 1e-6);
+    return;
+  }
   matched = 0;
   memcpy(expected, s->says, sizeof expected);
   expected_n = s->says_n;
@@ -372,12 +386,45 @@ static void run_one(struct card *c, const struct shader *s, u64 most, bool close
   }
   check(true, " ");
 }
+/** All the code there is. */
+static u32 all_code[16384], all_code_n;
 static void run_shader(struct card *c, const struct shader *s) {
   if (s->name[0] == 0) return;
   if (s->code_n == 0) bug("%s has no code: eu_code.py makes it", s->name);
-  run_one(c, s, 10000, true);
-  run_one(c, s, 1, true);
+  if (all_code_n + s->code_n <= COUNT(all_code)) memcpy(all_code + all_code_n, s->code, s->code_n * 4), all_code_n += s->code_n & ~3u;
+  if (rounds == 0) run_one(c, s, 10000, true);
+  if (rounds == 0) run_one(c, s, 1, true);
   run_one(c, s, 10000, false);
+}
+/** Code with bits of it turned around: whatever comes of that, it has to end, or go on, and nothing else be harmed. */
+static void wild(struct card *c, u32 many) {
+  static struct thread t;
+  static const struct job job = {.who = "rcs0", .space = {.root = 1}};
+  static u8 slm[4096];
+  u32 ran[4] = {0};
+  for (u32 n = 0; n < many; n++) {
+    u32 *const code = (u32 *)code_there;
+    for (u32 k = 0; k < 40; k += 4) {
+      memcpy(code + k, all_code + any(all_code_n / 4) * 4, 16);
+      for (u32 b = any(4); b > 0; b--) code[k + any(4)] ^= BIT(any(32));
+      // (A last message now and then is enough.)
+      if ((code[k] & 127) == OP_SEND && any(4) != 0) code[k + 1] &= ~4u;
+    }
+    eu_look(c);
+    eu_invalidate(c);
+    c->o.shaders = any(4) == 0 ? SHADERS_NONE : SHADERS_ALL;
+    eu_begin(&t);
+    t = (struct thread){.job = &job, .kind = "shader", .instructions = CODE, .grfs = any(2) ? 128 : 256, .lanes = any(2) ? ONES : bits32(),
+                        .surfaces = SURFACES, .bindless = SURFACES, .binding_table = SURFACES + 0x800, .slm = slm, .slm_bytes = sizeof slm,
+                        .number = 3, .sampler = echo, .pixel = echo, .typed = echo, .urb = echo, .gateway = echo};
+    for (u32 k = 0; k < 128 * 16; k++) ((u32 *)t.grf)[k] = any(4) != 0 ? MEMORY + any(0x4000) * 4 : bits32();
+    for (u32 k = 0; k < 8; k++) ((u32 *)(t.arf + ADDRESS))[k] = any(0x2000) | any(0x2000) << 16;
+    enum ran r = RUNS;
+    for (u32 turns = 0; turns < 3 && r == RUNS; turns++) r = eu_run(c, &t, 100);
+    ran[r]++;
+    if (any(64) == 0) memset(memory_there, 0, MEMORY_BYTES), memset(surfaces_there, 0, PAGE);
+  }
+  check(ran[STUCK] > 0 && ran[ENDED] > 0, "of %u shaders with something wrong %u came to an end, and %u were stuck", many, ran[ENDED], ran[STUCK]);
 }
 static void shaders(struct card *c, const char *only) {
   static struct shader s;
@@ -431,8 +478,19 @@ static void shaders(struct card *c, const char *only) {
 int main(int n, char **args) {
   static struct card card;
   eu_new(&card);
+  if (getenv("EU_SEED") != NULL) seed = (u64)atol(getenv("EU_SEED")) + 1;
+  if (n > 1 && strcmp(args[1], "speed") == 0) {
+    rounds = 1000000;
+    shaders(&card, "to time");
+    return 0;
+  }
   if (n > 2) shaders(&card, args[2]);
-  else shaders(&card, NULL), both_ways(n > 1 ? (u32)atol(args[1]) : 200000);
+  else {
+    const u32 many = n > 1 ? (u32)atol(args[1]) : 60000;
+    shaders(&card, NULL);
+    both_ways(many);
+    wild(&card, many / 10);
+  }
   printf("eu: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

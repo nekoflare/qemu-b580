@@ -73,7 +73,7 @@ i32 eu_place(const struct operand *o, u32 grfs, i32 *end) {
 }
 i32 eu_lane(const struct thread *t, const struct inst *i, const struct operand *o, bool source, u32 lane) {
   const i32 size = (i32)type_size(o->type);
-  const u32 row = source ? lane / o->width : 0, column = source ? lane % o->width : lane;
+  const u32 width = o->width == 0 ? 1 : o->width, row = source ? lane / width : 0, column = source ? lane % width : lane;
   i32 end, at;
   if (o->indirect) {
     const u32 which = (o->sub + (source && (o->vstride == VXH || i->op == OP_MOVI) ? row : 0)) & 15;
@@ -413,14 +413,14 @@ static struct number compute(struct thread *t, const struct inst *i, const struc
       const u64 raw = raw_bits(t->arf + accumulator(i, lane, halves ? 2 : 4), halves ? 2 : 4);
       return of_single(fmaf(single(a), single(b), halves ? from_half((u32)raw) : from_bits((u32)raw)));
     }
-    return of_integer(accumulated(t, accumulator(i, lane, 4), i->src[0].type) + (i64)a->i * (i64)b->i);
+    return of_integer(accumulated(t, accumulator(i, lane, 4), i->src[0].type) + (i64)times(a->i, b->i));
   }
   case OP_MACH:
   case OP_MACL: {
     // After a mul by the lower half of the second factor: the upper one's product comes to that.
     const u32 at = accumulator(i, lane, 4);
     const wide upper = type_signed(i->src[1].type) ? (wide)((i32)b->i >> 16) : (wide)((u32)b->i >> 16);
-    const u64 all = (u64)(accumulated(t, at, i->src[0].type) + (wide)((unsigned __int128)(a->i * upper) << 16));
+    const u64 all = (u64)(accumulated(t, at, i->src[0].type) + (wide)((unsigned __int128)times(a->i, upper) << 16));
     const u32 low = (u32)all, high = (u32)(all >> 32);
     memcpy(t->arf + at, &low, 4);
     memcpy(t->arf + ACC_HIGH + (at - ACC) % 128, &high, 4);
@@ -511,7 +511,7 @@ void eu_slow(struct thread *t, const struct step *s, u32 mask) {
   }
   if ((conditional || through) && shift < 32) {
     if (through) holding = mask;
-    flags = (flags & ~(mask << shift)) | ((holding & mask) << shift);
+    if (shift < 32) flags = (flags & ~(mask << shift)) | ((holding & mask) << shift);
     memcpy(t->arf + flag_at, &flags, 4);
   }
 }

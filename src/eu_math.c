@@ -141,7 +141,7 @@ void eu_dpas(struct thread *t, const struct inst *i) {
   // How many products there are in a lane, for each depth: 2 of 16 bits, 4 of 8 (or 8 of 4 and less).
   const u32 most = less1 < less2 ? less1 : less2;
   const u32 each = floating ? 2 : 4u << most;
-  static u8 one[8 * GRF_BYTES], two[8 * GRF_BYTES], was[8 * GRF_BYTES];
+  u8 one[8 * GRF_BYTES], two[8 * GRF_BYTES], was[8 * GRF_BYTES];
   const u8 *const all = registers(t);
   const u32 end = GRFS * GRF_BYTES;
   const u32 at0 = i->src[0].nr * GRF_BYTES + i->src[0].sub, at1 = i->src[1].nr * GRF_BYTES,

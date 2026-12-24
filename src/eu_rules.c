@@ -320,6 +320,13 @@ static const char *own(const struct inst *i, u32 grfs) {
     }
     if (i->dst.sub % (16 * type_size(d)) != 0 || (s[0].file == GRF && s[0].sub % (16 * type_size(a)) != 0))
       return "dpas's rows have to begin where a row can";
+    // Its rows are done one after the other (brw_reg_allocate.cpp says so).
+    const u32 to = i->dst.nr * 64u + i->dst.sub, end = to + i->repeat * 16u * type_size(d);
+    const u32 of[3] = {s[0].nr * 64u + s[0].sub, s[1].nr * 64u, s[2].nr * 64u + s[2].sub};
+    const u32 many[3] = {i->repeat * 16u * type_size(a), 8 * 64, i->repeat * 32u};
+    for (u32 k = s[0].file == GRF ? 0 : 1; k < 3 && i->repeat > 1; k++)
+      if (of[k] < end && to < of[k] + many[k] && !(k == 0 && of[0] == to && many[0] == end - to))
+        return "dpas writes a row where it still has to read what's for those after it";
     if (i->dst.nr + i->repeat * 16 * type_size(d) / 64 > grfs || s[2].nr + i->repeat / 2 > grfs || s[1].nr + 8u > grfs) return "dpas reads or writes beyond the last register";
     break;
   }
@@ -346,6 +353,8 @@ const char *eu_refuses(const struct inst *i, u32 grfs) {
   if (i->form == FORM_NOP || i->op == OP_SYNC) return NULL;
   if (i->first % i->lanes != 0 && i->first != 0) return "its first lane isn't a multiple of how many it has";
   if (i->first + i->lanes > LANES) return "it has lanes beyond the 32nd";
+  const bool flags = i->predicate != P_NONE || (i->cond != C_NONE && i->op != OP_SEL && i->op != OP_CSEL);
+  if (flags && (i->flag & 1) * 16u + i->first + i->lanes > 32) return "its lanes have no flags there: a flag register has 32";
   if (i->form == FORM_SEND) return sends(i, grfs);
   if (i->form == FORM_BRANCH) return NULL;
   const char *why;

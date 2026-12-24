@@ -485,16 +485,10 @@ static inline const void *source(const u8 *r, const struct input *in, void *room
   if (in->change != NULL) in->change(room, rows);
   return room;
 }
-/** What kernels are told besides: sel's predicate, or what's the same each time. */
-static inline u32 told(const struct thread *t, const struct inst *i) {
+/** What kernels are told besides, if it's the same each time. */
+static u32 told(const struct inst *i) {
   switch (i->op) {
-  case OP_SEL: {
-    if (i->cond != C_NONE) return 0;
-    u32 flags;
-    memcpy(&flags, t->arf + FLAGS + (i->flag >> 1) * 4, 4);
-    flags = flags >> ((i->flag & 1) * 16) >> i->first;
-    return i->inverse ? ~flags : flags;
-  }
+  case OP_SEL: return 0;
   case OP_CSEL: return i->cond;
   case OP_BFN:
   case OP_MATH: return i->function;
@@ -502,27 +496,64 @@ static inline u32 told(const struct thread *t, const struct inst *i) {
   }
   return i->op;
 }
+/** And of sel its predicate. */
+static inline u32 picked(const struct thread *t, const struct step *s) {
+  if (!s->picks) return s->pick;
+  u32 flags;
+  memcpy(&flags, t->arf + FLAGS + (s->i.flag >> 1) * 4, 4);
+  flags = flags >> ((s->i.flag & 1) * 16) >> s->i.first;
+  return s->i.inverse ? ~flags : flags;
+}
 static void run_any(struct thread *t, const struct step *s, u32 mask) {
   u8 *const r = registers(t);
   _Alignas(64) u8 room[3][256];
   _Alignas(64) u8 out[256];
   const void *from[3];
   for (u32 k = 0; k < s->i.sources; k++) from[k] = source(r, &s->src[k], room[k], s->rows);
-  const u32 pick = told(t, &s->i);
+  const u32 pick = picked(t, s);
   if (s->direct && mask == s->all) {
     s->kernel(r + s->to, from, s->rows, pick);
     return;
   }
   s->kernel(out, from, s->rows, pick);
   if (s->limit != NULL) s->limit(out, s->rows);
-  if (s->condition != NULL) {
-    const u32 holds = s->condition(out, s->rows) & mask, shift = (s->i.flag & 1) * 16 + s->i.first;
+  const u32 shift = (s->i.flag & 1) * 16 + s->i.first;
+  if (s->condition != NULL && shift < 32) {
+    const u32 holds = s->condition(out, s->rows) & mask;
     u32 flags;
     memcpy(&flags, t->arf + FLAGS + (s->i.flag >> 1) * 4, 4);
     flags = (flags & ~(mask << shift)) | holds << shift;
     memcpy(t->arf + FLAGS + (s->i.flag >> 1) * 4, &flags, 4);
   }
   s->store(r, s, out, mask);
+}
+
+/** A source that's a number for all lanes needs no call for that. */
+static inline const void *near(const u8 *r, const struct input *in, void *room, u32 rows) {
+  if (in->all != NULL) return in->all;
+  if (in->load == NULL) return r + in->at;
+  if (!in->one) return source(r, in, room, rows);
+  u32 v;
+  memcpy(&v, r + in->at, 4);
+  const uints all = (uints){0} + v;
+  ((uints *)room)[0] = all;
+  if (rows > 1) ((uints *)room)[1] = all;
+  return room;
+}
+/** What most of them are: for all lanes, of a register or two, one lane after the other, with nothing to be done to it any more. */
+static void run_plain(struct thread *t, const struct step *s, u32 mask) {
+  if (mask != s->all) {
+    run_any(t, s, mask);
+    return;
+  }
+  u8 *const r = registers(t);
+  _Alignas(64) u8 room[3][128];
+  const void *from[3];
+  const u32 rows = s->rows, sources = s->i.sources;
+  from[0] = near(r, &s->src[0], room[0], rows);
+  if (sources > 1) from[1] = near(r, &s->src[1], room[1], rows);
+  if (sources > 2) from[2] = near(r, &s->src[2], room[2], rows);
+  s->kernel(r + s->to, from, rows, picked(t, s));
 }
 
 // ------------------------------------------------------------- choosing them
@@ -629,7 +660,7 @@ static bool prepare_source(struct step *s, u32 k, enum sort sort, u32 grfs) {
   } else in->change = !abs ? o->negate ? minus_whole : NULL : o->negate ? minus_abs_whole : abs_whole;
   u16 at[32];
   bool even;
-  if (!places(o, s->i.lanes, grfs, at, &even)) return false;
+  if (!places(o, s->i.lanes, grfs, at, &even) || at[0] % type_size(o->type) != 0) return false;
   const struct loads l = loads_of(sort, o->type);
   if (l.one == NULL) return false;
   in->at = at[0];
@@ -640,7 +671,10 @@ static bool prepare_source(struct step *s, u32 k, enum sort sort, u32 grfs) {
     memcpy(all, at, sizeof at);
     in->where = all;
     in->load = l.any;
-  } else if (in->stride == 0) in->load = l.one;
+  } else if (in->stride == 0) {
+    in->load = l.one;
+    in->one = size == 4 && sort != LONG && in->change == NULL;
+  }
   else if (in->stride == size && size == 4 && sort != LONG) in->load = in->change == NULL ? NULL : next_32;
   else if (in->stride == 2 && o->type == HF) in->load = next_hf;
   else if (in->stride == 2 && o->type == UW && sort == WHOLE) in->load = next_uw;
@@ -754,6 +788,7 @@ bool THIS_FAST(struct step *s, u32 grfs) {
   const u32 op = i->op, type = i->dst.type;
   if (i->form != FORM_ONE && i->form != FORM_TWO && i->form != FORM_THREE) return false;
   if (op == OP_SYNC || op == OP_MOVI || op == OP_SMOV || op == OP_MADM || op == OP_CMPN) return false;
+  if ((op == OP_CSEL || op == OP_CMP) && i->cond == C_NONE) return false;
   if (i->dst.indirect || type == DF || type == BAD_TYPE) return false;
   // (Of two of math's sources the second is nothing for these.)
   const u32 sources = op == OP_MATH ? 1 : i->sources;
@@ -835,7 +870,7 @@ bool THIS_FAST(struct step *s, u32 grfs) {
   } else {
     i32 end;
     const i32 at = eu_place(&i->dst, grfs, &end);
-    if (at < 0 || at + (i->lanes - 1) * s->to_stride + (i32)size > end) return false;
+    if (at < 0 || at + (i->lanes - 1) * s->to_stride + (i32)size > end || at % (i32)size != 0) return false;
     s->to = (u16)at;
     const bool next = s->to_stride == 4 && size == 4;
     if (type == HF || type == BF) s->store = store_narrow;
@@ -845,6 +880,8 @@ bool THIS_FAST(struct step *s, u32 grfs) {
     s->direct = next && (i->lanes == 16 || i->lanes == 32) && type != HF && type != BF && sort != LONG && s->limit == NULL &&
                 s->condition == NULL && !overlap(s);
   }
-  s->run = run_any;
+  s->picks = op == OP_SEL && i->cond == C_NONE;
+  s->pick = told(i);
+  s->run = s->direct ? run_plain : run_any;
   return true;
 }

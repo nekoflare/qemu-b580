@@ -157,6 +157,27 @@ static struct code_page *page_at(struct card *c, struct thread *t, u64 at) {
   return p;
 }
 
+/** 32 lanes are done as two instructions of sixteen (brw_reg_allocate.cpp, jay_lower_spill.c): whether the second reads what the first wrote. */
+static bool clobbers(const struct thread *t, const struct inst *i) {
+  if (i->lanes != 32 || i->dst.indirect) return false;
+  u16 to[256], from[256];
+  const u32 many = eu_bytes(t, i, &i->dst, false, 0xffff, to);
+  u8 written[ARF0 / 8 + ARF_BYTES / 8] = {0};
+  for (u32 n = 0; n < many; n++) written[to[n] / 8] |= (u8)BIT(to[n] % 8);
+  for (u32 k = 0; k < i->sources && many != 0; k++) {
+    if (i->src[k].file == IMM || i->src[k].indirect) continue;
+    const u32 read = eu_bytes(t, i, &i->src[k], true, 0xffff0000, from);
+    for (u32 n = 0; n < read; n++)
+      if (written[from[n] / 8] >> (from[n] % 8) & 1) return true;
+  }
+  return false;
+}
+
+static void in_halves(struct thread *t, const struct step *s, u32 mask) {
+  if ((mask & 0xffff) != 0) s->half(t, s, mask & 0xffff);
+  if (mask >> 16 != 0) s->half(t, s, mask & 0xffff0000);
+}
+
 /** Reads one that nobody read yet. */
 static struct step *make_step(struct card *c, struct thread *t, struct code_page *p, u32 slot) {
   u32 words[4] = {0};
@@ -187,6 +208,8 @@ static struct step *make_step(struct card *c, struct thread *t, struct code_page
     i->dst.sub = i->src[0].sub = i->src[1].sub = i->src[2].sub = 0;
   const char *const refused = eu_refuses(i, t->grfs);
   if (refused != NULL) eu_say(c, t, s, WRONG, "%s", refused);
+  // (What's below counts on that.)
+  if (i->first + i->lanes > LANES) i->first = 0;
   const char *const wonder = eu_wonders(i);
   if (wonder != NULL) eu_say(c, t, s, UNKNOWN, "%s", wonder);
 
@@ -197,7 +220,14 @@ static struct step *make_step(struct card *c, struct thread *t, struct code_page
   }
   if (!s->special && i->dst.file == ARF && !i->dst.indirect) s->special = i->dst.nr >> 4 > A_FLAG;
   if (i->form == FORM_ONE || i->form == FORM_TWO || i->form == FORM_THREE)
-    if (i->op != OP_SYNC && !eu_fast(s, t->grfs)) s->run = eu_slow;
+    if (i->op != OP_SYNC) {
+      if (!eu_fast(s, t->grfs)) s->run = eu_slow;
+      if (clobbers(t, i)) {
+        eu_say(c, t, s, WRONG, "32 lanes are done sixteen at a time, and the first of them write over what the others read");
+        s->half = s->run;
+        s->run = in_halves;
+      }
+    }
   p->steps[slot] = s;
   return s;
 }
@@ -372,18 +402,20 @@ static bool flow(struct run *r, struct step *s, u32 mask) {
     uip = ip + v[1];
   }
   u32 to = next;
-  bool jumps = false;
   switch (i->op) {
   case OP_JMPI:
     // (All go, or none. Until Gfx12 it was from what's next on, now from itself: as Intel's assembler, iga64, has it for either.)
     if (mask & 1) {
       to = jip;
-      jumps = true;
+      if (r->close) eu_board_jumped(mine->board);
+    }
+    if (r->waiting == 0) {
+      t->ip = to;
+      return true;
     }
     for (u32 m = r->active; m != 0; m &= m - 1) t->at[__builtin_ctz(m)] = to;
     t->ip = to;
     sort_lanes(r);
-    if (jumps && r->close) eu_board_jumped(mine->board);
     return true;
   case OP_CALL:
   case OP_CALLA: {
@@ -429,6 +461,27 @@ static bool flow(struct run *r, struct step *s, u32 mask) {
 
   bool loops = false, some = false;
   bool ends = false;
+  // Most often all go the same way, and nobody waits anywhere: then only that is to be known (at[] is of lanes that wait).
+  if (r->waiting == 0 && (taken == 0 || taken == r->active) && r->active != 0) {
+    const bool yes = taken != 0;
+    switch (i->op) {
+    case OP_IF: to = yes ? next : jip; break;
+    case OP_ELSE: to = uip; break;
+    case OP_WHILE: to = yes ? jip : next; break;
+    case OP_CONT:
+    case OP_HALT:
+    case OP_GOTO:
+    case OP_BRC: to = yes ? uip : next; break;
+    case OP_BRD: to = yes ? jip : next; break;
+    case OP_BREAK:
+      if (yes) goto apart;
+      break;
+    }
+    if (to != next && r->close) eu_board_jumped(mine->board);
+    t->ip = to;
+    return true;
+  }
+apart:
   if (i->op == OP_BREAK && taken != 0) {
     // It's the loop's end that breaks go to, and they take no part in it: they go on after it.
     struct step *const end = step_at(r->c, t, uip);
@@ -662,6 +715,54 @@ static enum ran special(struct run *r, struct step *s, u32 mask) {
   return RUNS;
 }
 
+/** The one the thread goes on with after s, which lies right before it. NULL: there's none. */
+static struct step *after(struct run *r, struct step *s) {
+  if (s->next != NULL) return s->next;
+  // (Of another page it's asked each time whether that's as it was.)
+  const u64 at = r->t->instructions + r->t->ip, thrown = mine->thrown;
+  const u32 bytes = s->i.bytes;
+  struct step *const next = step_at(r->c, r->t, r->t->ip);
+  if (mine->thrown != thrown) r->before = NULL;
+  else if (next != NULL && at / PAGE == (at - bytes) / PAGE) s->next = next;
+  return next;
+}
+/** And after a jump. */
+static struct step *there(struct run *r, struct step *s, u32 from) {
+  const u32 ip = r->t->ip;
+  if (s->far != NULL && s->far_ip == ip - from) return s->far;
+  const u64 thrown = mine->thrown, base = r->t->instructions;
+  struct step *const next = step_at(r->c, r->t, ip);
+  if (mine->thrown == thrown && next != NULL && (base + ip) / PAGE == (base + from) / PAGE) {
+    s->far = next;
+    s->far_ip = ip - from;
+  }
+  return next;
+}
+
+/** Arithmetic, as far as there's nothing else to it: where most of the time goes. Whatever's next, or NULL: there's nothing. */
+static struct step *hurry(struct run *r, struct step *s, u64 end) {
+  struct thread *const t = r->t;
+  const u32 active = r->active, wake = r->wake;
+  u64 left = end - t->ran;
+  u32 ip = t->ip;
+  while (!s->special && ip != wake && left != 0) {
+    const struct inst *const i = &s->i;
+    u32 mask = i->no_mask ? s->all : active >> i->first & s->all;
+    if (i->predicate != P_NONE && i->op != OP_SEL) mask &= predicated(t, s);
+    if (mask != 0) s->run(t, s, mask);
+    ip += i->bytes;
+    left--;
+    if (s->next == NULL) {
+      t->ip = ip;
+      s = after(r, s);
+      if (s == NULL) break;
+    } else s = s->next;
+  }
+  t->ip = ip;
+  t->ran = end - left;
+  return s;
+}
+
 enum ran eu_run(struct card *c, struct thread *t, u64 most) {
   if (t->ended) return ENDED;
   if (t->job == NULL) bug("a thread without a job");
@@ -689,15 +790,11 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most) {
   enum ran ran = RUNS;
   const u64 end = t->ran + most;
 
-  while (t->ran < end) {
-    if (s == NULL) {
-      const u64 thrown = mine->thrown;
-      s = step_at(c, t, t->ip);
-      if (s == NULL) {
-        ran = STUCK;
-        break;
-      }
-      if (mine->thrown != thrown) r.before = NULL;
+  if (s == NULL) s = step_at(c, t, t->ip);
+  while (t->ran < end && s != NULL) {
+    if (!r.close) {
+      s = hurry(&r, s, end);
+      if (s == NULL || t->ran >= end) break;
     }
     const struct inst *const i = &s->i;
     if (t->ip == r.wake) {
@@ -748,23 +845,13 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most) {
       if (ran != RUNS) break;
       if (t->ip != from + i->bytes) {
         r.before = NULL;
-        s = NULL;
+        s = there(&r, s, from);
         continue;
       }
     }
-    if (s->next == NULL) {
-      // (Of another page it's asked each time whether that's as it was.)
-      const u64 at = t->instructions + t->ip, thrown = mine->thrown;
-      struct step *const next = step_at(c, t, t->ip);
-      if (next == NULL) {
-        ran = STUCK;
-        break;
-      }
-      if (mine->thrown != thrown) r.before = NULL;
-      else if (at / PAGE == (at - i->bytes) / PAGE) s->next = next;
-      s = next;
-    } else s = s->next;
+    s = after(&r, s);
   }
+  if (s == NULL) ran = STUCK;
   eu_leave(r.floats);
   // Lanes that run are here; the others know where they are.
   for (u32 m = r.active; m != 0; m &= m - 1) t->at[__builtin_ctz(m)] = t->ip;

@@ -240,6 +240,8 @@ struct input {
   void (*change)(void *numbers, u32 rows);
   /** Immediates, as load would give them. */
   const void *all;
+  /** It's one of 32 bits for all lanes, as it is. */
+  bool one;
   /** Where each lane is, if they aren't equally far from each other. */
   const u16 *where;
 };
@@ -249,6 +251,11 @@ struct step {
   /** The one after it, if it's near and was there already; NULL: to be looked for. */
   struct step *next;
   step_fn *run;
+  /** Of 32 lanes, the first sixteen of which write what the others read: run does it twice then, by this. */
+  step_fn *half;
+  /** Of a jump: the last place it went to, if that's in the same page, and what's there. */
+  u32 far_ip;
+  struct step *far;
   /** Lanes it has, as a mask. */
   u32 all;
   /** It isn't arithmetic, or it's of registers that change by themselves: run() alone doesn't do. */
@@ -263,6 +270,9 @@ struct step {
   u32 (*condition)(const void *result, u32 rows);
   void (*limit)(void *result, u32 rows);
   void (*store)(u8 *registers, const struct step *s, const void *from, u32 mask);
+  /** What the kernel is told; or that's sel's predicate. */
+  u32 pick;
+  bool picks;
   struct input src[3];
   u16 to, to_stride;
   u8 rows;
