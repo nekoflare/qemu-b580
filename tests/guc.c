@@ -1,0 +1,486 @@
+// GuC by itself: a card in this process, GuC's firmware put into its memory
+// and loaded as a driver loads it, then asked by registers and on its rings
+// what Linux's xe and TypeScriptOS's driver ask. What it answers is looked at
+// in memory, and what it says of what's wrong in what's said.
+//
+// The firmware is made up here (a CSS header, code, and a key that follows
+// it, as in the file), which is taken on trust; or it's the real one, if a
+// path to it is given (guc.test.sh unpacks /usr/lib/firmware's): its code's
+// hash and its signature's are known.
+#include "../src/parts.h"
+#include "client.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static struct card card;
+static struct card *const c = &card;
+static char said[] = "tmp/guc-said.txt";
+
+/** Whether that was said since the last time this was asked; what was said is forgotten. */
+static bool was_said(const char *words) {
+  static char text[1 << 16];
+  static long from;
+  fflush(stderr);
+  FILE *f = fopen(said, "r");
+  if (f == NULL) return false;
+  fseek(f, from, SEEK_SET);
+  const size_t n = fread(text, 1, sizeof text - 1, f);
+  text[n] = 0;
+  from += (long)n;
+  fclose(f);
+  const bool is = words != NULL ? strstr(text, words) != NULL : strstr(text, "WRONG") != NULL;
+  if (words != NULL && !is) printf("  what was said: %s\n", text);
+  if (words == NULL && is) printf("  said: %s\n", text);
+  return is;
+}
+#define nothing_said() check(!was_said(NULL), "something was said")
+#define says(words) check(was_said(words), "it isn't said: %s", words)
+
+// ------------------------------------------------------------- its memory
+
+static u32 taken = 0x100000;
+/** Video memory, which the GGTT has at the same addresses, zeroed. */
+static u32 take(u32 bytes) {
+  const u32 at = taken;
+  taken += (bytes + PAGE - 1) & ~(PAGE - 1);
+  for (u32 p = at; p < taken; p += PAGE) ggtt_set(c, p / PAGE, p | 3);
+  memset(vram(c, at, taken - at, "the test"), 0, taken - at);
+  return at;
+}
+static u32 *at32(u32 at) { return (u32 *)vram(c, at, 4, "the test"); }
+
+static void turns(u32 ms) {
+  const u64 until = now_ns(c) + ms * MS;
+  for (u32 n = 0; n < 100 || now_ns(c) < until; n++)
+    if (card_turn(c) > 0) usleep(5);
+}
+static bool wait_for(u32 at, u32 mask, u32 v, u32 ms) {
+  const u64 until = now_ns(c) + ms * MS;
+  while (now_ns(c) < until) {
+    if ((mmio_read(c, at) & mask) == v) return true;
+    if (card_turn(c) > 0) usleep(5);
+  }
+  return (mmio_read(c, at) & mask) == v;
+}
+
+// --------------------------------------------------------------- firmware
+
+enum { GUC_STATUS = 0xc000, SCRATCH = 0xc180, RSA = 0xc200, DMA = 0xc300, DMA_CTRL = 0xc314, GDRST = 0x941c };
+static u32 firmware, code_bytes, private_bytes;
+
+/** The real file, if it's given; else one made up: header, code, key. */
+static void make_firmware(const char *path) {
+  u32 *file = NULL;
+  u32 n = 0;
+  FILE *f = path != NULL ? fopen(path, "rb") : NULL;
+  if (f != NULL) {
+    file = malloc(4 * MIB);
+    n = (u32)fread(file, 1, 4 * MIB, f);
+    fclose(f);
+  }
+  if (n < 4096) {
+    n = 128 + 64 * KIB + 384;
+    file = calloc(1, n);
+    file[0] = 6, file[1] = 32 + 96 + 96 + 1, file[4] = 0x8086, file[6] = file[1] + 64 * KIB / 4, file[7] = 96;
+    file[8] = 96, file[9] = 1, file[16] = 70 << 16 | 99 << 8, file[30] = 0x10000, file[31] = 0x00610100;
+    srand(7);
+    for (u32 i = 128; i < n; i++) ((u8 *)file)[i] = (u8)rand();
+  } else
+    printf("  the firmware is %s\n", path);
+  code_bytes = (file[6] - file[1]) * 4;
+  private_bytes = file[30];
+  firmware = take(n);
+  memcpy(vram(c, firmware, n, "the test"), file, n);
+  free(file);
+}
+
+/** The ADS, after xe_guc_ads.c: policies, engines, what's kept through resets, first contexts, workarounds, faults' queues. */
+static u32 make_ads(void) {
+  enum { POLICIES = 4572, SYSTEM = 4668, FAULTS = 21692, LISTS = 21820, GOLDEN = 0xc000, KEYS = 0x18000,
+         CAPTURE = 0x19000, PRIVATE = 0x1a000 };
+  const u32 ads = take(PRIVATE + private_bytes);
+  u32 *w = at32(ads);
+  w[4100 / 4] = ads + POLICIES;
+  w[(POLICIES + 64) / 4] = 500000, w[(POLICIES + 68) / 4] = 1, w[(POLICIES + 72) / 4] = 15;
+  w[4104 / 4] = ads + SYSTEM;
+  u8 *map = (u8 *)w + SYSTEM;
+  memset(map, 32, 16 * 32);
+  static const struct {
+    u8 class, instance, logical;
+    u32 base, state;
+  } engines[] = {{0, 0, 0, 0x2000, 3 * PAGE}, {3, 0, 0, 0x22000, PAGE}, {3, 8, 1, 0x3ee000, PAGE},
+                 {4, 0, 0, 0x1a000, 2 * PAGE}, {4, 1, 1, 0x1c000, 2 * PAGE}};
+  u32 list = LISTS, golden = GOLDEN;
+  for (u32 i = 0; i < COUNT(engines); i++) {
+    map[engines[i].class * 32 + engines[i].logical] = engines[i].instance;
+    w[(SYSTEM + 512 + engines[i].class * 4) / 4] |= BIT(engines[i].instance);
+    const u32 header = (engines[i].class * 32 + engines[i].instance) * 8;
+    w[header / 4] = ads + list, w[header / 4 + 1] = 2;
+    w[list / 4] = engines[i].base + 0x98, list += 16;
+    w[list / 4] = engines[i].base + 0x29c, w[list / 4 + 2] = 1, list += 16;
+    if (engines[i].logical == 0) {
+      w[(4116 + engines[i].class * 4) / 4] = ads + golden;
+      w[(4180 + engines[i].class * 4) / 4] = engines[i].state - 384;
+      golden += PAGE + engines[i].state;
+    }
+  }
+  static const u32 keys[] = {0x9005, 0x9007, 0x9009, 0x900b};
+  for (u32 i = 0; i < COUNT(keys); i++) w[KEYS / 4 + i] = keys[i] << 16;
+  w[4516 / 4] = ads + KEYS, w[4524 / 4] = sizeof keys;
+  for (u32 owner = 0; owner < 2; owner++) {
+    for (u32 class = 0; class < 6; class++)
+      w[(4252 + (owner * 16 + class) * 4) / 4] = w[(4380 + (owner * 16 + class) * 4) / 4] = ads + CAPTURE;
+    w[(4508 + owner * 4) / 4] = ads + CAPTURE;
+  }
+  const u32 queues = take(3 * 65536);
+  w[4248 / 4] = ads + FAULTS;
+  w[FAULTS / 4] = w[FAULTS / 4 + 1] = ONES;
+  for (u32 i = 0; i < 3; i++) {
+    w[(FAULTS + 32 + i * 32) / 4] = queues + i * 65536;
+    w[(FAULTS + 40 + i * 32) / 4] = queues + i * 65536;
+    w[(FAULTS + 44 + i * 32) / 4] = 65536;
+  }
+  w[4244 / 4] = ads + PRIVATE;
+  return ads;
+}
+
+struct load {
+  /** DMA_COPY_SIZE, where to in WOPCM, where the key is; the parameters. */
+  u32 size, to, key;
+  u32 params[14];
+};
+static struct load right(void) {
+  static u32 ads, log;
+  if (ads == 0) ads = make_ads(), log = take(0x115000);
+  return (struct load){128 + code_bytes, 0x2000, firmware + 128 + code_bytes,
+                       {log | 0x3f7, 0x800, 0x14, 0x40, ads / PAGE << 1, 0xe20b0000}};
+}
+/** Loads it as xe_guc.c does; its status once it's done, or after 200 ms. */
+static u32 load(struct load l) {
+  mmio_write(c, GDRST, 1 << 3);
+  check(wait_for(GDRST, 1 << 3, 0, 5), "GuC's reset doesn't end");
+  check(mmio_read(c, GUC_STATUS) & 1, "GuC isn't in reset after its reset: %x", mmio_read(c, GUC_STATUS));
+  mmio_write(c, SCRATCH, 0);
+  for (u32 i = 0; i < 14; i++) mmio_write(c, SCRATCH + 4 + i * 4, l.params[i]);
+  mmio_write(c, 0xc064, 0x03008602);
+  mmio_write(c, 0x13816c, 1);
+  mmio_write(c, 0xa168, mmio_read(c, 0xa168) & ~BIT(9));
+  mmio_write(c, RSA, l.key);
+  mmio_write(c, DMA, firmware);
+  mmio_write(c, DMA + 4, 8 << 16);
+  mmio_write(c, DMA + 8, l.to);
+  mmio_write(c, DMA + 12, 7 << 16);
+  mmio_write(c, DMA + 16, l.size);
+  mmio_write(c, DMA_CTRL, 0x00110011);
+  check(wait_for(DMA_CTRL, 1, 0, 100), "GuC's firmware isn't moved");
+  mmio_write(c, DMA_CTRL, 0x00100000);
+  for (u32 ms = 0; ms < 200; ms++) {
+    const u32 s = mmio_read(c, GUC_STATUS);
+    // Running, or the boot ROM or the kernel has given up.
+    if (FIELD(s, 15, 8) == 0xf0 || (s & BIT(30)) || (s >> 31 && FIELD(s, 15, 8) >= 0x70) || FIELD(s, 7, 1) == 0x13 ||
+        FIELD(s, 7, 1) == 0x2b || FIELD(s, 7, 1) == 0x74 || FIELD(s, 7, 1) == 0x75 || FIELD(s, 15, 8) == 0x02)
+      return s;
+    turns(1);
+  }
+  return mmio_read(c, GUC_STATUS);
+}
+
+static void boot_rom(bool real) {
+  struct load l = right();
+  u32 s = load(l);
+  check(FIELD(s, 15, 8) == 0xf0, "GuC doesn't run: %08x", s);
+  if (!real) says("taken on trust");
+  else nothing_said();
+
+  l = right(), l.size -= 4;
+  s = load(l);
+  check((s & BIT(30)) && FIELD(s, 7, 1) == 0x50, "a short copy isn't refused: %08x", s);
+  says("not all of its code is there");
+  l = right(), l.to = 0x4000;
+  s = load(l);
+  check(FIELD(s, 7, 1) == 0x75, "a wrong place in WOPCM isn't refused: %08x", s);
+  says("below which is its stack");
+  l = right(), l.key = firmware + 128;
+  s = load(l);
+  check((s & BIT(30)) && FIELD(s, 7, 1) == 0x50, "a wrong key isn't refused: %08x", s);
+  says("refused (0x50)");
+  l = right(), l.params[5] = 0x56a00000;
+  s = load(l);
+  check(FIELD(s, 15, 8) == 0x02, "another device's id isn't refused: %08x", s);
+  says("it's an e20b");
+  l = right(), l.params[2] |= BIT(30);
+  s = load(l);
+  check(FIELD(s, 15, 8) == 0x76, "an unknown feature isn't refused: %08x", s);
+  says("doesn't know");
+
+  // Its header: another GPU's, and one that isn't signed with a production key.
+  u32 *h = at32(firmware);
+  h[31] = 0x00600100;
+  s = load(right());
+  check(FIELD(s, 7, 1) == 0x13, "another GPU's firmware isn't refused: %08x", s);
+  says("built for another GPU");
+  h[31] = 0x00610000;
+  s = load(right());
+  check(FIELD(s, 7, 1) == 0x2b, "a debug key isn't refused: %08x", s);
+  says("production key");
+  h[31] = 0x00610100;
+
+  s = load(right());
+  check(FIELD(s, 15, 8) == 0xf0, "GuC doesn't run again: %08x", s);
+  was_said("");
+  mmio_write(c, DMA_CTRL, 0x00110011);
+  says("loaded while it runs");
+  turns(3);
+}
+
+// --------------------------------------------------------- by registers
+
+enum { SW_FLAG = 0x190240, HOST_INTERRUPT = 0x1901f0 };
+/** A request by registers: the answer's first word. */
+static u32 ask(u32 w0, u32 w1, u32 w2, u32 w3) {
+  const u32 w[4] = {w0, w1, w2, w3};
+  for (u32 i = 0; i < 4; i++) mmio_write(c, SW_FLAG + i * 4, w[i]);
+  mmio_write(c, HOST_INTERRUPT, 0);
+  check(wait_for(SW_FLAG, BIT(31), BIT(31), 50), "GuC doesn't answer %x", w0);
+  return mmio_read(c, SW_FLAG);
+}
+
+static u32 rings, fence;
+enum { TO_WORDS = 1024, FROM_WORDS = 32768 };
+static u32 *to_guc(void) { return at32(rings + 0x1000); }
+static u32 *from_guc(void) { return at32(rings + 0x2000); }
+static u32 *to_desc(void) { return at32(rings); }
+static u32 *from_desc(void) { return at32(rings + 0x800); }
+
+static void registers(void) {
+  // The hardware's table: its size, then into memory.
+  check(ask(0x4100, 0, 0, 0) == 0xf0000240, "GET_HWCONFIG's size isn't 576 bytes");
+  const u32 table = take(PAGE);
+  check(ask(0x4100, table, 0, 0x240) == 0xf0000240, "GET_HWCONFIG isn't done");
+  check(at32(table)[0] == 1 && at32(table)[1] == 1 && at32(table)[2] == 5, "the table begins %x %x %x", at32(table)[0],
+        at32(table)[1], at32(table)[2]);
+  check(ask(0x4100, table, 0, 0x100) >> 28 == 0xe, "GET_HWCONFIG into too little isn't refused");
+  says("into 256 bytes");
+  check(ask(0x4509, 1, 0, 0) >> 28 == 0xe, "the rings are switched on without being told where they are");
+  says("it wasn't told all of where they are");
+  check((ask(0x1234, 0, 0, 0) & 0xf000ffff) == 0xe0000030, "an unknown action isn't refused as one");
+  says("refused as unknown");
+
+  rings = take(0x22000);
+  const struct {
+    u32 key, words, value;
+  } config[] = {{0x903, 2, rings},          {0x902, 2, rings + 0x1000}, {0x904, 1, TO_WORDS * 4},
+                {0x906, 2, rings + 0x800},  {0x905, 2, rings + 0x2000}, {0x907, 1, FROM_WORDS * 4}};
+  check(ask(0x508, 0x904 << 16 | 2, 0, 0) >> 28 == 0xe, "a key of the wrong length isn't refused");
+  says("it has 1");
+  for (u32 i = 0; i < COUNT(config); i++)
+    check(ask(0x508, config[i].key << 16 | config[i].words, config[i].value, 0) == 0xf0000001, "key %x isn't taken",
+          config[i].key);
+  check(ask(0x4509, 1, 0, 0) == 0xf0000000, "the rings aren't switched on");
+  nothing_said();
+}
+
+// -------------------------------------------------------------- the rings
+
+/** A message on the ring to it: a request (0) or a fast one (2); its fence. */
+static u32 tell(u32 type, const u32 *w, u32 n) {
+  u32 tail = to_desc()[1];
+  if (tail + n + 1 > TO_WORDS) {
+    while (tail < TO_WORDS) to_guc()[tail++] = 0;
+    tail = 0;
+  }
+  fence = (fence + 1) & 0xffff;
+  to_guc()[tail] = fence << 16 | n;
+  to_guc()[tail + 1] = type << 28 | w[0];
+  for (u32 i = 1; i < n; i++) to_guc()[tail + 1 + i] = w[i];
+  to_desc()[1] = (tail + n + 1) % TO_WORDS;
+  mmio_write(c, HOST_INTERRUPT, 0);
+  return fence;
+}
+#define TELL(type, ...) tell(type, (const u32[]){__VA_ARGS__}, COUNT(((const u32[]){__VA_ARGS__})))
+
+/** Waits for what it says of that action (an event), or to that fence (an answer); its words. */
+static bool hear(u32 action, u32 fence_, u32 *to, u32 most, u32 ms) {
+  const u64 until = now_ns(c) + ms * MS;
+  while (now_ns(c) < until) {
+    u32 *d = from_desc();
+    while (d[0] != d[1]) {
+      const u32 head = d[0], header = from_guc()[head], n = header & 0xff;
+      u32 w[256] = {0};
+      for (u32 i = 0; i < n; i++) w[i] = from_guc()[(head + 1 + i) % FROM_WORDS];
+      d[0] = (head + 1 + n) % FROM_WORDS;
+      const bool event = (w[0] >> 28 & 7) == 1;
+      if ((action != 0 && event && (w[0] & 0xffff) == action) || (action == 0 && !event && header >> 16 == fence_)) {
+        for (u32 i = 0; i < most && i < n; i++) to[i] = w[i];
+        return true;
+      }
+    }
+    if (card_turn(c) > 0) usleep(5);
+  }
+  return false;
+}
+/** A request, and its answer's first word. */
+static u32 request(const u32 *w, u32 n) {
+  const u32 f = tell(0, w, n);
+  u32 answer[1] = {0};
+  check(hear(0, f, answer, 1, 50), "no answer to %x", w[0]);
+  return answer[0];
+}
+#define REQUEST(...) request((const u32[]){__VA_ARGS__}, COUNT(((const u32[]){__VA_ARGS__})))
+
+static void messages(void) {
+  // Opt-ins: how many of them it took.
+  const u32 klvs = take(PAGE);
+  at32(klvs)[0] = 0x4001 << 16, at32(klvs)[1] = 0x4003 << 16;
+  check(REQUEST(0x550e, klvs, 0, 2) == 0xf0000002, "opt-ins aren't taken");
+  // TLBs: done with an event of its seqno; the one TypeScriptOS's first version sent is refused as unknown.
+  u32 w[4];
+  TELL(2, 0x7000, 77, 0x80000003);
+  check(hear(0x7001, 0, w, 2, 50) && w[1] == 77, "a TLB's invalidation isn't done");
+  check((REQUEST(0x7002, 78, 0) & 0xf000ffff) == 0xe0000030, "7002 isn't refused as unknown");
+  TELL(2, 0x7000, 79, 0x80000001, 0, 0x1000, 0, 0);
+  check(hear(0, fence, w, 1, 20) && (w[0] & 0xffff) == 0x60, "an invalidation of ASID 0 isn't refused: %x", w[0]);
+  says("word 3 is the ASID 0");
+  // Its policies of render and compute's yield.
+  check(REQUEST(0x509, 0x10010002, 50, 14) == 0xf0000001, "the yield isn't taken");
+  check((REQUEST(0x509, 0x10010002, 50, 140) & 0xffff) == 0x60, "a yield of 140%% is taken");
+  says("at most 100");
+  // RC6: GuC's.
+  check(REQUEST(0x3004, 1) == 0xf0000000, "GuC isn't given RC6");
+  nothing_said();
+}
+
+static void slpc(void) {
+  const u32 data = take(2 * PAGE);
+  at32(data)[0] = 8192;
+  check(REQUEST(0x3003, 0 << 8 | 2, data, 0) == 0xf0000000, "SLPC isn't reset");
+  turns(6);
+  check(at32(data)[1] == 3, "SLPC doesn't run: its state is %u", at32(data)[1]);
+  check(REQUEST(0x3003, 5 << 8 | 2, data, 0) == 0xf0000000, "SLPC's state isn't queried");
+  check((at32(data)[33] & 0xff) == 255 && FIELD(at32(data)[33], 15, 8) == 24, "SLPC's bounds are %08x", at32(data)[33]);
+  check(REQUEST(0x3003, 6 << 8 | 2, 7, 2850) == 0xf0000000, "the most isn't set");
+  check(REQUEST(0x3003, 6 << 8 | 2, 6, 1200) == 0xf0000000, "the least isn't set");
+  check(REQUEST(0x3003, 5 << 8 | 2, data, 0) == 0xf0000000, "SLPC's state isn't queried");
+  check((at32(data)[33] & 0xff) == 171 && FIELD(at32(data)[33], 15, 8) == 72, "SLPC's bounds are %08x", at32(data)[33]);
+  check((REQUEST(0x3003, 6 << 8 | 2, 6, 100) & 0xffff) == 0x60, "a least of 100 MHz is taken");
+  says("as the least");
+  nothing_said();
+}
+
+// --------------------------------------------------------------- contexts
+
+struct context {
+  u32 id, ring, page, tail;
+  u32 descriptor;
+};
+enum { RING = 4 * PAGE };
+/** A copy engine's, as xe_lrc.c makes them (engines.c's test has the same). */
+static struct context new_context(u32 id) {
+  static const u16 first[] = {0x244, 0x34,  0x30,  0x38,  0x3c,  0x168, 0x140, 0x110,
+                              0x1c0, 0x1c4, 0x1c8, 0x180, 0x2b4, 0x120, 0x124};
+  static const u16 second[] = {0x3a8, 0x3ac, 0x108, 0x284, 0x280, 0x27c, 0x278, 0x274, 0x270};
+  struct context x = {.id = id, .ring = take(RING), .page = take(2 * PAGE)};
+  x.descriptor = x.page | 0x19;
+  u32 *w = at32(x.page + PAGE);
+  w[1] = 0x1108101d;
+  for (u32 i = 0; i < COUNT(first); i++) w[2 + 2 * i] = 0x22000 + first[i];
+  w[0x21] = 0x11081011;
+  for (u32 i = 0; i < COUNT(second); i++) w[0x22 + 2 * i] = 0x22000 + second[i];
+  w[0x03] = 0x00090009;
+  w[0x09] = x.ring;
+  w[0x0b] = RING - PAGE + 1;
+  return x;
+}
+static void push(struct context *x, const u32 *w, u32 n) {
+  for (u32 i = 0; i < n; i++) {
+    *at32(x->ring + x->tail) = w[i];
+    x->tail = (x->tail + 4) % RING;
+  }
+  if (x->tail % 8 != 0) push(x, (const u32[]){0}, 1);
+  at32(x->page + PAGE)[0x07] = x->tail;
+}
+#define PUSH(x, ...) push(x, (const u32[]){__VA_ARGS__}, COUNT(((const u32[]){__VA_ARGS__})))
+
+static void contexts(void) {
+  u32 w[4];
+  struct context x = new_context(5);
+  const u32 out = take(PAGE);
+  // Registering: what's wrong in which word.
+  check((REQUEST(0x4502, 1, 70000, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == 0x61, "context 70000 is taken");
+  says("word 2 is context 70000");
+  check((REQUEST(0x4502, 1, 5, 3, 4, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == 0x64, "logical engine 2 is taken");
+  says("has none of them");
+  check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor & ~0x18u, 0) & 0xffff) == 0x104, "a descriptor that "
+        "isn't 64-bit is taken");
+  says("4:3 are 3");
+  check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor) & 0xffff) == 0x60, "11 words are taken");
+  check(REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 5 isn't registered");
+  check((REQUEST(0x4502, 1, 5, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) & 0xffff) == 0x101, "context 5 is registered twice");
+  was_said("");
+  check((REQUEST(0x100b, 5, 0x20030001, 2, 0x20990001, 0) & 0xffff) == 0x105, "an unknown policy is taken");
+  says("word 4's key is 2099");
+  check(REQUEST(0x100b, 5, 0x20030001, 2, 0x20010001, 1000, 0x20020001, 20000) == 0xf0000000, "policies aren't taken");
+
+  // Its first work comes with its scheduling switched on, and more by SCHED_CONTEXT.
+  PUSH(&x, 0x10400002, out, 0, 1);
+  TELL(2, 0x1001, 5, 1);
+  check(hear(0x1002, 0, w, 3, 50) && w[1] == 5 && w[2] == 1, "it isn't switched on");
+  turns(5);
+  check(at32(out)[0] == 1, "its first work isn't done");
+  PUSH(&x, 0x10400002, out, 0, 2);
+  TELL(2, 0x1000, 5);
+  turns(5);
+  check(at32(out)[0] == 2, "its second work isn't done");
+  check((REQUEST(0x4503, 5) & 0xffff) == 0x62, "it's deregistered while it's on");
+  says("while its scheduling is on");
+  TELL(2, 0x1001, 5, 0);
+  check(hear(0x1002, 0, w, 3, 50) && w[1] == 5 && w[2] == 0, "it isn't switched off");
+  TELL(2, 0x4503, 5);
+  check(hear(0x4600, 0, w, 2, 50) && w[1] == 5, "it isn't deregistered");
+  nothing_said();
+  check((REQUEST(0x1000, 5) & 0xffff) == 0x100, "work for a context that's gone is taken");
+  says("which isn't registered");
+
+  // One that doesn't let go of the engine: a batch that jumps to itself, with arbitration off; and one of a higher
+  // priority that wants it. GuC resets the engine after the first's preemption's timeout, and says so.
+  struct context y = new_context(6), z = new_context(7);
+  const u32 loop = take(PAGE);
+  at32(loop)[0] = 0x18800001, at32(loop)[1] = loop, at32(loop)[2] = 0;
+  check(REQUEST(0x4502, 1, 6, 3, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context 6 isn't registered");
+  check(REQUEST(0x100b, 6, 0x20030001, 2, 0x20020001, 20000) == 0xf0000000, "context 6's policies aren't taken");
+  check(REQUEST(0x4502, 1, 7, 3, 1, 0, 0, 0, 0, 0, z.descriptor, 0) == 0xf0000000, "context 7 isn't registered");
+  check(REQUEST(0x100b, 7, 0x20030001, 0) == 0xf0000000, "context 7's policies aren't taken");
+  PUSH(&y, 0x04000000, 0x18800001, loop, 0);
+  TELL(2, 0x1001, 6, 1);
+  check(hear(0x1002, 0, w, 3, 50) && w[1] == 6, "context 6 isn't switched on");
+  turns(5);
+  PUSH(&z, 0x10400002, out + 4, 0, 7);
+  TELL(2, 0x1001, 7, 1);
+  check(hear(0x1008, 0, w, 2, 100) && w[1] == 6, "context 6 isn't reset");
+  turns(5);
+  check(at32(out)[1] == 7, "context 7 doesn't run after the reset");
+  was_said("");
+}
+
+int main(int argc, char **argv) {
+  if (freopen(said, "w", stderr) == NULL) return 1;
+  setvbuf(stderr, NULL, _IONBF, 0);
+  c->o.verbose = true;
+  card_new(c);
+  // Forcewake: all of it, for the registers GuC has once it runs.
+  static const u32 domains[] = {0xa188, 0xa278, 0x38a188};
+  for (u32 i = 0; i < COUNT(domains); i++) mmio_write(c, domains[i], 0x00010001);
+  turns(2);
+  // Engines as Linux has them before GuC: a copy engine's RING_MODE.
+  poke(c, 0x2229c, 8);
+  make_firmware(argc > 1 ? argv[1] : NULL);
+  boot_rom(argc > 1 && access(argv[1], R_OK) == 0);
+  registers();
+  messages();
+  slpc();
+  contexts();
+  if (checks_failed == 0) printf("GuC is as it should be\n");
+  return checks_failed != 0;
+}
