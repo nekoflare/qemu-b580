@@ -17,6 +17,11 @@
 #include <stdlib.h>
 #pragma STDC FP_CONTRACT OFF
 
+#define INLINE static inline __attribute__((always_inline))
+typedef float floats __attribute__((vector_size(32)));
+typedef i32 ints __attribute__((vector_size(32)));
+typedef u32 uints __attribute__((vector_size(32)));
+
 // -------------------------------------------------------------------- plans
 
 /** What a component of a texel is made of: some bits of one of its words. */
@@ -47,24 +52,48 @@ struct component {
 };
 /** Which bits of a number go where in an address: up to four groups of them. */
 struct spreading {
-  u32 mask[4], up[4];
+  uints mask[4];
+  __m128i up[4];
+};
+/** What the level is like that each lane looks at: how large it is, and where it begins. */
+struct sizes {
+  ints w, h, d, x, y, z;
+  floats fw, fh;
 };
 enum { NONE = 255 };
 struct key {
+  /** The surface's; the descriptor but for where states are; how many registers there are, and lanes; and the header's word that says more. */
   u64 stamp;
-  u32 state[4], descriptor, sizes, width, header;
-  union texel border;
+  u32 descriptor, sizes, header, spare;
+  /** The sampler's. */
+  u32 state[4];
 };
+struct call;
+struct spots;
+/** What comes of eight lanes: four components, and room for a 0 and a 1, for what goes back as that. */
+typedef floats answer[6];
+typedef void lanes_fn(struct call *k, u32 lanes, answer *out);
+typedef bool eager_fn(struct call *k, const struct spots *q, const struct sizes *s, u32 lanes, bool linear, floats out[4]);
 struct plan {
   struct key key;
+  /** The border's color, if there's one (as `frame` says): it's read for each message. */
+  union texel border;
+  /** Where that is, from the dynamic state's base on. */
+  u32 border_at;
   /** There's a plan for this; else it's sampler.c's. */
   bool good;
   const struct surface *s;
   enum work work;
+  /** Does so many lanes, eight at once. */
+  lanes_fn *run;
+  /** A flat picture's level, if there's nothing special about where they look; false: there is, and nothing's done. NULL: it's another kind. */
+  eager_fn *eager;
   // The message.
   /** Which register of the payload has a parameter; NONE: it's all 0. */
   u8 u, v, r, ai, bias, lod, mlod, ref, change[2][3], move, sample;
   bool small, small_back;
+  /** What's noted of the surface once it was asked whether what's in it is stale. */
+  u64 noted;
   /** Bits of a level or bias that aren't. */
   u32 not_level;
   /** What the move's register has: bits for each axis, from which on, and how many axes. */
@@ -72,13 +101,16 @@ struct plan {
   /** r's register has a whole number in its lowest bits, and so has ai's: in how many. */
   u8 r_bits, ai_bits;
   i32 moved[3];
-  u32 lanes, back;
-  /** Components that go back: of what's sampled the first to the fourth, or 4: 0, 5: 1. */
+  /** How many lanes, those that may run at all, and how far apart components that come back are, in bytes. */
+  u32 lanes, all, back;
+  /** Components that go back: of what's sampled the first to the fourth, or 4: 0, 5: 1. And where each is in an answer, in bytes. */
   u8 give[4], give_n;
+  bool gives_numbers;
+  u32 give_at[4];
   u32 one;
   // The sampler.
   u8 axes, min, mag, mip, wrap[3], shadow, reduction;
-  bool compares, texels, implicit, changes, bordered;
+  bool compares, texels, implicit, changes, bordered, frame, moves, stales;
   /** The level matters, or only (or also) how many probes there are. */
   bool leveled, probes;
   float add, low, high, least, last, most_probes;
@@ -89,17 +121,23 @@ struct plan {
   u32 first_layer, layers, first_level, levels, samples, layer, width, height;
   /** By level: its size, and where it begins. (Sixteen, so that they can be looked up.) */
   u32 w[16], h[16], d[16], x[16], y[16], z[16];
+  /** The first level's. */
+  struct sizes only;
   u64 base;
   u32 skip, bytes_log2, bytes;
   bool tiled;
   u32 tile_across, tile_down, tile_deep, tile_bits, stride;
+  /** What's added to a column's part of an address for the next one's, and the bits of it that are a column's. */
+  u32 next, keep;
   struct spreading across, down, deeper;
   // The format.
+  /** Which one a block is kept as: 0 is none. */
+  u32 block_format;
   const struct format *format;
   struct format raw;
   bool blocks;
-  /** Its texels are four bytes, each a component; and they are numbers of which no filter makes anything else if it's between none. */
-  bool eights, calm;
+  /** Its texels are numbers of which no filter makes anything else if it's between none. */
+  bool calm;
   struct component c[4];
   /** Which of those are asked for, a bit each. */
   u32 wants;
@@ -107,14 +145,16 @@ struct plan {
 
 /** A compressed block that was decoded, by its bytes and its format. */
 struct block {
-  u64 bytes[2];
+  __m128i bytes;
   u32 format;
-  float t[16][4];
+  union texel t[16];
 } __attribute__((aligned(64)));
-enum { PLANS = 64, BLOCKS = 1024 };
+enum { PLANS = 64, SET = 4, BLOCKS = 1024 };
 /** Each of the host's threads has its own. */
 struct kept {
+  /** In sets of four, any of which it may be; the next one of a set to go. */
   struct plan plan[PLANS];
+  u8 next[PLANS / SET];
   struct block block[BLOCKS];
   /** The last logarithm that was worked out: neighbours often have the same. */
   float log_of, log;
@@ -128,19 +168,21 @@ static __attribute__((constructor)) void tables(void) {
     for (u32 v = 0; v < 1u << n; v++) unsrgb[n][v] = srgb_to_linear((float)((double)v / (double)((1u << n) - 1)));
 }
 
-static struct spreading spreading_of(const char *bits, char letter) {
-  struct spreading s = {{0}, {0}};
-  u32 n = 0, groups = 0;
+static void spreading_of(struct spreading *s, const char *bits, char letter) {
+  u32 mask[4] = {0}, up[4] = {0}, n = 0, groups = 0;
   for (u32 i = 0; bits[i] != 0; i++) {
     if (bits[i] != letter) continue;
-    if (groups == 0 || s.up[groups - 1] != i - n) {
+    if (groups == 0 || up[groups - 1] != i - n) {
       if (groups == 4) bug("a tiling's bits are in too many places");
-      s.up[groups++] = i - n;
+      up[groups++] = i - n;
     }
-    s.mask[groups - 1] |= BIT(n);
+    mask[groups - 1] |= BIT(n);
     n++;
   }
-  return s;
+  for (u32 i = 0; i < 4; i++) {
+    for (u32 l = 0; l < 8; l++) s->mask[i][l] = mask[i];
+    s->up[i] = _mm_cvtsi32_si128((i32)up[i]);
+  }
 }
 /** false: it's of a kind that's looked at one after the other. */
 static bool component_of(const struct format *f, u32 i, struct component *c) {
@@ -185,28 +227,37 @@ static bool component_of(const struct format *f, u32 i, struct component *c) {
   }
 }
 
+static void measure(struct plan *p, const struct surface *s) {
+  for (u32 l = s->first_level; l < s->first_level + s->levels; l++) {
+    p->w[l] = minified(s->width, l);
+    p->h[l] = s->type == TYPE_1D ? 1 : minified(s->height, l);
+    p->d[l] = s->type == TYPE_3D ? minified(s->depth, l) : s->layers;
+    p->x[l] = s->at[l].x;
+    p->y[l] = s->type == TYPE_1D && s->tiling == NULL ? 0 : s->at[l].y;
+    p->z[l] = s->at[l].z;
+  }
+  const u32 l = s->first_level;
+  for (u32 i = 0; i < 8; i++) {
+    p->only.w[i] = (i32)p->w[l], p->only.h[i] = (i32)p->h[l], p->only.d[i] = (i32)p->d[l];
+    p->only.x[i] = (i32)p->x[l], p->only.y[i] = (i32)p->y[l], p->only.z[i] = (i32)p->z[l];
+    p->only.fw[i] = (float)p->w[l], p->only.fh[i] = (float)p->h[l];
+  }
+}
 /** Where things are, and that no address of a texel is further from the base than 2 GiB. */
 static bool lay(struct plan *p, const struct surface *s) {
   p->bytes = s->bytes;
   if (s->bytes == 0 || (s->bytes & (s->bytes - 1)) != 0 || s->bytes > 16) return false;
   p->bytes_log2 = (u32)__builtin_ctz(s->bytes);
   p->tiled = s->tiling != NULL;
-  if (s->base % s->bytes != 0) return false;
+  if (!surface_in_step(s)) return false;
   p->base = s->base & ~(u64)(PAGE - 1);
   p->skip = (u32)(s->base % PAGE);
   if (s->type == TYPE_BUFFER) {
-    if (s->pitch % s->bytes != 0) return false;
     return (u64)s->width * s->pitch < BIT64(31) - PAGE;
   }
   const u32 across = s->format->across, down = s->format->down;
   u64 most_x = 0, most_y = 0, most_z = 0;
   for (u32 l = s->first_level; l < s->first_level + s->levels; l++) {
-    p->w[l] = minified(s->width, l);
-    p->h[l] = s->type == TYPE_1D ? 1 : minified(s->height, l);
-    p->d[l] = s->type == TYPE_3D ? minified(s->depth, l) : s->layers;
-    p->x[l] = s->at[l].x;
-    p->y[l] = s->at[l].y;
-    p->z[l] = s->at[l].z;
     most_x = most(most_x, p->x[l] + p->w[l] / across + 1);
     most_y = most(most_y, p->y[l] + p->h[l] / down + 1);
     most_z = most(most_z, p->z[l] + p->d[l] + p->first_layer);
@@ -215,8 +266,6 @@ static bool lay(struct plan *p, const struct surface *s) {
   if (!p->tiled) {
     // (A line's layers are so many texels apart.)
     p->stride = s->type == TYPE_1D ? s->bytes : s->pitch;
-    if (p->stride % s->bytes != 0) return false;
-    if (s->type == TYPE_1D) memset(p->y, 0, sizeof p->y);
     return most_x * s->bytes + (most_z * s->layer + most_y) * p->stride < BIT64(31) - PAGE;
   }
   const struct tiling *t = s->tiling;
@@ -225,18 +274,27 @@ static bool lay(struct plan *p, const struct surface *s) {
   p->tile_deep = t->r;
   p->tile_bits = t->u + t->v + t->r + t->s;
   const u64 stride = (u64)s->pitch << (t->v + t->r + t->s);
-  p->across = spreading_of(t->bits, 'u');
-  p->down = spreading_of(t->bits, 'v');
-  p->deeper = spreading_of(t->bits, t->r > 0 ? 'r' : 's');
+  spreading_of(&p->across, t->bits, 'u');
+  spreading_of(&p->down, t->bits, 'v');
+  spreading_of(&p->deeper, t->bits, t->r > 0 ? 'r' : 's');
+  u32 bits = 0;
+  for (u32 i = 0; i < 4; i++) bits |= (u32)_mm_cvtsi128_si32(_mm_sll_epi32(_mm_cvtsi32_si128((i32)p->across.mask[i][0]), p->across.up[i]));
+  p->keep = bits | ~(BIT(p->tile_bits) - 1);
+  p->next = ~p->keep + s->bytes;
   const u64 rows = (most_z + 1) * s->layer + most_y;
   p->stride = (u32)stride;
   return ((rows >> t->v) + 1) * stride + (((most_x * s->bytes >> t->u) + 1) << p->tile_bits) < BIT64(31) - PAGE;
 }
 
+static void ways(struct plan *p);
 /** Makes a plan: p->good says whether there's one. */
 static void make(struct plan *p, struct worker *w, const struct user *user, const struct message *m, const struct surface *s, u64 state) {
   const u32 desc = m->descriptor, type = SAMPLER_TYPE(desc), mode = SAMPLER_MODE(desc);
   const struct message_kind *const k = &KINDS[type];
+  if (k->name == NULL || (mode != 1 && mode != 2 && mode != 5 && mode != 6)) {
+    p->good = false;
+    return;
+  }
   const bool header = desc >> 19 & 1, wide = mode == 2 || mode == 6;
   const struct key key = p->key;
   memset(p, 0, sizeof *p);
@@ -246,6 +304,7 @@ static void make(struct plan *p, struct worker *w, const struct user *user, cons
   p->small = mode >= 5;
   p->small_back = desc >> 30 & 1;
   p->lanes = wide ? 32 : 16;
+  p->all = (u32)((1ull << least(p->lanes, m->width)) - 1);
   p->floats = s->floats;
   p->array = s->array;
   p->first_level = s->first_level;
@@ -255,10 +314,12 @@ static void make(struct plan *p, struct worker *w, const struct user *user, cons
   p->height = s->height;
   p->layers = s->layers;
   p->first_layer = s->type == TYPE_3D ? 0 : s->first_layer;
+  p->stales = s->type != TYPE_BUFFER;
+  p->noted = surface_noting(p->first_layer, p->first_level);
 
   // What sampler.c has something to say of, and what isn't done here.
   const bool samples = k->kind == SAMPLE || k->kind == GATHER;
-  if (!samples && k->kind != FETCH) return;
+  if (!samples && k->kind != FETCH && k->kind != ASK_SIZE) return;
   if (s->type == TYPE_NULL || s->type == TYPE_SCRATCH || s->format == NULL) return;
   if (s->type == TYPE_BUFFER ? samples || s->format->codec != PLAIN : s->format->codec > BC6_7) return;
   if (s->samples > 1 && (samples || s->interleaved || s->format->codec != PLAIN)) return;
@@ -332,7 +393,7 @@ static void make(struct plan *p, struct worker *w, const struct user *user, cons
     p->wants = one >= 4 ? BIT(one - 4) : 0;
     if (k->compares) p->wants = 1;
     else if (one < 4) return;
-  } else
+  } else if (k->kind != ASK_SIZE)
     for (u32 i = 0; i < p->give_n; i++) {
       const u32 one = k->compares ? 4 : s->select[p->give[i]];
       p->give[i] = (u8)(one >= 4 ? one - 4 : one + 4);
@@ -347,6 +408,9 @@ static void make(struct plan *p, struct worker *w, const struct user *user, cons
     if (on(p->key.state, SAM_SamplerDisable)) return;
     p->min = how.min, p->mag = how.mag, p->mip = how.mip;
     memcpy(p->wrap, how.wrap, sizeof p->wrap);
+    for (u32 i = 0; i < 3; i++) p->frame |= how.wrap[i] == 4 || how.wrap[i] == 6;
+    p->border_at = (u32)get(p->key.state, SAM_BorderColorPointer);
+    p->border = how.border;
     p->shadow = how.shadow;
     p->reduction = how.reduces ? how.reduction : 0;
     p->texels = how.texels;
@@ -358,14 +422,24 @@ static void make(struct plan *p, struct worker *w, const struct user *user, cons
     }
   }
   p->blocks = p->format->codec != PLAIN;
+  p->block_format = (u32)s->format->number << 1 | p->format->srgb;
   p->calm = true;
+  if (k->kind == ASK_SIZE) {
+    if (s->type == TYPE_BUFFER) return;
+    p->deep = s->type == TYPE_3D;
+    p->axes = s->type == TYPE_1D ? 1 : 2;
+    p->one_level = s->levels == 1;
+    measure(p, s);
+    ways(p);
+    p->good = true;
+    return;
+  }
   if (!p->blocks)
     for (u32 i = 0; i < 4; i++) {
       if (!component_of(p->format, i, &p->c[i])) return;
       p->calm &= p->c[i].made <= PART || p->c[i].made == TABLE;
     }
-  p->eights = !p->blocks && s->bytes == 4;
-  for (u32 i = 0; i < 4 && p->eights; i++) p->eights &= p->c[i].made == PART && p->c[i].bits == 8;
+  measure(p, s);
   if (!lay(p, s)) return;
 
   // How it's filtered.
@@ -395,19 +469,17 @@ static void make(struct plan *p, struct worker *w, const struct user *user, cons
     p->probes = p->leveled && p->min == 2 && p->changes;
   } else
     p->leveled = (p->mip != 0 && s->levels > 1) || p->min != p->mag;
-  // (Whole numbers between levels are taken for floats, and most of them are none: which one comes of two of those is the compiler's to say.)
-  if (!s->floats && p->mip == 3 && s->levels > 1) return;
+  // (Whole numbers between levels, or of several probes, are taken for floats, and most of them are none: which one comes of two of those is
+  // the compiler's to say.)
+  if (!s->floats && ((p->mip == 3 && s->levels > 1) || p->probes)) return;
+  p->moves = p->move != NONE || (h2 & 0xfff) != 0;
+  ways(p);
   p->good = true;
 }
 
 // ------------------------------------------------------------------ vectors
 
 #pragma clang attribute push(__attribute__((target("arch=x86-64-v3"))), apply_to = function)
-#define INLINE static inline __attribute__((always_inline))
-
-typedef float floats __attribute__((vector_size(32)));
-typedef i32 ints __attribute__((vector_size(32)));
-typedef u32 uints __attribute__((vector_size(32)));
 
 INLINE floats all(float x) { return (floats)_mm256_set1_ps(x); }
 INLINE ints whole_all(i32 x) { return (ints)_mm256_set1_epi32(x); }
@@ -452,19 +524,13 @@ struct spots {
   floats u, v, r, ref;
   ints layer, move[3];
 };
-/** What the level is like that each lane looks at. */
-struct sizes {
-  ints w, h, d, x, y, z;
-};
-INLINE void sizes_of(const struct plan *p, ints level, struct sizes *s) {
-  if (p->one_level) {
-    const u32 l = p->first_level;
-    s->w = whole_all((i32)p->w[l]), s->h = whole_all((i32)p->h[l]), s->d = whole_all((i32)p->d[l]);
-    s->x = whole_all((i32)p->x[l]), s->y = whole_all((i32)p->y[l]), s->z = whole_all((i32)p->z[l]);
-    return;
-  }
-  s->w = look_up(p->w, level), s->h = look_up(p->h, level), s->d = look_up(p->d, level);
-  s->x = look_up(p->x, level), s->y = look_up(p->y, level), s->z = look_up(p->z, level);
+/** Each lane's level, whose numbers are put in `to` if they aren't all the same one's. */
+INLINE const struct sizes *sizes_of(const struct plan *p, ints level, struct sizes *to) {
+  if (p->one_level) return &p->only;
+  to->w = look_up(p->w, level), to->h = look_up(p->h, level), to->d = look_up(p->d, level);
+  to->x = look_up(p->x, level), to->y = look_up(p->y, level), to->z = look_up(p->z, level);
+  to->fw = to_floats(to->w), to->fh = to_floats(to->h);
+  return to;
 }
 
 /** A parameter of lanes from `from` on, as it is in registers. */
@@ -520,34 +586,36 @@ INLINE ints wrapped(u32 mode, ints x, ints n, bool power) {
   return choose_whole(out, y, x);
 }
 /** The two texels a place is between, and how far it is from the first: in 1/256. */
-INLINE void between(floats x, ints move, ints *first, floats *part) {
+INLINE void between(floats x, ints *first, floats *part) {
   // floor((x - 0.5) * 256 + 0.5), without what's lost of a small number beside a large one.
   const floats y = x * 256, whole = down(y);
   const ints fixed = to_ints(whole) - (ints)(y - whole >= 0.5f) - 128;
-  *first = (fixed >> 8) + move;
+  *first = fixed >> 8;
   *part = to_floats(fixed & 255) * (1.0f / 256);
 }
 /** Which lanes' coordinates are near enough for all this. */
 INLINE ints not_far(floats x) { return (x >= -100000.0f) & (x < 100000.0f); }
 
 INLINE uints spread(const struct spreading *s, uints x) {
-  return up_by(x & s->mask[0], s->up[0]) | up_by(x & s->mask[1], s->up[1]) | up_by(x & s->mask[2], s->up[2]) | up_by(x & s->mask[3], s->up[3]);
+  return (uints)_mm256_sll_epi32((__m256i)(x & s->mask[0]), s->up[0]) | (uints)_mm256_sll_epi32((__m256i)(x & s->mask[1]), s->up[1]) |
+         (uints)_mm256_sll_epi32((__m256i)(x & s->mask[2]), s->up[2]) | (uints)_mm256_sll_epi32((__m256i)(x & s->mask[3]), s->up[3]);
 }
 /** What a texel's column (or a block's) adds to its address, and what its row does. */
-INLINE uints column(const struct plan *p, ints x, bool tiled) {
+INLINE uints column(const struct plan *p, ints x) {
   const uints at = up_by((uints)x, p->bytes_log2);
-  if (!tiled) return at;
+  if (!p->tiled) return at;
   return up_by(down_by(at, p->tile_across), p->tile_bits) | spread(&p->across, at);
 }
-INLINE uints row(const struct plan *p, ints y, ints z, bool tiled) {
+INLINE uints row(const struct plan *p, ints y, ints z) {
   uints in = {0}, deep = (uints)z;
-  if (tiled && p->tile_deep > 0) {
+  if (p->tile_deep > 0) {
     in = spread(&p->deeper, deep);
     deep = down_by(deep, p->tile_deep);
   }
   const uints at = deep * p->layer + (uints)y;
-  if (!tiled) return at * p->stride;
-  return down_by(at, p->tile_down) * p->stride + (in | spread(&p->down, at));
+  // (The base's part of a page is in here, too.)
+  if (!p->tiled) return at * p->stride + p->skip;
+  return down_by(at, p->tile_down) * p->stride + (in | spread(&p->down, at)) + p->skip;
 }
 
 // ------------------------------------------------------------------- memory
@@ -670,21 +738,24 @@ INLINE floats made(const struct plan *p, const struct component *c, const uints 
 }
 /** One of the texels of four bytes that there's most of. */
 INLINE floats eighth(const struct plan *p, u32 i, uints w) {
+  if (i == 3 && p->c[3].made == ALL) return all(1);
   return part_of(to_floats((ints)(down_by(w, p->c[i].at) & 255)), 0x1.010102p-8f, -0x1.fdfdfep-33f);
 }
 
 /** A block's texels, decoded: kept, by its bytes, which are looked at each time. */
-static const float *block_texels(const struct plan *p, const u8 *from) {
-  u64 b[2] = {0};
-  memcpy(b, from, p->bytes);
-  const u32 format = p->s->format->number << 1 | p->format->srgb;
-  const u64 hash = (b[0] ^ b[1] * 0x9e3779b97f4a7c15u ^ format) * 0xff51afd7ed558ccdu;
-  struct block *const k = &mine->block[hash >> 54];
-  if (k->bytes[0] != b[0] || k->bytes[1] != b[1] || k->format != format + 1) {
-    k->bytes[0] = b[0], k->bytes[1] = b[1], k->format = format + 1;
-    for (u32 i = 0; i < 16; i++) block_decode(p->format, from, i % 4, i / 4, (union texel *)(void *)k->t[i]);
-  }
-  return k->t[0];
+static __attribute__((noinline)) const union texel *new_block(const struct plan *p, struct block *b, __m128i bytes) {
+  _mm_store_si128(&b->bytes, bytes);
+  b->format = p->block_format;
+  block_decode_all(p->format, (const u8 *)&b->bytes, b->t);
+  return b->t;
+}
+INLINE const union texel *block_texels(const struct plan *p, const u8 *from) {
+  const __m128i bytes = p->bytes == 8 ? _mm_loadu_si64(from) : _mm_loadu_si128((const __m128i *)(const void *)from);
+  const u64 low = (u64)_mm_cvtsi128_si64(bytes), high = (u64)_mm_extract_epi64(bytes, 1);
+  struct block *const b = &mine->block[(low ^ high * 0x9e3779b97f4a7c15u) * 0xff51afd7ed558ccdu >> 54];
+  const __m128i differ = _mm_xor_si128(bytes, b->bytes);
+  if (b->format != p->block_format || !_mm_testz_si128(differ, differ)) return new_block(p, b, bytes);
+  return b->t;
 }
 /** The components that are asked for of a corner's texels. sub: which of a block's. */
 INLINE void texels(const struct plan *p, const u8 *at[8], u32 lanes, ints sub, floats t[4]) {
@@ -695,7 +766,7 @@ INLINE void texels(const struct plan *p, const u8 *at[8], u32 lanes, ints sub, f
     u32 which[8];
     _mm256_storeu_si256((__m256i *)(void *)which, (__m256i)sub);
     const u8 *last = NULL;
-    const float *block = NULL;
+    const union texel *block = NULL;
     for (u32 l = 0; l < 8; l++) {
       if (!(lanes >> l & 1)) one[l] = _mm_setzero_ps();
       else {
@@ -703,7 +774,7 @@ INLINE void texels(const struct plan *p, const u8 *at[8], u32 lanes, ints sub, f
           last = at[l];
           block = block_texels(p, last);
         }
-        one[l] = _mm_loadu_ps(block + which[l] * 4);
+        one[l] = _mm_loadu_ps(block[which[l]].f);
       }
       at[l] = (const u8 *)&one[l];
     }
@@ -712,10 +783,6 @@ INLINE void texels(const struct plan *p, const u8 *at[8], u32 lanes, ints sub, f
     return;
   }
   words(at, p->bytes, w);
-  if (p->eights) {
-    for (u32 i = 0; i < 4; i++) t[i] = eighth(p, i, w[0]);
-    return;
-  }
   for (u32 i = 0; i < 4; i++)
     if (p->wants >> i & 1) t[i] = made(p, &p->c[i], w);
 }
@@ -723,67 +790,372 @@ INLINE void texels(const struct plan *p, const u8 *at[8], u32 lanes, ints sub, f
 // ------------------------------------------------------------------- levels
 
 /** sampler.c's quick_at(): of a flat picture, whose texels are all there. Gives the lanes whose texels aren't. */
-INLINE u32 quick(struct call *k, const struct spots *q, const struct sizes *s, u32 lanes, bool linear, floats out[4], bool tiled, bool eights) {
+static u32 quick(struct call *k, const struct spots *q, const struct sizes *s, u32 lanes, bool linear, floats out[4]) {
   const struct plan *const p = k->p;
-  const floats u = p->texels ? q->u : q->u * to_floats(s->w), v = p->texels ? q->v : q->v * to_floats(s->h);
+  const floats u = p->texels ? q->u : q->u * s->fw, v = p->texels ? q->v : q->v * s->fh;
   const u32 far = lanes & ~bits_of(not_far(u) & not_far(v));
   k->odd |= far;
   lanes &= ~far;
   const ints z = q->layer + (i32)p->first_layer;
   u32 there = lanes;
   struct corner c[4];
+  const u8 *at[4][8];
+  uints w[4][4];
   if (!linear) {
     const ints x = wrapped(p->wrap[0], to_ints(down(u)) + q->move[0], s->w, p->power[0]), y = wrapped(p->wrap[1], to_ints(down(v)) + q->move[1], s->h, p->power[1]);
     if (p->bordered) there &= ~bits_of(x | y);
-    c[0] = (struct corner){column(p, x + s->x, tiled) + row(p, y + s->y, z, tiled) + p->skip, there};
-    const u8 *at[1][8];
+    c[0] = (struct corner){column(p, x + s->x) + row(p, y + s->y, z), there};
     if (!find(k, c, 1, at)) return 0;
-    uints w[4];
-    words(at[0], eights ? 4 : p->bytes, w);
+    words(at[0], p->bytes, w[0]);
     for (u32 i = 0; i < 4; i++)
-      if (p->wants >> i & 1) out[i] = eights ? eighth(p, i, w[0]) : made(p, &p->c[i], w);
+      if (p->wants >> i & 1) out[i] = made(p, &p->c[i], w[0]);
     return lanes & ~there;
   }
   ints x, y;
   floats px, py;
-  between(u, q->move[0], &x, &px);
-  between(v, q->move[1], &y, &py);
+  between(u, &x, &px);
+  between(v, &y, &py);
+  x += q->move[0], y += q->move[1];
   const ints x1 = wrapped(p->wrap[0], x + 1, s->w, p->power[0]), y1 = wrapped(p->wrap[1], y + 1, s->h, p->power[1]);
   x = wrapped(p->wrap[0], x, s->w, p->power[0]);
   y = wrapped(p->wrap[1], y, s->h, p->power[1]);
   if (p->bordered) there &= ~bits_of(x | y | x1 | y1);
-  const uints c0 = column(p, x + s->x, tiled) + p->skip, c1 = column(p, x1 + s->x, tiled) + p->skip, r0 = row(p, y + s->y, z, tiled),
-              r1 = row(p, y1 + s->y, z, tiled);
+  const uints c0 = column(p, x + s->x), c1 = column(p, x1 + s->x), r0 = row(p, y + s->y, z), r1 = row(p, y1 + s->y, z);
   c[0] = (struct corner){r0 + c0, there};
   c[1] = (struct corner){r0 + c1, there};
   c[2] = (struct corner){r1 + c0, there};
   c[3] = (struct corner){r1 + c1, there};
-  const u8 *at[4][8];
   if (!find(k, c, 4, at)) return 0;
-  uints w[4][4];
-  if (p->calm && none((ints)(px + py) & mask_of(there))) {
-    // (Not between any: pixels that are as large as texels. The others' pages were asked for all the same.)
-    words(at[0], eights ? 4 : p->bytes, w[0]);
-    for (u32 i = 0; i < 4; i++)
-      if (p->wants >> i & 1) out[i] = eights ? eighth(p, i, w[0][0]) : made(p, &p->c[i], w[0]);
-    return lanes & ~there;
-  }
-  for (u32 i = 0; i < 4; i++) words(at[i], eights ? 4 : p->bytes, w[i]);
+  for (u32 i = 0; i < 4; i++) words(at[i], p->bytes, w[i]);
   const floats qx = 1 - px, qy = 1 - py;
   for (u32 i = 0; i < 4; i++) {
     if (!(p->wants >> i & 1)) continue;
     floats t[4];
-    for (u32 n = 0; n < 4; n++) t[n] = eights ? eighth(p, i, w[n][0]) : made(p, &p->c[i], w[n]);
+    for (u32 n = 0; n < 4; n++) t[n] = made(p, &p->c[i], w[n]);
     out[i] = (t[0] * qx + t[1] * px) * qy + (t[2] * qx + t[3] * px) * py;
   }
   return lanes & ~there;
 }
-static u32 quick_eights(struct call *k, const struct spots *q, const struct sizes *s, u32 lanes, bool linear, floats out[4]) {
-  return quick(k, q, s, lanes, linear, out, true, true);
+
+// What most messages are: all the texels are there, near each other, and in memory that's in one piece.
+
+/** How texels are read and taken apart: four bytes that are each a component, four halves, or whatever of so many bytes. */
+enum reading { EIGHTS, HALVES, UP_TO_4, OF_8, OF_16, BLOCKS_OF_TEXELS };
+/** The page of eight lanes' first texel, less how far it is from the surface's base; all the others' have to be beside it in the same way. NULL: they aren't. */
+static __attribute__((noinline)) const u8 *other_pages(struct call *k, const uints *at, u32 n, u32 lanes, const u8 *base, u32 page) {
+  u32 left = n == 1 ? lanes : lanes * 0x01010101u, last = page;
+  uints of[4];
+  for (u32 i = 0; i < n; i++) of[i] = at[i] >> 12;
+  for (;;) {
+    u32 same = 0;
+    for (u32 i = 0; i < n; i++) same |= bits_of((ints)(of[i] == last)) << 8 * i;
+    left &= ~same;
+    if (left == 0) return base;
+    const u32 next = (u32)__builtin_ctz(left);
+    last = of[next / 8][next % 8];
+    const u8 *p = page_at(k, last);
+    if (p == NULL || p != base + (u64)last * PAGE) return NULL;
+  }
 }
-static u32 quick_any(struct call *k, const struct spots *q, const struct sizes *s, u32 lanes, bool linear, floats out[4]) {
-  return k->p->tiled ? quick(k, q, s, lanes, linear, out, true, false) : quick(k, q, s, lanes, linear, out, false, false);
+INLINE const u8 *in_one(struct call *k, const uints *at, u32 n, u32 lanes) {
+  const uints first = (uints)_mm256_permutevar8x32_epi32((__m256i)at[0], (__m256i)whole_all(__builtin_ctz(lanes)));
+  const u32 page = (u32)_mm256_extract_epi32((__m256i)first, 0) / PAGE;
+  const u8 *p = page_at(k, page);
+  if (p == NULL) return NULL;
+  p -= (u64)page * PAGE;
+  uints differ = at[0] ^ first;
+  for (u32 i = 1; i < n; i++) differ |= at[i] ^ first;
+  if ((bits_of((ints)(differ >= PAGE)) & lanes) == 0) return p;
+  return other_pages(k, at, n, lanes, p, page);
 }
+/** Lanes that aren't there have places like the others': where the first one's is. */
+INLINE uints only_those(uints at, u32 lanes) {
+  if (lanes == 255) return at;
+  const uints first = (uints)_mm256_permutevar8x32_epi32((__m256i)at, (__m256i)whole_all(__builtin_ctz(lanes)));
+  return (uints)choose_whole(mask_of(lanes), (ints)at, (ints)first);
+}
+/** Four bytes for each lane. (Quicker than the CPU's own gathering.) */
+INLINE uints words_at(const u8 *base, uints at) {
+  u64 two[4];
+  _mm256_storeu_si256((__m256i *)(void *)two, (__m256i)at);
+  __m128i a = _mm_loadu_si32(base + (u32)two[0]), b = _mm_loadu_si32(base + (u32)two[2]);
+  a = _mm_insert_epi32(a, *(const int *)(const void *)(base + (two[0] >> 32)), 1);
+  a = _mm_insert_epi32(a, *(const int *)(const void *)(base + (u32)two[1]), 2);
+  a = _mm_insert_epi32(a, *(const int *)(const void *)(base + (two[1] >> 32)), 3);
+  b = _mm_insert_epi32(b, *(const int *)(const void *)(base + (two[2] >> 32)), 1);
+  b = _mm_insert_epi32(b, *(const int *)(const void *)(base + (u32)two[3]), 2);
+  b = _mm_insert_epi32(b, *(const int *)(const void *)(base + (two[3] >> 32)), 3);
+  return (uints)_mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1);
+}
+INLINE __m128i pair_at(const u8 *a, const u8 *b) { return (__m128i)_mm_loadh_pi((__m128)_mm_loadu_si64(a), (const __m64 *)(const void *)b); }
+/** Eight texels of eight bytes: the first four, and the others. */
+INLINE void longs_at(const u8 *base, uints at, __m256i *a, __m256i *b) {
+  u32 o[8];
+  _mm256_storeu_si256((__m256i *)(void *)o, (__m256i)at);
+  // (0, 1, 4, 5 and 2, 3, 6, 7: as both who use them want it.)
+  *a = _mm256_inserti128_si256(_mm256_castsi128_si256(pair_at(base + o[0], base + o[1])), pair_at(base + o[4], base + o[5]), 1);
+  *b = _mm256_inserti128_si256(_mm256_castsi128_si256(pair_at(base + o[2], base + o[3])), pair_at(base + o[6], base + o[7]), 1);
+}
+/** Eight lanes' texels, as words that made() takes. */
+INLINE void raw_at(const struct plan *p, const u8 *base, uints at, enum reading how, uints w[4]) {
+  if (how == EIGHTS || (how == UP_TO_4 && p->bytes == 4)) w[0] = words_at(base, at);
+  else if (how == UP_TO_4) w[0] = (uints)_mm256_srlv_epi32((__m256i)words_at(base, at & ~3u), (__m256i)((at & 3) << 3));
+  else if (how == OF_16) {
+    u32 o[8];
+    _mm256_storeu_si256((__m256i *)(void *)o, (__m256i)at);
+    const u8 *to[8];
+    for (u32 l = 0; l < 8; l++) to[l] = base + o[l];
+    turned(to, w);
+  } else {
+    __m256i a, b;
+    longs_at(base, at, &a, &b);
+    w[0] = (uints)_mm256_shuffle_ps((__m256)a, (__m256)b, 0x88);
+    w[1] = (uints)_mm256_shuffle_ps((__m256)a, (__m256)b, 0xdd);
+  }
+}
+/** Eight texels of four halves, each component by itself. */
+INLINE void halves_at(const u8 *base, uints at, floats t[4]) {
+  __m256i a, b;
+  longs_at(base, at, &a, &b);
+  const __m256i pairs = _mm256_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15, 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15);
+  a = _mm256_shuffle_epi8(a, pairs);
+  b = _mm256_shuffle_epi8(b, pairs);
+  const __m256i rg = _mm256_permute4x64_epi64(_mm256_unpacklo_epi32(a, b), 0xd8), ba = _mm256_permute4x64_epi64(_mm256_unpackhi_epi32(a, b), 0xd8);
+  t[0] = (floats)_mm256_cvtph_ps(_mm256_castsi256_si128(rg));
+  t[1] = (floats)_mm256_cvtph_ps(_mm256_extracti128_si256(rg, 1));
+  t[2] = (floats)_mm256_cvtph_ps(_mm256_castsi256_si128(ba));
+  t[3] = (floats)_mm256_cvtph_ps(_mm256_extracti128_si256(ba, 1));
+}
+/** Texels as they are. */
+INLINE void as_they_are(const struct plan *p, const u8 *base, uints at, enum reading how, floats out[4]) {
+  if (how == HALVES) {
+    halves_at(base, at, out);
+    // (A half that's no number may be one of those that the CPU changes.)
+    const floats none_of = (out[0] - out[0]) + (out[1] - out[1]) + (out[2] - out[2]) + (out[3] - out[3]);
+    if (bits_of(none_of != none_of) == 0) return;
+    how = OF_8;
+  }
+  uints w[4];
+  raw_at(p, base, at, how, w);
+  for (u32 i = 0; i < 4; i++)
+    if (p->wants >> i & 1) out[i] = how == EIGHTS ? eighth(p, i, w[0]) : made(p, &p->c[i], w);
+}
+/** Texels of blocks: where theirs are, and which of a block's they are. */
+INLINE void blocks_at(const struct plan *p, const u8 *base, uints at, ints which, floats t[4]) {
+  __m128 one[8];
+  u32 o[8], i[8];
+  _mm256_storeu_si256((__m256i *)(void *)o, (__m256i)at);
+  _mm256_storeu_si256((__m256i *)(void *)i, (__m256i)which);
+  // (Copied, as the next one's block may take the place of this one's.)
+  u32 last = o[0];
+  const union texel *block = block_texels(p, base + last);
+  one[0] = _mm_loadu_ps(block[i[0]].f);
+  for (u32 l = 1; l < 8; l++) {
+    if (o[l] != last) {
+      last = o[l];
+      block = block_texels(p, base + last);
+    }
+    one[l] = _mm_loadu_ps(block[i[l]].f);
+  }
+  const u8 *to[8];
+  for (u32 l = 0; l < 8; l++) to[l] = (const u8 *)&one[l];
+  uints w[4];
+  turned(to, w);
+  for (u32 l = 0; l < 4; l++) t[l] = (floats)w[l];
+}
+/** Texels of a corner, whichever way. */
+INLINE void corner_at(const struct plan *p, const u8 *base, uints at, ints which, enum reading how, floats t[4]) {
+  if (how == BLOCKS_OF_TEXELS) {
+    blocks_at(p, base, at, which, t);
+    return;
+  }
+  uints w[4];
+  raw_at(p, base, at, how, w);
+  for (u32 i = 0; i < 4; i++)
+    if (p->wants >> i & 1) t[i] = made(p, &p->c[i], w);
+}
+INLINE floats compared(u32 function, floats t, floats ref);
+/** Where a texel's column or row is, or its block's. */
+INLINE ints whose(ints x, enum reading how) { return how == BLOCKS_OF_TEXELS ? x >> 2 : x; }
+/**
+ * A level of a flat picture or a cube's face. sums: filtered as sampler.c's level_at() does it, where what counts for nothing isn't looked at;
+ * else as its quick_at() does.
+ */
+INLINE bool eager(struct call *k, const struct spots *q, const struct sizes *s, u32 lanes, bool linear, floats out[4], enum reading how, bool sums) {
+  const struct plan *const p = k->p;
+  floats u = q->u, v = q->v;
+  if (!p->texels) u *= s->fw, v *= s->fh;
+  // (As whole numbers, what's no float is larger than any.)
+  const uints far = (uints)_mm256_max_epu32(_mm256_and_si256((__m256i)u, _mm256_set1_epi32(0x7fffffff)), _mm256_and_si256((__m256i)v, _mm256_set1_epi32(0x7fffffff)));
+  if ((bits_of((ints)far > 0x47c34fff) & lanes) != 0) return false;
+  const ints z = q->layer + (i32)p->first_layer;
+  ints x, y;
+  floats px, py;
+  if (linear) between(u, &x, &px), between(v, &y, &py);
+  else x = to_ints(down(u)), y = to_ints(down(v));
+  if (p->moves) x += q->move[0], y += q->move[1];
+  const i32 more = linear ? 1 : 0;
+  ints x1 = x + 1, y1 = y + 1;
+  const bool inside = (bits_of(x | y | (s->w - 1 - more - x) | (s->h - 1 - more - y)) & lanes) == 0;
+  if (!inside) {
+    if (p->cube) return false;
+    x = wrapped(p->wrap[0], x, s->w, p->power[0]);
+    y = wrapped(p->wrap[1], y, s->h, p->power[1]);
+    if (linear) {
+      x1 = wrapped(p->wrap[0], x1, s->w, p->power[0]);
+      y1 = wrapped(p->wrap[1], y1, s->h, p->power[1]);
+    } else x1 = x, y1 = y;
+    if (p->bordered && (bits_of(x | y | x1 | y1) & lanes) != 0) return false;
+  }
+  const uints c0 = column(p, whose(x, how) + s->x), r0 = row(p, whose(y, how) + s->y, z);
+  uints at[4];
+  at[0] = only_those(r0 + c0, lanes);
+  if (!linear) {
+    const u8 *const base = in_one(k, at, 1, lanes);
+    if (base == NULL) return false;
+    if (sums) corner_at(p, base, at[0], (y & 3) << 2 | (x & 3), how, out);
+    else as_they_are(p, base, at[0], how, out);
+    if (p->compares) out[0] = compared(p->shadow, out[0], q->ref);
+    return true;
+  }
+  // (A column further: the bits between a column's are made ones, so that what's carried goes through them.)
+  const uints c1 = how == BLOCKS_OF_TEXELS || !inside ? column(p, whose(x1, how) + s->x) : p->tiled ? (c0 + p->next) & p->keep : c0 + p->bytes;
+  const uints r1 = row(p, whose(y1, how) + s->y, z);
+  const floats qx = 1 - px, qy = 1 - py;
+  at[1] = r0 + c1, at[2] = r1 + c0, at[3] = r1 + c1;
+  if (sums) {
+    // (Lanes that a corner counts for nothing in have the first one's there, which they need anyhow: x and y are the nearer ones, but for a part of 0.)
+    const ints on_x = px == 0, on_y = py == 0;
+    at[1] = (uints)choose_whole(on_x, (ints)at[0], (ints)at[1]);
+    at[2] = (uints)choose_whole(on_y, (ints)at[0], (ints)at[2]);
+    at[3] = (uints)choose_whole(on_x | on_y, (ints)at[0], (ints)at[3]);
+  }
+  for (u32 n = 1; n < 4; n++) at[n] = only_those(at[n], lanes);
+  const u8 *const base = in_one(k, at, 4, lanes);
+  if (base == NULL) return false;
+  if (!sums && p->calm && (bits_of(px + py != 0) & lanes) == 0) {
+    // (Not between any: pixels that are as large as texels. The others' pages were asked for all the same.)
+    as_they_are(p, base, at[0], how, out);
+    return true;
+  }
+  floats t[4][4];
+  if (sums) {
+    const ints sx[2] = {x & 3, x1 & 3}, sy[2] = {(y & 3) << 2, (y1 & 3) << 2};
+    const floats weight[4] = {qx * qy, px * qy, qx * py, px * py};
+    floats sum[4] = {0};
+    for (u32 n = 0; n < 4; n++) {
+      corner_at(p, base, at[n], sy[n >> 1] | sx[n & 1], how, t[n]);
+      if (p->compares) t[n][0] = compared(p->shadow, t[n][0], q->ref);
+    }
+    for (u32 i = 0; i < 4; i++) {
+      if (!(p->wants >> i & 1)) continue;
+      // (What doesn't count isn't added even if it's no number: which matters only where there may be such.)
+      for (u32 n = 0; n < 4; n++) {
+        const floats part = t[n][i] * weight[n];
+        sum[i] += p->calm || p->compares ? part : (floats)((ints)part & (weight[n] != 0));
+      }
+      out[i] = sum[i];
+    }
+    return true;
+  }
+  if (how == HALVES) {
+    for (u32 n = 0; n < 4; n++) halves_at(base, at[n], t[n]);
+    for (u32 i = 0; i < 4; i++) out[i] = (t[0][i] * qx + t[1][i] * px) * qy + (t[2][i] * qx + t[3][i] * px) * py;
+    return true;
+  }
+  uints w[4][4];
+  for (u32 n = 0; n < 4; n++) raw_at(p, base, at[n], how, w[n]);
+  for (u32 i = 0; i < 4; i++) {
+    if (!(p->wants >> i & 1)) continue;
+    floats e[4];
+    for (u32 n = 0; n < 4; n++) e[n] = how == EIGHTS ? eighth(p, i, w[n][0]) : made(p, &p->c[i], w[n]);
+    out[i] = (e[0] * qx + e[1] * px) * qy + (e[2] * qx + e[3] * px) * py;
+  }
+  return true;
+}
+/** Has f do eight lanes at a time. */
+INLINE void by_eight(struct call *k, u32 lanes, answer *out, void (*f)(struct call *k, u32 from, u32 lanes, floats out[4])) {
+  u32 odd = 0;
+  for (u32 from = 0; from < k->p->lanes && !k->missing; from += 8) {
+    if ((lanes >> from & 255) == 0) continue;
+    k->odd = 0;
+    f(k, from, lanes >> from & 255, out[from / 8]);
+    odd |= k->odd << from;
+  }
+  k->odd = odd;
+}
+static void sample_8(struct call *k, u32 from, u32 lanes, floats out[4]);
+INLINE ints layer_of(const struct plan *p, floats r);
+/** One level, and one filter whether it's larger or smaller: how large it's drawn doesn't matter. */
+INLINE void flat(struct call *k, u32 lanes, answer *out, enum reading how, bool sums) {
+  const struct plan *const p = k->p;
+  const float *const u = (const float *)(const void *)register_at(k, p->u), *const v = (const float *)(const void *)register_at(k, p->v),
+              *const r = (const float *)(const void *)register_at(k, p->r), *const ref = (const float *)(const void *)register_at(k, p->ref);
+  struct spots q;
+  q.layer = whole_all(0);
+  u32 odd = 0;
+  for (u32 from = 0; from < p->lanes; from += 8) {
+    const u32 those = lanes >> from & 255;
+    if (those == 0) continue;
+    q.u = (floats)_mm256_loadu_ps(u + from);
+    q.v = (floats)_mm256_loadu_ps(v + from);
+    if (p->array) q.layer = layer_of(p, (floats)_mm256_loadu_ps(r + from));
+    if (p->compares) q.ref = (floats)_mm256_loadu_ps(ref + from);
+    if (eager(k, &q, &p->only, those, p->min != 0 && p->floats, out[from / 8], how, sums)) continue;
+    k->odd = 0;
+    sample_8(k, from, those, out[from / 8]);
+    if (k->missing) return;
+    odd |= k->odd << from;
+  }
+  k->odd = odd;
+}
+/** Texels by their numbers, if all of them are there. */
+static void fetch_8(struct call *k, u32 from, u32 lanes, floats out[4]);
+INLINE void flat_fetch(struct call *k, u32 lanes, answer *out, enum reading how) {
+  const struct plan *const p = k->p;
+  const struct sizes *const s = &p->only;
+  for (u32 from = 0; from < p->lanes && !k->missing; from += 8) {
+    const u32 those = lanes >> from & 255;
+    if (those == 0) continue;
+    const ints x = whole_number(k, p->u, from), y = whole_number(k, p->v, from), z = whole_number(k, p->r, from), level = whole_number(k, p->lod, from),
+               one = whole_number(k, p->sample, from);
+    const uints out_of = (uints)(x | y | z | one | (s->w - 1 - x) | (s->h - 1 - y) | (s->d - 1 - z) | ((i32)p->samples - 1 - one));
+    if (((bits_of((ints)out_of) | ~bits_of(level == 0)) & those) == 0) {
+      uints at = column(p, whose(x, how) + s->x) + row(p, whose(y, how) + s->y, z + (i32)p->first_layer);
+      if (p->samples > 1) at += spread(&p->deeper, (uints)one);
+      at = only_those(at, those);
+      const u8 *const base = in_one(k, &at, 1, those);
+      if (base != NULL) {
+        if (how == BLOCKS_OF_TEXELS) blocks_at(p, base, at, (y & 3) << 2 | (x & 3), out[from / 8]);
+        else as_they_are(p, base, at, how, out[from / 8]);
+        continue;
+      }
+    }
+    fetch_8(k, from, those, out[from / 8]);
+  }
+}
+#define FILTERED(NAME, HOW, SUMS)                                                                                                  \
+  static bool eager_##NAME(struct call *k, const struct spots *q, const struct sizes *s, u32 lanes, bool linear, floats out[4]) {  \
+    return eager(k, q, s, lanes, linear, out, HOW, SUMS);                                                                          \
+  }                                                                                                                                \
+  static void flat_##NAME(struct call *k, u32 lanes, answer *out) { flat(k, lanes, out, HOW, SUMS); }
+#define FETCHED(HOW) \
+  static void fetch_##HOW(struct call *k, u32 lanes, answer *out) { flat_fetch(k, lanes, out, HOW); }
+FILTERED(EIGHTS, EIGHTS, false)
+FILTERED(HALVES, HALVES, false)
+FILTERED(UP_TO_4, UP_TO_4, false)
+FILTERED(OF_8, OF_8, false)
+FILTERED(OF_16, OF_16, false)
+FILTERED(sum_UP_TO_4, UP_TO_4, true)
+FILTERED(sum_OF_8, OF_8, true)
+FILTERED(sum_OF_16, OF_16, true)
+FILTERED(sum_BLOCKS, BLOCKS_OF_TEXELS, true)
+FETCHED(EIGHTS)
+FETCHED(HALVES)
+FETCHED(UP_TO_4)
+FETCHED(OF_8)
+FETCHED(OF_16)
+FETCHED(BLOCKS_OF_TEXELS)
 
 /** sampler.c's compared(). */
 INLINE floats compared(u32 function, floats t, floats ref) {
@@ -834,7 +1206,7 @@ static bool texels_at(struct call *k, const struct sizes *s, const struct places
       x >>= 2, y >>= 2;
     }
     const ints z = q[i].z + s->z + (i32)p->first_layer;
-    c[i].at = p->tiled ? column(p, x + s->x, true) + row(p, y + s->y, z, true) + p->skip : column(p, x + s->x, false) + row(p, y + s->y, z, false) + p->skip;
+    c[i].at = column(p, x + s->x) + row(p, y + s->y, z);
     c[i].lanes = q[i].lanes;
   }
   const u8 *at[8][8];
@@ -844,7 +1216,7 @@ static bool texels_at(struct call *k, const struct sizes *s, const struct places
     if (q[i].border != 0) {
       const ints border = mask_of(q[i].border);
       for (u32 e = 0; e < 4; e++)
-        if (p->wants >> e & 1) t[i][e] = choose(border, all(p->key.border.f[e]), t[i][e]);
+        if (p->wants >> e & 1) t[i][e] = choose(border, all(p->border.f[e]), t[i][e]);
     }
   }
   return true;
@@ -870,8 +1242,9 @@ static void level_any(struct call *k, const struct spots *q, const struct sizes 
     const u32 far = lanes & ~bits_of(not_far(x));
     k->odd |= far;
     lanes &= ~far;
-    if (linear) between(x, q->move[i], &first[i], &part[i]);
-    else first[i] = to_ints(down(x)) + q->move[i];
+    if (linear) between(x, &first[i], &part[i]);
+    else first[i] = to_ints(down(x));
+    first[i] += q->move[i];
     second[i] = first[i] + 1;
     if (p->cube) continue;
     first[i] = wrapped(p->wrap[i], first[i], n[i], p->power[i]);
@@ -910,16 +1283,18 @@ static void level_any(struct call *k, const struct spots *q, const struct sizes 
 /** One level at eight places. Lanes that aren't asked for have anything. */
 static void level_at(struct call *k, const struct spots *q, ints level, u32 lanes, bool linear, floats out[4]) {
   const struct plan *const p = k->p;
-  struct sizes s;
-  sizes_of(p, level, &s);
-  if (!p->quick) {
-    level_any(k, q, &s, lanes, linear, out);
+  struct sizes these;
+  const struct sizes *const s = sizes_of(p, level, &these);
+  if (p->eager == NULL) {
+    level_any(k, q, s, lanes, linear, out);
     return;
   }
-  const u32 rest = p->eights && p->tiled ? quick_eights(k, q, &s, lanes, linear, out) : quick_any(k, q, &s, lanes, linear, out);
+  if (p->eager(k, q, s, lanes, linear, out)) return;
+  if (k->missing) return;
+  const u32 rest = p->quick ? quick(k, q, s, lanes, linear, out) : lanes;
   if (rest == 0 || k->missing) return;
   floats more[4];
-  level_any(k, q, &s, rest, linear, more);
+  level_any(k, q, s, rest, linear, more);
   const ints those = mask_of(rest);
   for (u32 i = 0; i < 4; i++)
     if (p->wants >> i & 1) out[i] = choose(those, more[i], out[i]);
@@ -1117,7 +1492,7 @@ INLINE void sample_of(struct call *k, u32 from, u32 lanes, struct sample *a) {
     a->lod = held;
   }
 }
-static void sample(struct call *k, u32 from, u32 lanes, floats out[4]) {
+static void sample_8(struct call *k, u32 from, u32 lanes, floats out[4]) {
   const struct plan *const p = k->p;
   struct sample a;
   sample_of(k, from, lanes, &a);
@@ -1148,16 +1523,16 @@ static void sample(struct call *k, u32 from, u32 lanes, floats out[4]) {
     if (p->wants >> n & 1) out[n] = choose(alone, out[n], sum[n]);
 }
 /** One component of the four texels that would be between, the lower left one first, against the clock. */
-static void gather(struct call *k, u32 from, u32 lanes, floats out[4]) {
+static void gather_8(struct call *k, u32 from, u32 lanes, floats out[4]) {
   const struct plan *const p = k->p;
   struct sample a;
   sample_of(k, from, lanes, &a);
   ints level = whole_all((i32)p->first_level);
   if (p->leveled) level += to_ints((floats)((ints)choose(a.lod < p->last, even(a.lod), all(p->last)) & (a.lod > 0)));
-  struct sizes s;
-  sizes_of(p, level, &s);
+  struct sizes these;
+  const struct sizes *const s = sizes_of(p, level, &these);
   const floats c[2] = {a.at.u, a.at.v};
-  const ints n[2] = {s.w, s.h};
+  const ints n[2] = {s->w, s->h};
   ints first[2];
   for (u32 i = 0; i < 2; i++) {
     const u32 far = lanes & ~bits_of(not_far(c[i]) & not_far(c[i] * to_floats(n[i])));
@@ -1178,21 +1553,21 @@ static void gather(struct call *k, u32 from, u32 lanes, floats out[4]) {
   for (u32 i = 0; i < 4; i++) {
     at[i] = (struct places){first[0] + AROUND[i][0], first[1] + AROUND[i][1], a.at.layer, lanes, 0};
     if (p->cube) {
-      around(&at[i], lanes, s.w);
+      around(&at[i], lanes, s->w);
       continue;
     }
-    at[i].x = wrapped(p->wrap[0], at[i].x, s.w, p->power[0]);
-    at[i].y = wrapped(p->wrap[1], at[i].y, s.h, p->axes == 1 ? true : p->power[1]);
+    at[i].x = wrapped(p->wrap[0], at[i].x, s->w, p->power[0]);
+    at[i].y = wrapped(p->wrap[1], at[i].y, s->h, p->axes == 1 ? true : p->power[1]);
     at[i].border = lanes & bits_of(at[i].x | at[i].y);
     at[i].lanes &= ~at[i].border;
   }
   floats t[4][4];
-  if (!texels_at(k, &s, at, 4, t)) return;
+  if (!texels_at(k, s, at, 4, t)) return;
   const u32 one = (u32)__builtin_ctz(p->wants);
   for (u32 i = 0; i < 4; i++) out[i] = p->compares ? compared(p->shadow, t[i][0], a.at.ref) : t[i][one];
 }
 /** Texels as they are, by their numbers; what isn't there is 0. */
-static void fetch(struct call *k, u32 from, u32 lanes, floats out[4]) {
+static void fetch_8(struct call *k, u32 from, u32 lanes, floats out[4]) {
   const struct plan *const p = k->p;
   const ints x = whole_number(k, p->u, from);
   const u8 *at[1][8];
@@ -1210,28 +1585,82 @@ static void fetch(struct call *k, u32 from, u32 lanes, floats out[4]) {
   }
   const uints level = (uints)whole_number(k, p->lod, from), sample = (uints)whole_number(k, p->sample, from);
   ints good = (level < p->levels) & (sample < p->samples);
-  struct sizes s;
-  sizes_of(p, (ints)(level & (uints)good) + (i32)p->first_level, &s);
+  struct sizes these;
+  const struct sizes *const s = sizes_of(p, (ints)(level & (uints)good) + (i32)p->first_level, &these);
   struct places q = {.x = x + p->moved[0], .y = whole_number(k, p->v, from) + p->moved[1], .z = whole_number(k, p->r, from) + (p->deep ? p->moved[2] : 0)};
   if (p->axes == 1) {
     // (A line's layer is its second coordinate.)
     q.z = p->array ? q.y - p->moved[1] : whole_all(0);
     q.y = whole_all(0);
   }
-  good &= ((uints)q.x < (uints)s.w) & ((uints)q.y < (uints)s.h) & ((uints)q.z < (uints)s.d);
+  good &= ((uints)q.x < (uints)s->w) & ((uints)q.y < (uints)s->h) & ((uints)q.z < (uints)s->d);
   q.x &= good, q.y &= good, q.z &= good;
   q.lanes = lanes & bits_of(good);
   q.border = 0;
   if (p->samples == 1) {
-    if (!texels_at(k, &s, &q, 1, &t)) return;
+    if (!texels_at(k, s, &q, 1, &t)) return;
   } else {
     // (Those are in tiles of 64 KiB always, and are one level.)
-    c = (struct corner){column(p, q.x + s.x, true) + row(p, q.y + s.y, q.z + (i32)p->first_layer, true) + spread(&p->deeper, sample & (uints)good) + p->skip, q.lanes};
+    c = (struct corner){column(p, q.x + s->x) + row(p, q.y + s->y, q.z + (i32)p->first_layer) + spread(&p->deeper, sample & (uints)good), q.lanes};
     if (!find(k, &c, 1, at)) return;
     texels(p, at[0], q.lanes, x, t);
   }
   for (u32 i = 0; i < 4; i++)
     if (p->wants >> i & 1) out[i] = (floats)((ints)t[i] & good);
+}
+
+/** How large a level is, and how many there are. */
+static void size_8(struct call *k, u32 from, u32 lanes, floats out[4]) {
+  const struct plan *const p = k->p;
+  const uints level = (uints)whole_number(k, p->lod, from);
+  const ints good = level < p->levels, layers = whole_all(p->array ? (i32)p->layers : 0);
+  struct sizes these;
+  const struct sizes *const s = sizes_of(p, (ints)(level & (uints)good) + (i32)p->first_level, &these);
+  out[0] = (floats)(s->w & good);
+  out[1] = (floats)((p->axes == 1 ? layers : s->h) & good);
+  out[2] = (floats)((p->deep ? s->d : p->axes == 1 ? whole_all(0) : layers) & good);
+  out[3] = (floats)word_all(p->levels);
+}
+static void sample(struct call *k, u32 lanes, answer *out) { by_eight(k, lanes, out, sample_8); }
+static void gather(struct call *k, u32 lanes, answer *out) { by_eight(k, lanes, out, gather_8); }
+static void fetch(struct call *k, u32 lanes, answer *out) { by_eight(k, lanes, out, fetch_8); }
+static void size(struct call *k, u32 lanes, answer *out) { by_eight(k, lanes, out, size_8); }
+static void ways(struct plan *p) {
+  static const struct {
+    eager_fn *eager;
+    lanes_fn *flat;
+  } WAY[2][6] = {{[EIGHTS] = {eager_EIGHTS, flat_EIGHTS},
+                  [HALVES] = {eager_HALVES, flat_HALVES},
+                  [UP_TO_4] = {eager_UP_TO_4, flat_UP_TO_4},
+                  [OF_8] = {eager_OF_8, flat_OF_8},
+                  [OF_16] = {eager_OF_16, flat_OF_16}},
+                 {[EIGHTS] = {eager_sum_UP_TO_4, flat_sum_UP_TO_4},
+                  [HALVES] = {eager_sum_OF_8, flat_sum_OF_8},
+                  [UP_TO_4] = {eager_sum_UP_TO_4, flat_sum_UP_TO_4},
+                  [OF_8] = {eager_sum_OF_8, flat_sum_OF_8},
+                  [OF_16] = {eager_sum_OF_16, flat_sum_OF_16},
+                  [BLOCKS_OF_TEXELS] = {eager_sum_BLOCKS, flat_sum_BLOCKS}}};
+  static lanes_fn *const FETCH_WAY[] = {[EIGHTS] = fetch_EIGHTS, [HALVES] = fetch_HALVES, [UP_TO_4] = fetch_UP_TO_4, [OF_8] = fetch_OF_8, [OF_16] = fetch_OF_16,
+                                        [BLOCKS_OF_TEXELS] = fetch_BLOCKS_OF_TEXELS};
+  for (u32 i = 0; i < p->give_n; i++) {
+    p->give_at[i] = p->give[i] * (u32)sizeof(floats);
+    p->gives_numbers |= p->give[i] >= 4;
+  }
+  p->run = p->work == SAMPLE ? sample : p->work == FETCH ? fetch : p->work == GATHER ? gather : size;
+  if (p->work == ASK_SIZE) return;
+  bool eights = p->bytes == 4, halves = p->bytes == 8;
+  for (u32 i = 0; i < 4; i++) {
+    eights &= (p->c[i].made == PART && p->c[i].bits == 8) || (i == 3 && p->c[i].made == ALL && p->floats);
+    halves &= p->c[i].made == HALF && p->c[i].word * 32u + p->c[i].at == i * 16;
+  }
+  const enum reading how = p->blocks ? BLOCKS_OF_TEXELS : eights ? EIGHTS : halves ? HALVES : p->bytes <= 4 ? UP_TO_4 : p->bytes == 8 ? OF_8 : OF_16;
+  if (p->work == FETCH) {
+    if (p->s->type == TYPE_2D && p->one_level && !p->moves) p->run = FETCH_WAY[how];
+    return;
+  }
+  if (p->axes != 2 || p->reduction >= 2 || p->work != SAMPLE) return;
+  p->eager = WAY[!p->quick][how].eager;
+  if (!p->cube && p->one_level && !p->leveled && !p->probes && !p->moves && p->r_bits == 0 && !p->small) p->run = WAY[!p->quick][how].flat;
 }
 
 /** Halves of floats: sampler.c's, which has one kind of number that's none. */
@@ -1242,15 +1671,26 @@ INLINE __m128i to_halves(floats x) {
   const __m128i mask = _mm_packs_epi32(_mm256_castsi256_si128((__m256i)odd), _mm256_extracti128_si256((__m256i)odd, 1));
   return _mm_blendv_epi8(h, _mm_or_si128(_mm_and_si128(h, _mm_set1_epi16((short)0x8000)), _mm_set1_epi16(0x7e00)), mask);
 }
-INLINE void give(const struct plan *p, u8 *to, u32 from, u32 lanes, const floats out[4]) {
-  const ints mask = mask_of(lanes);
-  for (u32 i = 0; i < p->give_n; i++) {
-    const floats x = p->give[i] < 4 ? out[p->give[i]] : p->give[i] == 4 ? all(0) : (floats)word_all(p->one);
-    if (!p->small_back) {
-      float *const at = (float *)(void *)(to + i * p->back + from * 4);
-      _mm256_storeu_ps(at, lanes == 255 ? (__m256)x : (__m256)choose(mask, x, (floats)_mm256_loadu_ps(at)));
-      continue;
+INLINE void give(const struct plan *p, u8 *to, u32 from, u32 lanes, answer out) {
+  if (p->gives_numbers) out[4] = all(0), out[5] = (floats)word_all(p->one);
+  const u8 *const answers = (const u8 *)out;
+  if (!p->small_back) {
+    u8 *at = to + from * 4;
+    if (lanes == 255) {
+      for (u32 i = 0; i < p->give_n; i++, at += p->back) _mm256_storeu_ps((float *)(void *)at, *(const __m256 *)(const void *)(answers + p->give_at[i]));
+      return;
     }
+    const ints mask = mask_of(lanes);
+    for (u32 i = 0; i < p->give_n; i++, at += p->back) {
+      const floats was = (floats)_mm256_loadu_ps((const float *)(const void *)at);
+      _mm256_storeu_ps((float *)(void *)at, (__m256)choose(mask, *(const floats *)(const void *)(answers + p->give_at[i]), was));
+    }
+    return;
+  }
+  const ints mask = mask_of(lanes);
+  const __m128i narrow = _mm_packs_epi32(_mm256_castsi256_si128((__m256i)mask), _mm256_extracti128_si256((__m256i)mask, 1));
+  for (u32 i = 0; i < p->give_n; i++) {
+    const floats x = *(const floats *)(const void *)(answers + p->give_at[i]);
     __m128i h;
     if (p->floats) h = to_halves(x);
     else {
@@ -1258,7 +1698,6 @@ INLINE void give(const struct plan *p, u8 *to, u32 from, u32 lanes, const floats
       h = _mm_packus_epi32(_mm256_castsi256_si128(low), _mm256_extracti128_si256(low, 1));
     }
     __m128i *const at = (__m128i *)(void *)(to + i * p->back + from * 2);
-    const __m128i narrow = _mm_packs_epi32(_mm256_castsi256_si128((__m256i)mask), _mm256_extracti128_si256((__m256i)mask, 1));
     _mm_storeu_si128(at, _mm_blendv_epi8(_mm_loadu_si128(at), h, narrow));
   }
 }
@@ -1266,56 +1705,57 @@ INLINE void give(const struct plan *p, u8 *to, u32 from, u32 lanes, const floats
 bool sampler_lanes(struct card *c, struct thread *t, const struct message *m, const struct surface *s, bool *good) {
   const struct user *const user = t->of;
   struct worker *const w = user->w;
+  struct kept *all_kept = mine;
   if (w->reach.faulted || s->stamp == 0) return false;
-  if (mine == NULL) {
-    mine = aligned_alloc(64, (sizeof *mine + 63) / 64 * 64);
+  if (all_kept == NULL) {
+    all_kept = mine = aligned_alloc(64, (sizeof *mine + 63) / 64 * 64);
     memset(mine, 0, sizeof *mine);
   }
   // What the plan is for.
   const u32 desc = m->descriptor;
-  const bool header = desc >> 19 & 1;
-  const u32 *const head = (const u32 *)(const void *)m->from[0];
-  struct key key = {.stamp = s->stamp, .descriptor = desc & ~0xfffu, .sizes = m->from_grfs[0] | m->from_grfs[1] << 8 | m->to_grfs << 16,
-                    .width = m->width, .header = header ? head[2] : 0};
+  const u32 *const head = desc >> 19 & 1 ? (const u32 *)(const void *)m->from[0] : NULL;
+  const u32 sizes = m->from_grfs[0] | m->from_grfs[1] << 8 | m->to_grfs << 16 | m->width << 24, h2 = head != NULL ? head[2] : 0;
   const enum work work = KINDS[SAMPLER_TYPE(desc)].kind;
-  u64 state = 0;
-  if (work == SAMPLE || work == GATHER) {
-    state = (header ? user->shader->dynamic + (head[3] & ~31u) : user->shader->samplers) + FIELD(desc, 11, 8) * 16;
-    if (state % 16 != 0) return false;
-    const u8 *p = reach_look_at(&w->reach, state);
+  u64 at = 0;
+  __m128i state = _mm_setzero_si128();
+  if (work <= GATHER && work != FETCH) {
+    at = (head != NULL ? user->shader->dynamic + (head[3] & ~31u) : user->shader->samplers) + FIELD(desc, 11, 8) * 16;
+    const u8 *const p = at % 16 != 0 ? NULL : reach_look_at(&w->reach, at);
     if (p == NULL) return false;
-    memcpy(key.state, p, 16);
-    // (4 and 6 are the ones with a border.)
-    if ((get(key.state, SAM_TCXAddressControlMode) & 5) == 4 || (get(key.state, SAM_TCYAddressControlMode) & 5) == 4 ||
-        (get(key.state, SAM_TCZAddressControlMode) & 5) == 4) {
-      const u64 border = user->shader->dynamic + get(key.state, SAM_BorderColorPointer);
-      if (border % 16 != 0 || (p = reach_look_at(&w->reach, border)) == NULL) return false;
-      memcpy(&key.border, p, 16);
-    }
+    state = _mm_loadu_si128((const __m128i *)(const void *)p);
   }
-  const u64 hash = (key.stamp * 0x9e3779b97f4a7c15u ^ key.state[0] ^ (u64)key.state[3] << 20 ^ desc >> 12 ^ (u64)key.header << 7) * 0xff51afd7ed558ccdu;
-  struct plan *const p = &mine->plan[hash >> 58];
-  if (memcmp(&p->key, &key, sizeof key) != 0) {
-    p->key = key;
-    make(p, w, user, m, s, state);
+  // (Which one of a few samplers it is is in the first of these bits, and what else tells plans apart in the others.)
+  const u64 hash = (s->stamp * 0x9e3779b97f4a7c15u ^ desc >> 8 ^ (u64)h2 << 20) * 0xff51afd7ed558ccdu;
+  const u32 set = (u32)(hash >> 32) % (PLANS / SET);
+  const __m256i key = _mm256_inserti128_si256(_mm256_castsi128_si256(state), _mm_set_epi32(0, (i32)h2, (i32)sizes, (i32)(desc & ~0xfffu)), 1);
+  struct plan *p = NULL;
+  for (u32 i = 0; i < SET && p == NULL; i++) {
+    struct plan *const one = &all_kept->plan[set * SET + i];
+    if (one->key.stamp != s->stamp) continue;
+    const __m256i is = _mm256_loadu2_m128i((const __m128i *)(const void *)&one->key.descriptor, (const __m128i *)(const void *)one->key.state);
+    if (none((ints)_mm256_xor_si256(key, is))) p = one;
+  }
+  if (p == NULL) {
+    p = &all_kept->plan[set * SET + all_kept->next[set]++ % SET];
+    p->key = (struct key){.stamp = s->stamp, .descriptor = desc & ~0xfffu, .sizes = sizes, .header = h2};
+    _mm_storeu_si128((__m128i *)(void *)p->key.state, state);
+    make(p, w, user, m, s, at);
   }
   if (!p->good) return false;
-  if (s->type != TYPE_BUFFER) sampler_stale(w, t, s, KINDS[SAMPLER_TYPE(desc)].name);
+  if (p->frame) {
+    const u64 border = user->shader->dynamic + p->border_at;
+    const u8 *b = border % 16 != 0 ? NULL : reach_look_at(&w->reach, border);
+    if (b == NULL) return false;
+    memcpy(&p->border, b, 16);
+  }
+  if (p->stales && *surface_noted(s) != p->noted) sampler_stale(w, t, s, KINDS[SAMPLER_TYPE(desc)].name);
 
   struct call k = {.p = p, .r = &w->reach, .payload = {m->from[0], m->from[1]}, .first_n = m->from_grfs[0]};
-  const u32 lanes = m->lanes & (u32)((1ull << least(p->lanes, m->width)) - 1);
-  floats out[4][4];
-  u32 rest = 0;
-  for (u32 from = 0; from < p->lanes; from += 8) {
-    const u32 those = lanes >> from & 255;
-    if (those == 0) continue;
-    k.odd = 0;
-    if (p->work == SAMPLE) sample(&k, from, those, out[from / 8]);
-    else if (p->work == FETCH) fetch(&k, from, those, out[from / 8]);
-    else gather(&k, from, those, out[from / 8]);
-    if (k.missing) return false;
-    rest |= k.odd << from;
-  }
+  const u32 lanes = m->lanes & p->all;
+  answer out[4];
+  p->run(&k, lanes, out);
+  if (k.missing) return false;
+  const u32 rest = k.odd;
   *good = true;
   // (These first, as what comes back may go where the payload is.)
   if (rest != 0) {
@@ -1323,9 +1763,10 @@ bool sampler_lanes(struct card *c, struct thread *t, const struct message *m, co
     few.lanes = rest;
     *good = sampler_one_by_one(c, t, &few, s);
   }
+  const u32 done = lanes & ~rest;
   for (u32 from = 0; from < p->lanes; from += 8)
-    if ((lanes & ~rest) >> from & 255) give(p, m->to, from, (lanes & ~rest) >> from & 255, out[from / 8]);
-  if (key.header >> 23 & 1 && m->to_grfs > p->give_n * p->back / GRF_BYTES) memset(m->to + (m->to_grfs - 1) * GRF_BYTES, 0xff, 4);
+    if (done >> from & 255) give(p, m->to, from, done >> from & 255, out[from / 8]);
+  if (h2 >> 23 & 1 && m->to_grfs > p->give_n * p->back / GRF_BYTES) memset(m->to + (m->to_grfs - 1) * GRF_BYTES, 0xff, 4);
   return true;
 }
 #pragma clang attribute pop

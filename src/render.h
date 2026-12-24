@@ -221,6 +221,12 @@ static inline u64 surface_at(const struct surface *s, u32 x, u32 y, u32 z, u32 l
   const u64 tile = (row >> t->v) * ((u64)s->pitch << (bits - t->u)) + ((u64)(at >> t->u) << bits);
   return s->base + tile + (in | t->across[at & ((1u << t->u) - 1)] | t->down[row & ((1u << t->v) - 1)]);
 }
+/** Whether every texel (of a power of two of bytes) is at a multiple of its size: then none is over the end of a page. A driver's mistakes may have it otherwise. */
+static inline bool surface_in_step(const struct surface *s) {
+  const struct tiling *t = s->tiling;
+  const u64 row = t == NULL ? s->pitch : (u64)s->pitch << (t->v + t->r + t->s);
+  return s->base % s->bytes == 0 && ((t == NULL && s->type == TYPE_1D) || row % s->bytes == 0);
+}
 /** The size of a level, in texels. */
 static inline u32 minified(u32 size, u32 level) { return most(1, size >> level); }
 /** The bytes of a texel or block; false: they aren't there. */
@@ -304,8 +310,6 @@ void written_to(struct context *x, const struct surface *s, u32 z, u32 level);
 void written_to_once(struct worker *w, const struct surface *s, u32 z, u32 level);
 /** What compression made of a level is undone: whoever reads it afterwards needn't know of that. (Here it's only noted: memory always has the texels themselves.) */
 void surface_resolved(struct worker *w, const struct surface *s, u32 z, u32 level);
-/** Whether it's the first time in a draw that this worker asks for that surface. */
-bool read_once(struct worker *w, const struct surface *s, u32 z, u32 level);
 const char *written_stale(const struct context *x, const struct surface *s, u32 z, u32 level);
 
 // ---------------------------------------------------- work: render_pool.c
@@ -387,8 +391,39 @@ struct surfaces {
     struct surface s;
   } seen[64];
 };
+/** Of a surface that's among `seen`: what was noted of it; and what's noted once a layer and level of it was asked for. */
+static inline u64 *surface_noted(const struct surface *s) {
+  return (u64 *)(void *)((u8 *)(size_t)s - offsetof(struct surfaces, seen[0].s) + offsetof(struct surfaces, seen[0].noted));
+}
+static inline u64 surface_noting(u32 z, u32 level) { return (u64)z << 8 | (level + 1); }
+/** Whether it's the first time in a draw that this worker asks for that surface. (One that isn't among `seen` is always asked for.) */
+static inline bool read_once(struct worker *w, const struct surface *s, u32 z, u32 level) {
+  if ((const u8 *)s < (const u8 *)w->surfaces || (const u8 *)s >= (const u8 *)(w->surfaces + 1)) return true;
+  if (*surface_noted(s) == surface_noting(z, level)) return false;
+  *surface_noted(s) = surface_noting(z, level);
+  return true;
+}
 void surfaces_forget(struct worker *w);
+/** The slot that says that a surface is bindless; and where in `seen` one is, by its state's address. */
+enum { BINDLESS = 252 };
+#define SURFACE_SEEN(at) ((u32)((at) / 64 ^ (at) / 4096) % 64)
 const struct surface *surface_by(struct worker *w, const struct shader *s, const struct message *m, u32 slot, const char *what);
+/** The same, of one that was found before in this draw, and nothing's to be said of; NULL: ask surface_by(). */
+static inline const struct surface *surface_seen(struct worker *w, const struct shader *s, const struct message *m, u32 slot) {
+  u64 at;
+  if (slot == BINDLESS || m->bindless) at = s->bindless + (m->bindless ? m->extended & ~63u : m->extended >> 12 << 6);
+  else {
+    const u64 table = s->binding_table + slot * 4;
+    const u8 *const p = slot >= 240 || table % 4 != 0 ? NULL : reach_look_at(&w->reach, table);
+    if (p == NULL) return NULL;
+    u32 offset;
+    memcpy(&offset, p, 4);
+    if (offset % 64 != 0) return NULL;
+    at = s->surfaces + offset;
+  }
+  const u32 i = SURFACE_SEEN(at);
+  return w->surfaces->seen[i].at == at + 1 && w->surfaces->seen[i].good ? &w->surfaces->seen[i].s : NULL;
+}
 /** The same, by where its state is. */
 const struct surface *surface_in(struct worker *w, const struct shader *s, u64 at, const char *what);
 

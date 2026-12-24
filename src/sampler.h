@@ -64,7 +64,11 @@ struct sampler {
 
 /** Reads a sampler's state, and its border's color if that's asked for. false: a fault. */
 bool sampler_of(struct worker *w, const struct shader *s, u64 at, struct sampler *to);
-void sampler_stale(struct worker *w, const struct thread *t, const struct surface *s, const char *what);
+/** Whether what's read of a texture that was drawn to is what was drawn: asked once in a draw. */
+void sampler_look_stale(struct worker *w, const struct thread *t, const struct surface *s, const char *what);
+static inline void sampler_stale(struct worker *w, const struct thread *t, const struct surface *s, const char *what) {
+  if (read_once(w, s, s->type == TYPE_3D ? 0 : s->first_layer, s->first_level)) sampler_look_stale(w, t, s, what);
+}
 /** A coordinate of a texel that's outside of a picture; -1: the border's there. */
 i32 sampler_wrapped(u32 mode, i32 x, i32 n);
 /** Where a texel beside a cube's face is: on another one. n: how large they are. */

@@ -3,14 +3,18 @@
 //
 //   sampler                all of it
 //   sampler N              with N messages at random (SAMPLER_SEED=N: others)
-//   sampler speed [NAME]   nanoseconds for a message of sixteen lanes, of either way (those whose names begin so)
+//   sampler speed [NAME]   how long a message of sixteen lanes takes, either way: nanoseconds, and the CPU's cycles and instructions, which
+//                          whatever else the computer does changes less (those whose names begin so)
 #include "../src/gt.h"
 #include "../src/sampler.h"
+#include <linux/perf_event.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <time.h>
+#include <unistd.h>
 
 /** (main.c has it, which isn't in here.) */
 static struct card card;
@@ -206,7 +210,7 @@ static void put_parameter(const struct asking *a, u32 n, const u32 *v) {
   if (a->mode >= 5) {
     u16 h[32] = {0};
     const u32 kind = KINDS[a->type].kind;
-    for (u32 l = 0; l < (a->mode == 6 ? 32 : 16); l++) h[l] = kind == FETCH ? (u16)v[l] : float_to_half(as_float(v[l]));
+    for (u32 l = 0; l < (a->mode == 6 ? 32 : 16); l++) h[l] = kind == FETCH || kind == ASK_SIZE ? (u16)v[l] : float_to_half(as_float(v[l]));
     put_register(a, a->header + n, h);
     return;
   }
@@ -390,12 +394,11 @@ static void any_asking(struct asking *a, const struct picture *p, const struct f
   if (p->type == TYPE_BUFFER && !one_in(20)) a->type = one_in(2) ? 7 : 26;
   static const u8 modes[] = {1, 1, 1, 2, 2, 5, 6};
   a->mode = modes[below(COUNT(modes))];
-  const bool small = a->mode >= 5, wide = a->mode == 2 || a->mode == 6;
+  const bool wide = a->mode == 2 || a->mode == 6;
   a->header = one_in(3);
   a->h2 = one_in(3) ? any() & 0x83ffff : one_in(2) ? (any() & 15) << 12 : 0;
   u32 n = 0;
   while (n < 12 && KINDS[a->type].parameters[n] != END) n++;
-  const u32 grfs = small ? 1 : wide ? 2 : 1;
   a->given = one_in(200) ? n + 1 : one_in(3) && n > 0 ? 1 + below(n) : n;
   a->small_back = one_in(5);
   a->back = (a->small_back ? 1 : wide ? 2 : 1) * (one_in(4) ? 1 + below(4) : 4);
@@ -403,12 +406,11 @@ static void any_asking(struct asking *a, const struct picture *p, const struct f
   a->split = one_in(2) ? 1 + below(6) : 31;
   a->split = most(a->split, a->header);
   a->to = one_in(3) ? PAYLOAD : BACK;
-  (void)grfs;
 
   u32 head[16] = {0};
   for (u32 i = 0; i < 16; i++) head[i] = any();
   head[2] = a->h2;
-  head[3] = 0;
+  head[3] = SAMPLER_AT;
   if (a->header) put_register(a, 0, head);
   const u32 kind = KINDS[a->type].kind;
   const bool wild = one_in(3);
@@ -417,7 +419,7 @@ static void any_asking(struct asking *a, const struct picture *p, const struct f
     u32 v[32];
     float *const g = (float *)v;
     const float w = f->texels ? 1 : (float)p->width, h = f->texels ? 1 : (float)p->height, d = f->texels ? 1 : (float)p->depth;
-    if (kind == FETCH) {
+    if (kind == FETCH || kind == ASK_SIZE) {
       const u32 past = one_in(3) ? 3 : 0, one = below(p->levels + 1);
       const bool mixed = one_in(4);
       for (u32 l = 0; l < 32; l++) {
@@ -496,6 +498,28 @@ static void at_random(u32 n) {
   }
 }
 
+/** Compressed blocks, all of one at once against one texel after the other. */
+static void blocks(u32 n) {
+  for (u32 i = 0; i < FORMATS_COUNT; i++) {
+    const struct format *f = &FORMATS[i];
+    if (f->codec == PLAIN || f->codec > BC6_7) continue;
+    for (u32 k = 0; k < n && failures < 20; k++) {
+      u32 b[4] = {any(), any(), any(), any()};
+      // (Every mode of the last two as often as any; and ends that are the same, or the other way round.)
+      if (f->codec == BC6_7 && f->c[0].type == CH_UN) b[0] = (b[0] | 1) << below(9);
+      if (f->codec < BC6_7 && one_in(4)) b[0] = (b[0] & 0xffff) * 0x10001, b[2] = (b[2] & 0xffff) * 0x10001;
+      union texel all[16], one;
+      block_decode_all(f, (const u8 *)b, all);
+      for (u32 t = 0; t < 16; t++) {
+        block_decode(f, (const u8 *)b, t % 4, t / 4, &one);
+        if (memcmp(&all[t], &one, sizeof one) != 0 && failures++ < 20)
+          printf("%s %08x %08x %08x %08x: texel %u is %g %g %g %g, not %g %g %g %g\n", f->name, b[0], b[1], b[2], b[3], t, (double)all[t].f[0], (double)all[t].f[1],
+                 (double)all[t].f[2], (double)all[t].f[3], (double)one.f[0], (double)one.f[1], (double)one.f[2], (double)one.f[3]);
+      }
+    }
+  }
+}
+
 // ---------------------------------------------------------------- how fast
 
 static double now(void) {
@@ -503,8 +527,18 @@ static double now(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (double)t.tv_sec * 1e9 + (double)t.tv_nsec;
 }
-/** Squares of pixels over a picture, whose texels are so many times as large as its. */
-static void speed(const char *only) {
+/** Counts what this process does: cycles, or instructions. -1: it can't be. */
+static int counter(u64 what) {
+  struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE, .size = sizeof a, .config = what};
+  a.exclude_kernel = a.exclude_hv = 1;
+  return (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+}
+static double counted(int f) {
+  u64 n = 0;
+  return f >= 0 && read(f, &n, 8) == 8 ? (double)n : 0;
+}
+/** Squares of pixels over a picture, whose texels are so many times as large as its. Or only whether each of these goes eight lanes at a time. */
+static void speed(const char *only, bool timed) {
   static const struct {
     const char *name;
     u32 format;
@@ -535,15 +569,22 @@ static void speed(const char *only) {
       {"cube RGBA8 trilinear", 199, TYPE_CUBE, TILE4, 512, 10, 1, 1, 3, 2, 0, 1.7f, 0.3f, 0.1f},
       {"3D RGBA8 linear", 199, TYPE_3D, TILE64, 64, 1, 1, 1, 0, 0, 24, 1.3f, 0.3f, 0.1f},
       {"gather4 R8", 320, TYPE_2D, TILE4, 1024, 1, 1, 1, 0, 2, 8, 1, 0, 0},
+      {"size", 132, TYPE_2D, TILE4, 1024, 1, 0, 0, 0, 0, 10, 1, 0, 0},
+      {"fetch 4 samples RGBA8", 192, TYPE_2D, TILE64, 512, 1, 0, 0, 0, 0, 28, 1, 0, 0},
       {"fetch RGBA32F", 0, TYPE_2D, TILE4, 512, 1, 0, 0, 0, 0, 26, 1, 0, 0},
       {"fetch RGBA16F", 132, TYPE_2D, TILE4, 1024, 1, 0, 0, 0, 0, 26, 1, 0, 0},
       {"fetch buffer RGBA32F", 0, TYPE_BUFFER, LINEAR, 65536, 1, 0, 0, 0, 0, 7, 1, 0, 0},
   };
-  printf("%-26s %10s %10s\n", "ns for 16 lanes", "slow", "fast");
+  const int counters[2] = {timed ? counter(PERF_COUNT_HW_CPU_CYCLES) : -1, timed ? counter(PERF_COUNT_HW_INSTRUCTIONS) : -1};
+  if (timed) {
+    printf("%-24s %21s %21s %21s\n%-24s", "", "ns", "cycles", "instructions", "");
+    for (u32 i = 0; i < 3; i++) printf(" %10s %10s", "slow", "fast");
+    putchar('\n');
+  }
   for (u32 i = 0; i < COUNT(ALL); i++) {
     if (only != NULL && strncmp(ALL[i].name, only, strlen(only)) != 0) continue;
     struct picture p = {.type = ALL[i].type, .tile = ALL[i].tile, .format = ALL[i].format, .width = ALL[i].size, .height = ALL[i].size, .levels = ALL[i].levels,
-                        .samples = 1, .tail = 15, .halign = 1, .valign = 1, .select = {4, 5, 6, 7}, .base = TEXELS};
+                        .samples = ALL[i].message == 28 ? 4 : 1, .tail = 15, .halign = 1, .valign = 1, .select = {4, 5, 6, 7}, .base = TEXELS};
     p.depth = p.type == TYPE_3D ? 64 : 1;
     if (p.type == TYPE_BUFFER) p.height = 1;
     lay(&p);
@@ -573,26 +614,36 @@ static void speed(const char *only) {
           if (p.type == TYPE_CUBE && name == V) is = 2 * (px + py * ALL[i].turn) * s - 0.9f;
           if (p.type == TYPE_CUBE && name == R) is = 2 * (py + 200) * s - 0.9f;
           v[g][l] = is;
-          if (k->kind == FETCH) v[g][l] = as_float(name == U ? (p.type == TYPE_BUFFER ? (n * 16 + l) % 65536 : (u32)px) : name == V ? (u32)py : 0);
+          if (k->kind == FETCH || k->kind == ASK_SIZE) v[g][l] = as_float(name == SI ? n % 4 : name == U ? (p.type == TYPE_BUFFER ? (n * 16 + l) % 65536 : (u32)px) : name == V ? (u32)py : 0);
         }
       }
       for (u32 g = 0; g < a.given; g++) memcpy(payload[n] + g * GRF_BYTES, v[g], GRF_BYTES);
     }
-    double best[2] = {1e18, 1e18};
+    if (!timed) {
+      struct message m = message_of(&t_fast, &a);
+      m.from[0] = payload[0];
+      bool good = false;
+      const struct surface *s = surface_by(&w_fast, &shader, &m, 0, "the test");
+      if (s == NULL || !sampler_lanes(c, &t_fast, &m, s, &good) || !good) failures++, printf("%s isn't done eight lanes at a time\n", ALL[i].name);
+      continue;
+    }
+    double best[3][2] = {{1e18, 1e18}, {1e18, 1e18}, {1e18, 1e18}};
     for (u32 way = 0; way < 2; way++) {
       struct thread *t = way == 0 ? &t_slow : &t_fast;
       struct message m = message_of(t, &a);
-      for (u32 turn = 0; turn < (way == 0 ? 5 : 40); turn++) {
-        const double began = now();
+      for (u32 turn = 0; turn < (way == 0 ? 5 : 1000); turn++) {
+        const double began[3] = {now(), counted(counters[0]), counted(counters[1])};
         for (u32 n = 0; n < MANY; n++) {
           m.from[0] = payload[n];
           if (!(way == 0 ? sampler_slow : sampler_message)(c, t, &m)) printf("%s doesn't go\n", ALL[i].name);
         }
-        const double took = (now() - began) / MANY;
-        if (took < best[way]) best[way] = took;
+        const double ended[3] = {now(), counted(counters[0]), counted(counters[1])};
+        for (u32 e = 0; e < 3; e++) best[e][way] = fmin(best[e][way], (ended[e] - began[e]) / MANY);
       }
     }
-    printf("%-26s %10.0f %10.0f\n", ALL[i].name, best[0], best[1]);
+    printf("%-24s", ALL[i].name);
+    for (u32 e = 0; e < 3; e++) printf(" %10.0f %10.0f", best[e][0], best[e][1]);
+    putchar('\n');
   }
 }
 
@@ -605,8 +656,6 @@ int main(int n, char **args) {
   x.job.who = "rcs0";
   shader = (struct shader){.kind = "pixel shader", .surfaces = STATES, .bindless = STATES, .binding_table = STATES + TABLE_AT, .samplers = STATES + SAMPLER_AT,
                            .dynamic = STATES, .slots = 1};
-  // (By a header samplers are named from the dynamic state's base on.)
-  memcpy(states + SAMPLER_AT, states, 0);
   *(u32 *)(void *)(states + TABLE_AT) = SURFACE_AT;
   w_slow = (struct worker){.x = &x, .surfaces = calloc(1, sizeof(struct surfaces))};
   w_fast = (struct worker){.x = &x, .surfaces = calloc(1, sizeof(struct surfaces))};
@@ -619,12 +668,14 @@ int main(int n, char **args) {
   reach_new(&w_slow.reach, c, &x.job);
   reach_new(&w_fast.reach, c, &x.job);
   if (fast) {
-    speed(n > 2 ? args[2] : NULL);
+    speed(n > 2 ? args[2] : NULL, true);
     return 0;
   }
   if (getenv("SAMPLER_SEED") != NULL) seed = strtoull(getenv("SAMPLER_SEED"), NULL, 0) * 0x9e3779b97f4a7c15u | 1;
   FILE *const was = stderr;
   stderr = open_memstream(&said, &said_n);
+  if (__builtin_cpu_supports("x86-64-v3")) speed(NULL, false), reach_new(&w_fast.reach, c, &x.job);
+  blocks(2000);
   at_random(n >= 2 ? (u32)atoi(args[1]) : 4000);
   fclose(stderr);
   stderr = was;

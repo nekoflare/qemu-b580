@@ -100,7 +100,7 @@ static bool texel(struct ask *a, i32 x, i32 y, i32 z, u32 level, u32 sample, uni
     return true;
   }
   const u32 layer = (u32)z + (s->type == TYPE_3D ? 0 : s->first_layer);
-  u8 bytes[32];
+  u8 bytes[32] = {0};
   const struct format *f = a->format;
   if (f->codec != PLAIN) {
     if (!surface_read(&a->w->reach, s, (u32)x / f->across, (u32)y / f->down, layer, level, sample, bytes)) return false;
@@ -370,13 +370,15 @@ static i32 layer_of(const struct surface *s, float r) {
   return !(x > 0) ? 0 : x > (float)last ? last : (i32)x;
 }
 
+/** Of the two texels a place is between the first, for gather4: in 1/256 of a texel. (One that no whole number is near to is the least there is.) */
+static i32 lower_left(double x, i32 move) {
+  const double at = floor(floor((x - 0.5) * 256 + 0.5) / 256);
+  return (i32)((u32)(at >= -2147483648.0 && at < 2147483648.0 ? (i32)at : INT32_MIN) + (u32)move);
+}
 static i32 bits_with_sign(u32 v, u32 at, u32 n) { return (i32)(v << (32 - n - at)) >> (32 - n); }
 
-/** Whether what's read of a texture that was drawn to is what was drawn: asked once in a draw. */
-void sampler_stale(struct worker *w, const struct thread *t, const struct surface *s, const char *what) {
-  const u32 z = s->type == TYPE_3D ? 0 : s->first_layer;
-  if (!read_once(w, s, z, s->first_level)) return;
-  const char *stale = written_stale(w->x, s, z, s->first_level);
+void sampler_look_stale(struct worker *w, const struct thread *t, const struct surface *s, const char *what) {
+  const char *stale = written_stale(w->x, s, s->type == TYPE_3D ? 0 : s->first_layer, s->first_level);
   if (stale != NULL)
     say(w->x->c, WRONG, "%s: a %s reads a texture at %llx that was drawn to, and what was drawn %s: the card gives what's there by chance", t->job->who,
         t->kind, (unsigned long long)s->base, stale);
@@ -462,7 +464,7 @@ bool sampler_one_by_one(struct card *c, struct thread *t, const struct message *
 
   a.quick = there && uses && s->type == TYPE_2D && a.format->codec == PLAIN && s->samples == 1 && s->floats && (s->bytes & (s->bytes - 1)) == 0 && s->bytes <= 16 &&
             !k->compares && !(a.how.reduces && a.how.reduction >= 2) && s->first_level + s->levels <= LEVELS &&
-            s->base % s->bytes == 0 && (s->tiling != NULL || s->pitch % s->bytes == 0);
+            surface_in_step(s);
   if (a.quick) a.eights = a.format->number == 199 ? 1 : a.format->number == 192 ? 2 : 0;
 
   // Each lane's parameters, as words: also those of lanes that don't run, for how things change from pixel to pixel.
@@ -524,9 +526,10 @@ bool sampler_one_by_one(struct card *c, struct thread *t, const struct message *
             texel_decode(s->format, bytes, &out);
           }
         } else if (p[LOD][l] < s->levels && level < LEVELS && sample < s->samples) {
-          i32 move[3] = {bits_with_sign(h2, 8, 4), bits_with_sign(h2, 4, 4), bits_with_sign(h2, 0, 4)};
-          if (s->type == TYPE_1D ? !texel(&a, x + move[0], 0, s->array ? (s->type == TYPE_1D && n > 1 && names[1] == V ? (i32)p[V][l] : z) : 0, level, 0, &out)
-                                 : !texel(&a, x + move[0], y + move[1], z + (s->type == TYPE_3D ? move[2] : 0), level, sample, &out))
+          // (Added as numbers without a sign: they may be anything.)
+          const i32 mx = (i32)((u32)x + (u32)bits_with_sign(h2, 8, 4)), my = (i32)((u32)y + (u32)bits_with_sign(h2, 4, 4)),
+                    mz = s->type == TYPE_3D ? (i32)((u32)z + (u32)bits_with_sign(h2, 0, 4)) : z;
+          if (s->type == TYPE_1D ? !texel(&a, mx, 0, s->array ? (n > 1 && names[1] == V ? y : z) : 0, level, 0, &out) : !texel(&a, mx, my, mz, level, sample, &out))
             return false;
         }
         break;
@@ -646,11 +649,10 @@ bool sampler_one_by_one(struct card *c, struct thread *t, const struct message *
           const u32 one = s->select[k->compares ? 0 : FIELD(h2, 17, 16)];
           static const i32 around[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
           const i32 wx = (i32)minified(s->width, level), wy = (i32)minified(s->height, level);
-          const i32 bx = (i32)floor(floor(((double)q.u * (a.how.texels ? 1 : wx) - 0.5) * 256 + 0.5) / 256) + q.move[0],
-                    by = (i32)floor(floor(((double)q.v * (a.how.texels ? 1 : wy) - 0.5) * 256 + 0.5) / 256) + q.move[1];
+          const i32 bx = lower_left((double)q.u * (a.how.texels ? 1 : wx), q.move[0]), by = lower_left((double)q.v * (a.how.texels ? 1 : wy), q.move[1]);
           for (u32 i = 0; i < 4; i++) {
             union texel e;
-            const i32 x = bx + around[i][0], y = by + around[i][1];
+            const i32 x = (i32)((u32)bx + (u32)around[i][0]), y = (i32)((u32)by + (u32)around[i][1]);
             if (s->type == TYPE_CUBE ? !cube_texel(&a, x, y, q.layer, level, &e)
                                      : !texel(&a, wrapped(a.how.wrap[0], x, wx), wrapped(a.how.wrap[1], y, wy), q.layer, level, 0, &e))
               return false;
@@ -725,12 +727,21 @@ bool sampler_slow(struct card *c, struct thread *t, const struct message *m) {
 }
 bool sampler_message(struct card *c, struct thread *t, const struct message *m) {
   const struct surface *s;
-  if (!surface_asked(c, t, m, &s)) return false;
 #ifdef __x86_64__
   static int newer = -1;
   if (newer < 0) newer = __builtin_cpu_supports("x86-64-v3") != 0;
   bool good;
-  if (newer && s != NULL && sampler_lanes(c, t, m, s, &good)) return good;
+  if (newer) {
+    const struct user *user = t->of;
+    // (Most often it's one that's known.)
+    s = surface_seen(user->w, user->shader, m, m->descriptor & 255);
+    if (s != NULL && sampler_lanes(c, t, m, s, &good)) return good;
+    if (s == NULL) {
+      if (!surface_asked(c, t, m, &s)) return false;
+      if (s != NULL && sampler_lanes(c, t, m, s, &good)) return good;
+      return sampler_one_by_one(c, t, m, s);
+    }
+  }
 #endif
-  return sampler_one_by_one(c, t, m, s);
+  return surface_asked(c, t, m, &s) && sampler_one_by_one(c, t, m, s);
 }
