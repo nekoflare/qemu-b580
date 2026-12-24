@@ -210,6 +210,8 @@ struct thread {
   // The rest is eu.c's: where each lane goes on, those that left a loop whose end hasn't come yet, and whether it's looked at closely.
   u32 at[LANES], left;
   bool close;
+  /** Where it began, or its cr0 changed last. */
+  u32 root;
 };
 enum ran {
   /** Its last message was sent. */
