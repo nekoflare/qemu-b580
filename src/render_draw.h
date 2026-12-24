@@ -10,6 +10,8 @@ enum {
   VERTICES = PRIMS * 3 + 6,
   /** Corners a triangle has at most once it's clipped: by w, near and far, four sides, and eight planes of the program's. */
   EDGES = 20,
+  /** What's ready at most: a triangle's outline is one for each of its edges. */
+  READY = PRIMS + EDGES,
   ATTRIBUTES = 32,
   /** Registers with what attributes grow by: five components in each. */
   SETUP = (ATTRIBUTES * 4 + 4) / 5,
@@ -152,7 +154,7 @@ struct draw {
       u32 id;
     } one[PRIMS];
     u32 n;
-    struct prim prims[PRIMS];
+    struct prim prims[READY];
     float (*setup)[SETUP][16];
     u32 ready;
   } batch;

@@ -377,7 +377,7 @@ void raster_set_up(struct draw *d, u32 which) {
       depth_offset(d, p, on(d->raster, fill == 1 ? RAS_GlobalDepthOffsetEnableWireframe : RAS_GlobalDepthOffsetEnablePoint), place, 3);
       const struct prim whole_one = *p;
       attributes(d, v, corners, provoking, p, false, p->setup);
-      for (u32 i = 0; i < n && d->batch.ready < PRIMS; i++) {
+      for (u32 i = 0; i < n; i++) {
         struct prim *q = &d->batch.prims[d->batch.ready];
         *q = whole_one;
         q->setup = d->batch.setup[d->batch.ready];
