@@ -1,9 +1,9 @@
 #!/bin/bash
 # uefi.sh NAME SECONDS [IMAGE [KEYS [QEMU...]]]: a machine with UEFI whose only screen is the card, by its option ROM (make rom).
 # It boots IMAGE, a disk's or a USB stick's (-: none, which ends in the firmware's menu), of which a copy is used. KEYS are pressed
-# after 14 s, one after another ("down down ret"). What the monitor shows is in tmp/NAME-SECONDS.png, every 5 s; what the card
-# said in tmp/NAME-card.txt, the guest's serial port in tmp/NAME-serial.txt. The environment may have CARD_OPTIONS, and OVMF:
-# the folder with the firmware.
+# after 15 s, one after another ("down down ret"). What the monitor shows is in tmp/NAME-SECONDS.png, every 5 s (or $EVERY); what
+# the card said in tmp/NAME-card.txt, the guest's serial port in tmp/NAME-serial.txt. The environment may have CARD_OPTIONS,
+# OVMF: the folder with the firmware, and LATER: how many seconds it has to switch itself off in the end.
 cd "$(dirname "$0")/.." || exit 1
 [ $# -ge 2 ] || { sed -n '2,/^cd /s/^# //p' "$0"; exit 2; }
 VM=~/.cache/jsos-staged/tools/vm.sh
@@ -24,13 +24,16 @@ for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
 
 # What's typed at QEMU's monitor.
 {
-  pressed=
-  for ((t = 5; t <= S; t += 5)); do
-    sleep 5; kill -USR1 $CARD; sleep 0.3
+  pressed= every=${EVERY:-5}
+  for ((t = every; t <= S; t += every)); do
+    sleep "$every"; kill -USR1 $CARD; sleep 0.3
     [ ! -e "tmp/$N-monitor.ppm" ] || magick "tmp/$N-monitor.ppm" "tmp/$N-$t.png" >&2
-    [ $t -lt 14 ] || [ "$pressed" ] || { pressed=1; for k in $KEYS; do echo "sendkey $k"; sleep 0.4; done; }
+    [ $t -lt 15 ] || [ "$pressed" ] || { pressed=1; for k in $KEYS; do echo "sendkey $k"; sleep 0.4; done; }
   done
-  echo system_powerdown; sleep "${LATER:-1}"; echo quit
+  # (It may go off by itself; then there's nobody to write to, and this ends.)
+  echo system_powerdown
+  for ((t = 0; t < ${LATER:-1}; t++)); do sleep 1; echo; done
+  echo quit
 } | timeout $((S + 60)) qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp 2 -m 8G -nodefaults -no-reboot \
   -display none -audio none -vga none -serial "file:tmp/$N-serial.txt" -monitor stdio \
   -object memory-backend-memfd,id=ram,size=8G,share=on -device pcie-root-port,id=port1,chassis=1 \

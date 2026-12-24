@@ -332,9 +332,7 @@ int main(void) {
     check(v == u32_at(rom, at), "the flash has %08x at %x, not %08x", v, at, u32_at(rom, at));
   }
 
-  // (Until the display is there: without a lit pipe the driver has nothing to do.)
-  if (rd32(k, 0x70008) >> 31 != 0) driver();
-  else puts("the display isn't there yet: the driver isn't tried");
+  driver();
   check(!client_said(k, "WRONG") && !client_said(k, "DANGER"), "the card complains");
   wr32(k, 0x102040, 0);
   rd32(k, 0xd8c);
