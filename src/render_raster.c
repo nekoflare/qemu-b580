@@ -393,8 +393,11 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
         y += shape[i][c] * place[c].y;
         far += shape[i][c] * place[c].w;
       }
-      grid[i][0] = fixed(x / far);
-      grid[i][1] = fixed(y / far);
+      // (Cut by a distance that's infinite, say: such a corner is nowhere, as one is that begins so.)
+      x /= far, y /= far;
+      if (x != x || y != y) return 0;
+      grid[i][0] = fixed(x);
+      grid[i][1] = fixed(y);
     }
     // Which side is seen: by the way round its corners go on the screen, where y goes down.
     double area = 0;
