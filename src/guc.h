@@ -50,6 +50,8 @@ enum {
 /** A context as it's registered (REGISTER_CONTEXT, _MULTI_LRC). */
 struct ctx {
   u32 id;
+  /** All that are registered, in a list (there may be 65535 of them, and few are). */
+  struct ctx *prev, *next;
   u8 class;
   /** Logical instances it may run on; a parallel one's first LRC is on the lowest. */
   u32 mask;
@@ -173,6 +175,7 @@ struct uc {
 
   // Contexts.
   struct ctx **ctx;
+  struct ctx *registered;
   u32 contexts;
   /** When it looks again whose turn it is (a time slice's end); 0: it doesn't. */
   u64 recheck_due;

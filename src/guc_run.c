@@ -20,10 +20,12 @@ enum { RING_TAIL = 0x06 + 1, ASID = 0x2e + 1, PDP0_UDW = 0x30 + 1, PDP0_LDW = 0x
 static struct ctx *context(struct uc *u, u32 id) { return id < CONTEXTS ? u->ctx[id] : NULL; }
 
 void run_reset(struct uc *u) {
-  for (u32 i = 0; i < CONTEXTS; i++) {
-    free(u->ctx[i]);
-    u->ctx[i] = NULL;
+  for (struct ctx *x = u->registered, *next; x != NULL; x = next) {
+    next = x->next;
+    u->ctx[x->id] = NULL;
+    free(x);
   }
+  u->registered = NULL;
   u->contexts = 0;
   for (u32 i = 0; i < COUNT(u->slots); i++) u->slots[i].on = NULL, u->slots[i].leaving = false, u->slots[i].since = 0;
   u->recheck_due = 0;
@@ -112,6 +114,9 @@ static void deregistered(struct uc *u, struct ctx *x) {
   const u32 id = x->id;
   u->ctx[id] = NULL;
   u->contexts--;
+  if (x->prev != NULL) x->prev->next = x->next;
+  else u->registered = x->next;
+  if (x->next != NULL) x->next->prev = x->prev;
   free(x);
   talk_event(u, uc_scaled(u, TAKES), 0x4600, &id, 1);
 }
@@ -367,10 +372,7 @@ static bool waits(const struct ctx *x) { return x->on && x->ready && !x->banned 
 /** Of those that wait for this engine, who's first: by priority, then who's waited longest. */
 static struct ctx *first_waiting(struct uc *u, const struct slot *s, bool free_only) {
   struct ctx *best = NULL;
-  for (u32 id = 0, seen = 0; id < CONTEXTS && seen < u->contexts; id++) {
-    struct ctx *x = u->ctx[id];
-    if (x == NULL) continue;
-    seen++;
+  for (struct ctx *x = u->registered; x != NULL; x = x->next) {
     if (!waits(x) || x->class != s->class || !(x->mask >> s->logical & 1)) continue;
     if (free_only && !fits(u, x, s)) continue;
     if (best == NULL || x->priority < best->priority || (x->priority == best->priority && x->waited < best->waited))
@@ -513,6 +515,9 @@ static void register_context(const struct asked *a, bool parallel) {
   }
   struct ctx *p = malloc(sizeof *p);
   *p = x;
+  p->prev = NULL, p->next = u->registered;
+  if (u->registered != NULL) u->registered->prev = p;
+  u->registered = p;
   u->ctx[id] = p;
   u->contexts++;
   asked_ok(a, 0);
