@@ -45,7 +45,7 @@ static size_t read_file(const char *path, char *to, size_t size) {
 }
 /** What the kernel's command line has after `name=`, or NULL. */
 static const char *argument(const char *name) {
-  static char value[256];
+  static char value[2048];
   const size_t n = strlen(name);
   for (const char *a = arguments; *a != 0; a += strcspn(a, " "), a += strspn(a, " "))
     if (strncmp(a, name, n) == 0 && a[n] == '=') {
@@ -141,13 +141,16 @@ static void what_there_is(void) {
   }
   if (d != NULL) closedir(d);
 }
-/** What the command line has as cat=PATH,PATH: files of debugfs and sysfs. */
+/** What the command line has as cat=PATH,PATH: files of debugfs and sysfs; those without a slash in front are of the card's in debugfs. */
 static void show(const char *paths) {
-  char list[256], *rest = list, text[1 << 16];
+  static char list[2048];
+  char *rest = list, text[1 << 16], path[512];
   snprintf(list, sizeof list, "%s", paths);
   for (char *p; (p = strsep(&rest, ",")) != NULL;) {
     tell("%s:", p);
-    const int f = open(p, O_RDONLY | O_CLOEXEC);
+    snprintf(path, sizeof path, "%s%s", p[0] == '/' ? "" : "/sys/kernel/debug/dri/0000:01:00.0/", p);
+    const int f = open(path, O_RDONLY | O_CLOEXEC);
+    if (f < 0) tell("%s isn't opened: %s", path, strerror(errno));
     for (ssize_t n; f >= 0 && (n = read(f, text, sizeof text)) > 0;)
       if (write(1, text, (size_t)n) < 0) break;
     if (f >= 0) close(f);

@@ -180,6 +180,8 @@ u32 planes_latch(struct card *c, struct pipe *p);
 /** After the pipe has gone off, or another well has. */
 void planes_forget(struct card *c, struct pipe *p);
 const char *layer_name(const struct pipe *p, int layer);
+/** It's off from the next vblank on. */
+bool layer_goes(struct card *c, const struct pipe *p, int layer);
 /** Bytes from one row to the next, and in all from its surface's address on. */
 u32 layer_stride(const struct layer *l, int layer);
 u64 layer_bytes(const struct layer *l, int layer);

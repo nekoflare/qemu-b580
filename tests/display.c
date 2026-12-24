@@ -352,6 +352,18 @@ static void test_mistakes(void) {
   w32(0x70008, 0);
   check(said("planes go first"), "a transcoder that goes off under a plane isn't told");
   check(until(0x70008, 1 << 30, 0, 40), "a transcoder doesn't stop");
+  // But one whose plane goes with that frame is as it should be.
+  const u32 plane = r32(CTL1);
+  w32(0x70008, 1u << 31);
+  pass(40);
+  said(NULL);
+  w32(CTL1, 0);
+  w32(SURF1, 0);
+  w32(0x70008, 0);
+  check(!said("planes go first"), "a plane that goes off with the transcoder's last frame is told");
+  check(until(0x70008, 1 << 30, 0, 40), "a transcoder doesn't stop after its plane");
+  w32(CTL1, plane);
+  w32(SURF1, 0xfc000000);
   check(picture() == NULL && strncmp(display_status(c), "dark: ", 6) == 0, "without a transcoder it's not dark: %s", display_status(c));
   w32(0x16f660, 0);
   check(said("buffer drives the cable"), "a PLL that goes off under its buffer isn't told");

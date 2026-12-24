@@ -24,6 +24,18 @@ media one's:
   AUTHENTICATE_HUC has it checked, and `HUC_KERNEL_LOAD_INFO` (`0x38c1dc`)
   bit 0 says so within 100 ms.
 
+The branch `guc` as of `ff52755`, with what didn't compile yet filled in, took xe
+all the way on the main GT, `tests/linux/store.c` included. Two things there:
+
+- Contexts that are done "didn't let go of their engine in 640000 µs", and xe is
+  told of a reset each time a queue goes: `Engine reset: engine_class=rcs ...`,
+  which it doesn't say on a real card. An engine whose ring is empty has no
+  context any more (`parts.h`, at `engine_look`), so that `engine_take_off()`
+  does nothing then, and `guc_off()` never comes. After `guc_idle()` it's off.
+- The card crashed in `engine_give()`, called by `guc_run.c` `start()`, at the
+  media GuC's first context (vcs0), after which xe says `emit_wa_job failed
+  (-ETIME)`. (`enum engine` is unsigned: `o->e < 0` is never so.)
+
 And of both:
 
 - It's loaded twice: `xe_guc_min_load_for_hwconfig` first, with a smaller ADS

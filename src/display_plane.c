@@ -234,6 +234,11 @@ static void use(struct card *c, struct pipe *p, int layer) {
   u->last = (u32)((layer_surface(l, layer) + bytes - 1) / PAGE);
   snprintf(u->name, sizeof u->name, "%s", layer_name(p, layer));
 }
+static bool is_on(int layer, u32 control) { return layer == 0 ? (control & 0x27) != 0 : control >> 31; }
+bool layer_goes(struct card *c, const struct pipe *p, int layer) {
+  const struct reg *r = reg_find(c, word_at(p, layer, CTL));
+  return p->layer[layer].is_armed && r != NULL && !is_on(layer, r->value);
+}
 /** The registers are what's shown now. */
 static void take(struct card *c, struct pipe *p, int layer) {
   struct layer *l = &p->layer[layer];
@@ -242,7 +247,7 @@ static void take(struct card *c, struct pipe *p, int layer) {
     l->live[i] = r != NULL ? r->value : 0;
   }
   l->is_armed = false;
-  l->on = layer == 0 ? (l->live[CTL] & 0x27) != 0 : l->live[CTL] >> 31;
+  l->on = is_on(layer, l->live[CTL]);
   use(c, p, layer);
 }
 u32 planes_latch(struct card *c, struct pipe *p) {

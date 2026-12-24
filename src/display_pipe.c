@@ -237,8 +237,9 @@ static u32 conf_write(struct card *c, struct reg *r, u32 now, u32 old) {
     } else if (may_start(c, p))
       later(c, 100 * US, start, p);
   } else if (!(now >> 31) && old >> 31) {
+    // (One that's off from the next vblank on goes with the transcoder's last frame: Linux doesn't wait between the two.)
     for (int i = 0; i < LAYERS; i++)
-      if (p->layer[i].on)
+      if (p->layer[i].on && !layer_goes(c, p, i))
         say(c, WRONG, "transcoder %c is turned off while %s is on: planes go first, and a vblank later the transcoder, or the display may hang",
             p->name, layer_name(p, i));
     never(c, start, p);
