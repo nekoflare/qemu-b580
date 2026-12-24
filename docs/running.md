@@ -1,0 +1,116 @@
+# Running it with an operating system
+
+## The card
+
+```sh
+make                 # ./b580
+make rom             # rom/b580.rom, for machines with UEFI
+./b580 --window /tmp/b580.sock
+```
+
+It waits at the socket. QEMU connects when it starts, and when it ends the
+card waits for the next one. So it can stay there while an operating system is
+built and booted again and again. A machine that restarts gets a card that was
+switched on again, but for what's in video memory. One QEMU at a time: another
+card is another `b580`, with another socket.
+
+| Option | |
+|---|---|
+| `--window` | what the monitor shows, in a window (takes SDL3) |
+| `--picture FILE` | the same, as a PNG or PPM in the end, and whenever the process gets `SIGUSR1` |
+| `--fatal wrong` | the card stops at the first mistake: it does nothing more, and every register reads as all ones, as with a card that's gone. The other kinds are `danger` and `unknown` |
+| `--trace` | every access to a register, the GGTT and configuration space, in words, and the messages to GuC |
+| `--verbose` | notes, too: what's unusual, but not wrong |
+| `--bar2 256M` | a computer without "resizable BAR": the CPU sees only the first 256 MiB of video memory |
+| `--vram 2G` | less memory, for a driver to run out of |
+| `--rom FILE`, `--rom none` | another option ROM, or none |
+
+What it says goes to standard error. Colors are left out if `NO_COLOR` is set.
+
+## QEMU
+
+It takes QEMU 10.1 or later on Linux, unmodified. (Tried with 11.1.) These are
+needed:
+
+```sh
+-machine q35,memory-backend=ram
+-object memory-backend-memfd,id=ram,size=4G,share=on    # as much as -m
+-device '{"driver":"vfio-user-pci","socket":{"type":"unix","path":"/tmp/b580.sock"}}'
+```
+
+The second is how the card reaches the machine's memory. Without `share=on` it
+sees none of what the guest writes there, and says so.
+
+With KVM video memory is as fast as the machine's own. An access to a register
+is a message to the card and back, some tens of microseconds.
+
+Put the card behind a root port, as a real one is, if the operating system wants
+PCI Express to look right:
+
+```sh
+-device pcie-root-port,id=port1,chassis=1
+-device '{"driver":"vfio-user-pci","bus":"port1","socket":{...}}'
+```
+
+### With UEFI
+
+The card's option ROM is a UEFI driver, so the card is the machine's screen: the
+firmware's menu, the boot loader, and the framebuffer that the operating system
+is handed are on its monitor. That's how a real one is found, too, and a driver
+can see what the firmware left.
+
+```sh
+-vga none
+-drive if=pflash,unit=0,format=raw,readonly=on,file=OVMF_CODE.fd
+-drive if=pflash,unit=1,format=raw,file=OVMF_VARS.fd                # a copy of your own
+```
+
+OVMF is in the package `edk2-ovmf` or `ovmf` of most distributions, somewhere in
+`/usr/share`.
+
+### While the driver doesn't draw yet
+
+Leave QEMU's own graphics card there (don't say `-vga none`), and a serial port
+(`-serial stdio`): the operating system's messages are seen there, and the card is
+a second one. That's also the way to boot by BIOS: there's nothing in the option
+ROM for that, as Intel has nothing for it either.
+
+## Firmware
+
+A driver has to load GuC's firmware, and may load two others:
+
+| File | For | Needed |
+|---|---|---|
+| `bmg_guc_70.bin` | GuC, which hands work to the engines | yes |
+| `bmg_huc.bin` | video | no |
+| `bmg_dmc.bin` | the display's sleep states | no |
+
+They're Intel's, and in the linux-firmware collection: on a Linux system they are
+in `/usr/lib/firmware/xe` and `/usr/lib/firmware/i915`, mostly packed (`zstd -d`). Their
+licence, `LICENSE.xe` there, lets them be passed on as they are. None is in this
+repository, and the emulated card doesn't run them: it looks at the file as the
+hardware would, and then does itself what the firmware does.
+
+## Finding a mistake
+
+1. Read the first WRONG, not the last: others often follow from it.
+2. `--fatal wrong` stops the card there. The guest's own log then ends near the
+   place, and a debugger (`-s -S`, `gdb`, `target remote :1234`) shows which line it
+   was.
+3. `--trace` shows what led there. It's long; `2> card.txt` and a search for the
+   words of the message find the place.
+4. [messages.md](messages.md) says more about what's behind each message.
+
+If the driver waits for something and nothing's said, look at the end of
+`--trace`: the last register it reads again and again is what it waits for.
+
+## IOMMU
+
+QEMU starts with `-device intel-iommu` and the card; whether a guest's
+translations are right hasn't been tried.
+
+## Without QEMU
+
+`tests/client.h` is a small library in C that speaks to the card as QEMU does. A
+test of a driver's parts takes milliseconds with it. `tests/first-driver.c` is an
+example.

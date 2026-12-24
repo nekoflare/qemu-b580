@@ -1,27 +1,88 @@
 # An Intel Arc B580 for QEMU
 
 A graphics card made of software, for whoever writes a driver for the real
-one, to try it before it runs on hardware. It isn't fast and it isn't
-perfect. It says what a driver does wrong, where the real card just hangs.
+one, to try it before it runs on hardware. Where the real card hangs without a
+word, this one says what the driver did wrong:
 
-It's a program of its own, in C, and QEMU (10.1 or later) needs no patch: its
-`vfio-user-pci` speaks to it by a socket.
-
-```sh
-make
-./b580 --window /tmp/b580.sock &
-qemu-system-x86_64 -enable-kvm -machine q35,memory-backend=ram -m 4G \
-  -object memory-backend-memfd,id=ram,size=4G,share=on \
-  -device '{"driver":"vfio-user-pci","socket":{"type":"unix","path":"/tmp/b580.sock"}}' ...
+```
+WRONG GDRST (941c) is written while a reset is under way (1): wait until its bits are 0
+WRONG bcs0 uses the GGTT at 0200a000, whose entry was written with nothing after it that makes sure it's there
+WRONG 1 is written to FORCEWAKE_GT (a188): its upper 16 bits say which of the lower ones change, so none does
 ```
 
-`make rom` makes `rom/b580.rom`, the card's option ROM, of our own: a UEFI driver, so
-that with `-vga none` the firmware, the boot menu and what's booted are on the
-card's monitor, and a VBT, which tells display drivers how the outputs are
-wired. The card has it from then on (or `--rom FILE`; `--rom none`). It takes
-Clang and LLVM's lld-link. `rom/arc.c` is a short example of finding out what
-the display does and of setting another mode. There's nothing for BIOS boots:
-Intel wants UEFI for the real cards, too.
+It isn't fast, and it isn't perfect. It's a program of its own, in C, and QEMU
+needs no patch: its `vfio-user-pci` speaks to it by a socket.
 
-It's being written. What's there so far: the card on the bus, its video memory,
-the table of registers.
+## Trying it
+
+On Linux, with Clang, GNU make and QEMU 10.1 or later (SDL3 for the window,
+LLVM's `lld-link` for the option ROM):
+
+```sh
+make && make rom
+./b580 --window /tmp/b580.sock &
+qemu-system-x86_64 -enable-kvm -cpu host -m 4G \
+  -machine q35,memory-backend=ram -object memory-backend-memfd,id=ram,size=4G,share=on \
+  -device '{"driver":"vfio-user-pci","socket":{"type":"unix","path":"/tmp/b580.sock"}}' \
+  -cdrom your-system.iso
+```
+
+[docs/running.md](docs/running.md) has the rest: UEFI, where the firmware files
+come from, the options, and how to find a mistake with it.
+
+## Writing a driver
+
+- [docs/card.md](docs/card.md): how the card is made up, and in what order a
+  driver goes.
+- [tests/first-driver.c](tests/first-driver.c): a whole one, from finding the
+  card to a rectangle on the screen, for somebody who has never written one.
+  `make test` runs it.
+- [rom/arc.c](rom/arc.c): setting a display mode.
+- [docs/messages.md](docs/messages.md): what the card says, and what's behind it.
+
+## What it says
+
+- **WRONG**: the real card does something else than the driver wants. It hangs,
+  faults, or takes no notice.
+- **DANGER**: the real card, its flash or its voltages could suffer.
+- **unknown**: nothing is known of it here. The driver may well be right.
+- **note** (with `--verbose`): unusual, but fine.
+
+What it knows comes from Linux's and Mesa's sources, and from looking at a real
+card. It's not from Intel, and Intel has nothing to do with it.
+
+## What it does, and what it doesn't
+
+There so far:
+
+- the function on the bus: configuration space, BARs, the MSI, resets, D3hot
+- video memory, the GGTT, page tables, and TLBs that remember what they weren't
+  told to forget
+- the GT's registers: forcewake, steering, fuses, resets, workarounds
+- interrupts
+- the display: what the firmware leaves, planes, modes on HDMI, a monitor that
+  has an EDID
+- the power controller's mailbox, sensors, the flash (to be read)
+
+To come: GuC, the engines, what they copy, compute and draw.
+
+What it won't be:
+
+- **Fast.** Shaders run on the CPU, and time is only roughly the card's.
+- **A proof.** A driver that runs here can still hang the real card: by timing, by
+  a mistake of the hardware's that isn't known here, by whatever this card doesn't
+  look at. Nothing here has Intel's word for it. The other way round it's
+  better: what's WRONG here is wrong, by what Linux's sources say.
+- **Another card.** It's an ASRock B580, `8086:e20b`, with four connectors. Other
+  Xe2 cards are much like it, but not looked at.
+
+## Tests
+
+`make test` takes some seconds, and needs no QEMU. `make SAN=1 test` does the same
+with Clang's sanitizers. `FUZZ_MS=60000 FUZZ_SEED=7 make SAN=1 test` goes on for
+longer with accesses by chance. `tests/linux.sh` and `tests/uefi.sh` boot machines.
+
+## Licence
+
+MIT: [LICENSE](LICENSE). Facts were taken from Linux's and Mesa's sources, no
+code was.
