@@ -6,6 +6,8 @@
 //   render_replay FILE OUT      draws it; OUT has the pieces that may be written, as they are then
 //   render_replay FILE...       draws them, and compares memory with what they say it is then
 //   render_replay -m FILE       draws it with mistakes in it, and looks whether they're told
+//   render_replay -t HOW FILE   draws it again and again, and says how long that takes (speed.sh); HOW is as --shaders has it
+//   render_replay -w FILE       draws it, and writes into the file what memory is then, but for what's never the same (the time)
 //
 // A file is, in words of 64 bits: "B580draw", the batch's address, how many
 // pieces there are, and for each its address, its size (whole pages), and
@@ -15,9 +17,11 @@
 #include "../src/engines.h"
 #include "../src/gt.h"
 #include "client.h"
+#include <linux/perf_event.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -146,9 +150,14 @@ static bool draw(u32 space, u64 batch, bool kill) {
   }
   return done;
 }
+/** How many bytes a file has of what's there afterwards, how many of them are something else, and how many by more than one. */
+struct off {
+  u64 all, off, far;
+};
 /** Whether memory is as the file says it is afterwards. A byte may be off by one, and one in a thousand by more: where edges and rounding meet. */
-static bool compare(FILE *f, const char *name) {
+static bool compare(FILE *f, const char *name, struct off *o) {
   u64 n, wrong = 0, all = 0;
+  *o = (struct off){0};
   if (fread(&n, 8, 1, f) != 1 || n > 1000000) return true;
   u64(*there)[2] = malloc(n * sizeof *there);
   if (there == NULL || fread(there, 16, n, f) != n) bug("%s is cut off", name);
@@ -156,16 +165,132 @@ static bool compare(FILE *f, const char *name) {
     const u8 *is = where(there[i][0], there[i][1]);
     if (is == NULL) bug("%s has something at %llx afterwards that wasn't there before", name, (unsigned long long)there[i][0]);
     for (u64 k = 0; k < there[i][1]; k++, all++) {
-      const int right = fgetc(f), off = right - is[k];
+      const int right = getc_unlocked(f), off = right - is[k];
+      o->off += off != 0;
       if ((off > 1 || off < -1) && wrong++ >= all / 1000 + 10 && wrong < all / 1000 + 14)
         printf("%s: the byte at %llx is %02x, not %02x\n", name, (unsigned long long)(there[i][0] + k), is[k], right);
     }
   }
   free(there);
+  o->all = all;
+  o->far = wrong;
   // (When it was drawn is in there, too.)
   const bool good = wrong * 1000 <= all;
   if (!good) printf("%s: %llu bytes, of which %llu are something else\n", name, (unsigned long long)all, (unsigned long long)wrong);
   return good;
+}
+
+// ---------------------------------------------------------------- again and again
+
+/** Copies of what may be written, as it was before. */
+static u8 **copies(void) {
+  u8 **all = calloc(pieces_n, sizeof *all);
+  for (u64 i = 0; i < pieces_n; i++) {
+    if (!(piece[i].flags & 1)) continue;
+    all[i] = malloc(piece[i].size);
+    if (all[i] == NULL) bug("no memory");
+    memcpy(all[i], vram(c, piece[i].at, piece[i].size, "the test"), piece[i].size);
+  }
+  return all;
+}
+static void put_back(u8 **all) {
+  for (u64 i = 0; i < pieces_n; i++)
+    if (all[i] != NULL) memcpy(vram(c, piece[i].at, piece[i].size, "the test"), all[i], piece[i].size);
+}
+/** Instructions of this process, and of the threads it has from now on, are counted; -1: they can't be. */
+static int count_instructions(void) {
+  struct perf_event_attr a = {.type = PERF_TYPE_HARDWARE, .size = sizeof a, .config = PERF_COUNT_HW_INSTRUCTIONS};
+  a.inherit = a.exclude_kernel = a.exclude_hv = 1;
+  return (int)syscall(SYS_perf_event_open, &a, 0, -1, -1, 0);
+}
+/**
+ * Draws it for a second and a half (what takes long, three times if that's done in twenty seconds). Of all that comes after the first time, when
+ * the shaders are new, the least of each number is what counts.
+ */
+static int times(const char *name, int counter) {
+  FILE *f = fopen(name, "rb");
+  if (f == NULL) return fprintf(stderr, "there's no %s\n", name), 2;
+  u64 batch;
+  const u32 space = load(f, name, &batch);
+  u8 **was = copies();
+  const u32 tables = taken;
+  double wall = 1e9, cpu = 1e9, count = 1e18, first = 0;
+  const double began = seconds();
+  for (int i = 0; i < 3000; i++) {
+    const double gone = seconds() - began;
+    if (i > 0 && gone > (i < 3 ? 20 : 1.5)) break;
+    if (i > 0) put_back(was);
+    // (Each has a context of its own, in the same place.)
+    taken = tables;
+    struct timespec t0, t1;
+    u64 n0 = 0, n1 = 0;
+    if (counter >= 0 && read(counter, &n0, 8) != 8) counter = -1;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
+    const double from = seconds();
+    if (!draw(space, batch, false)) return printf("0 0 0 0 WRONG: it doesn't end\n"), 1;
+    const double took = seconds() - from;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1);
+    if (counter >= 0 && read(counter, &n1, 8) != 8) counter = -1;
+    const double used = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
+    if (i == 0) first = took;
+    // (Only if there's no other the first is one of them.)
+    if (i == 1) wall = cpu = 1e9, count = 1e18;
+    if (took < wall) wall = took;
+    if (used < cpu) cpu = used;
+    if ((double)(n1 - n0) < count) count = (double)(n1 - n0);
+  }
+  struct off o;
+  const bool good = compare(f, name, &o);
+  printf("%.3f %.3f %.3f %.3f ", first * 1e3, wall * 1e3, cpu * 1e3, counter >= 0 ? count / 1e6 : 0);
+  if (!good) printf("WRONG: %llu of %llu bytes are off\n", (unsigned long long)o.off, (unsigned long long)o.all);
+  else if (o.all == 0) printf("nothing to compare with\n");
+  else if (o.off == 0) printf("same\n");
+  else printf("right, %llu of %llu bytes off, %llu by more than 1\n", (unsigned long long)o.off, (unsigned long long)o.all, (unsigned long long)o.far);
+  return good ? 0 : 1;
+}
+
+/** Writes at the end of a file what memory is afterwards, as far as it was written, and is the same a second time. */
+static int write_after(const char *name) {
+  FILE *f = fopen(name, "r+b");
+  if (f == NULL) return fprintf(stderr, "there's no %s\n", name), 2;
+  u64 batch;
+  const u32 space = load(f, name, &batch);
+  const long end = ftell(f);
+  u8 **was = copies();
+  if (!draw(space, batch, false)) return 1;
+  u8 **then = copies();
+  put_back(was);
+  usleep(2000);
+  if (!draw(space, batch, false)) return 1;
+  // Pages that were written, without words that aren't the same.
+  u64 n = 0, size = 0;
+  static u64 there[1 << 20][2];
+  static const u8 *bytes[1 << 20];
+  for (u64 i = 0; i < pieces_n; i++) {
+    if (then[i] == NULL) continue;
+    const u8 *again = vram(c, piece[i].at, piece[i].size, "the test");
+    for (u64 p = 0; p < piece[i].size; p += PAGE) {
+      const u64 many = piece[i].size - p < PAGE ? piece[i].size - p : PAGE;
+      if (memcmp(was[i] + p, then[i] + p, many) == 0 && memcmp(then[i] + p, again + p, many) == 0) continue;
+      for (u64 k = p; k < p + many; k += 8) {
+        if (memcmp(then[i] + k, again + k, 8) != 0) continue;
+        const u64 va = piece[i].va + k;
+        if (n > 0 && there[n - 1][0] + there[n - 1][1] == va) there[n - 1][1] += 8;
+        else {
+          if (n == COUNT(there)) bug("%s: there's too much of it", name);
+          there[n][0] = va, there[n][1] = 8, bytes[n++] = then[i] + k;
+        }
+        size += 8;
+      }
+    }
+  }
+  fseek(f, end, SEEK_SET);
+  if (ftruncate(fileno(f), end) != 0) return 2;
+  fwrite(&n, 8, 1, f);
+  fwrite(there, 16, n, f);
+  for (u64 i = 0; i < n; i++) fwrite(bytes[i], 1, there[i][1], f);
+  printf("%s: %llu bytes afterwards, in %llu pieces\n", name, (unsigned long long)size, (unsigned long long)n);
+  return fclose(f) == 0 ? 0 : 2;
 }
 
 // ---------------------------------------------------------------- mistakes
@@ -247,6 +372,18 @@ static int mistakes(const char *name) {
 
 int main(int argc, char **argv) {
   if (argc < 2) return fprintf(stderr, "%s FILE OUT, or %s FILE...\n", argv[0], argv[0]), 2;
+  if (argc == 4 && strcmp(argv[1], "-t") == 0) {
+    c->o.shaders = strcmp(argv[2], "all") == 0 ? SHADERS_ALL : strcmp(argv[2], "none") == 0 ? SHADERS_NONE : SHADERS_SOME;
+    const int counter = count_instructions();
+    card_new(c);
+    set_right();
+    return times(argv[3], counter);
+  }
+  if (argc == 3 && strcmp(argv[1], "-w") == 0) {
+    card_new(c);
+    set_right();
+    return write_after(argv[2]);
+  }
   const bool wrong_ones = argc == 3 && strcmp(argv[1], "-m") == 0;
   if (wrong_ones) {
     setenv("SECONDS_MOST", "0.3", 1);
@@ -274,7 +411,10 @@ int main(int argc, char **argv) {
         if (piece[k].flags & 1) fwrite(vram(c, piece[k].at, piece[k].size, "the test"), 1, piece[k].size, o);
       fclose(o);
     } else
-      good &= compare(f, argv[i]);
+    {
+      struct off o;
+      good &= compare(f, argv[i], &o);
+    }
     fclose(f);
     free(piece);
   }
