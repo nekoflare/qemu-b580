@@ -9,7 +9,11 @@ int main(void) {
   rd32(k, 0xd8c);
   check(client_said(k, "reads  GMD_ID (d8c): 05004000  architecture 20, release 1, revision 0"), "GMD_ID");
   wr32(k, 0xa188, 0x00010001);
-  check(client_said(k, "(a188): 00010001  the GT is wanted, changes 1"), "forcewake");
+  check(client_said(k, "(a188): 00010001  the GT is wanted, mask 1"), "forcewake");
+  wr32(k, 0x2229c, 0x00080008);
+  check(client_said(k, "writes bcs0's GFX_MODE (2229c): 00080008  no legacy mode, mask 8"), "an engine's register");
+  wr32(k, 0xd8c, 0);
+  check(client_said(k, "has the GGTT's entries that were written arrive"), "GMD_ID when it's written");
   for (int i = 0; i < 100; i++) rd32(k, 0xd8c);
   rd32(k, 0x1901f8);
   check(client_said(k, "(99 times more)"), "what's polled is counted");

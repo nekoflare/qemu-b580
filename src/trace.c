@@ -44,8 +44,8 @@ static const struct fields FIELDS[] = {
     {0x510a0, "31:22 architecture, 21:14 release, 5:0 revision"},
     {0x101010, "31 reset of all, 7 video memory is there"},
     {0x1083a0, "17:8 GiB, 7:1 from GiB"},
-    {0xa188, "0 the GT is wanted/the GT isn't wanted, 31:16x changes"},
-    {0xa278, "0 render is wanted/render isn't wanted, 31:16x changes"},
+    {0xa188, "0 the GT is wanted/the GT isn't wanted, 31:16x mask"},
+    {0xa278, "0 render is wanted/render isn't wanted, 31:16x mask"},
     {0xdfc, "0 the GT is awake/the GT may sleep"},
     {0xd84, "0 render is awake/render may sleep"},
     {0xfd0, "0 yours/somebody else's"},
@@ -55,8 +55,8 @@ static const struct fields FIELDS[] = {
     {0xb404, "0 the L2 is being written back"},
     {0xcf7c, "0 now"},
     {0xcf80, "6 all of the GGTT's TLB"},
-    {0x14800, "0 compute engines on, 1 slices by CCS_MODE, 31:16x changes"},
-    {0x14804, "2:0 slice 0's, 5:3 slice 1's, 31:16x changes"},
+    {0x14800, "0 compute engines on, 1 slices by CCS_MODE, 31:16x mask"},
+    {0x14804, "2:0 slice 0's, 5:3 slice 1's, 31:16x mask"},
     {0x138124, "31 runs, 7:0x command, 15:8x with, 27:16x and"},
     // GuC.
     {0xc000, "0 in reset, 7:1x boot ROM, 15:8x kernel, 18:16 core, 31:30 signature"},
@@ -64,8 +64,7 @@ static const struct fields FIELDS[] = {
     {0xc340, "0 locked/not locked, 1 with HuC, 31:14 times 16 KiB"},
     {0xc304, "20:16 space (7 WOPCM; 8 GGTT)"},
     {0xc30c, "20:16 space (7 WOPCM; 8 GGTT)"},
-    {0xc314, "0 begin/done, 4 GuC's kernel, 9 HuC's, 31:16x changes"},
-    {0x1901f0, "0 for the main GT's"},
+    {0xc314, "0 begin/done, 4 GuC's kernel, 9 HuC's, 31:16x mask"},
     // Interrupts.
     {0x190008, "31 on/off, 0 tile 0"},
     {0x190010,
@@ -96,19 +95,32 @@ static const struct fields FIELDS[] = {
     {0x70190, "15:0 width - 1, 31:16 height - 1"},
     {0x7019c, "31:12x page"},
 };
+/** What writing says where that's something else than what's read. */
+static const struct fields WRITTEN[] = {
+    {0xd8c, "has the GGTT's entries that were written arrive"},
+    {0xfd0, "0 given back"},
+    {0x1901f8, "has what was written before arrive"},
+    {0x1901f0, "GuC is to look for a message"},
+};
 /** An engine's, by their offset from its base. */
 static const struct fields RING_FIELDS[] = {
     {0x30, "20:3 times 8 bytes"},
     {0x34, "20:2 times 4 bytes"},
     {0x3c, "0 valid, 20:12 pages - 1"},
-    {0x50, "0 no idle messages, 7 no power down at waits, 12 none at semaphores, 31:16x changes"},
-    {0x9c, "8 stop, 9 idle, 31:16x changes"},
-    {0xc4, "6:1 MOCS for reads, 13:8 MOCS for writes, 31:16x changes"},
+    {0x50, "0 no idle messages, 7 no power down at waits, 12 none at semaphores, 31:16x mask"},
+    {0x9c, "8 stop, 9 idle, 31:16x mask"},
+    {0xc4, "6:1 MOCS for reads, 13:8 MOCS for writes, 31:16x mask"},
     {0x23c, "20:0 idle for, 31 no switch until it's preempted"},
-    {0x244, "0 nothing is restored, 3 no switch at waits, 31:16x changes"},
-    {0x29c, "3 no legacy mode, 13 MSI-X, 31:16x changes"},
+    {0x244, "0 nothing is restored, 3 no switch at waits, 31:16x mask"},
+    {0x29c, "3 no legacy mode, 13 MSI-X, 31:16x mask"},
 };
-static const char *fields_of(u32 at) {
+static const char *fields_of(u32 at, bool write) {
+  if (write)
+    for (u32 i = 0; i < COUNT(WRITTEN); i++)
+      if (WRITTEN[i].at == at) return WRITTEN[i].text;
+  // xe_pat.c, xe_mocs.c.
+  if (at >= 0x4800 && at < 0x4898) return "9 compressed, 7:6 L3's class, 5:4 L3's policy, 3:2 L4's policy, 1:0 coherency";
+  if (at >= 0x4000 && at < 0x4040) return "8 whatever PAT says/unless PAT says otherwise, 5:4 L3's policy, 3:2 L4's policy";
   // (The media GT's are the main one's, further up; so are the display's pipes and planes.)
   const u32 media = at >= 0x380000 && at < 0x3c0000 ? at - 0x380000 : at;
   const u32 pipe = at >= 0x60000 && at < 0x74000 && (at & 0xf000) != 0 ? (at & 0xf0fff) : at;
@@ -127,7 +139,16 @@ static void describe(char *to, size_t room, const char *text, u32 v) {
   to[0] = 0;
   while (*text != 0 && n + 60 < room) {
     int high, low = -1, used = 0;
-    if (sscanf(text, "%d:%d%n", &high, &low, &used) != 2) sscanf(text, "%d%n", &high, &used);
+    if (sscanf(text, "%d:%d%n", &high, &low, &used) != 2) {
+      used = 0;
+      low = -1;
+      sscanf(text, "%d%n", &high, &used);
+    }
+    // (Without a bit: only words.)
+    if (used == 0) {
+      snprintf(to, room, "%s", text);
+      return;
+    }
     text += used;
     const bool hex = *text == 'x';
     if (hex) text++;
@@ -153,10 +174,14 @@ static void describe(char *to, size_t room, const char *text, u32 v) {
 void trace_register(struct card *c, bool write, u32 at, u32 v) {
   const struct reg *r = reg_find(c, at);
   char words[400] = "";
-  const char *fields = fields_of(at);
+  const char *fields = fields_of(at, write);
+  // (A dozen registers are there for each engine.)
+  const char *whose = "", *of = "";
+  for (enum engine e = 0; e < ENGINES; e++)
+    if (at >= ENGINE[e].base && at < ENGINE[e].base + 0x800) whose = ENGINE[e].name, of = "'s ";
   if (fields != NULL) describe(words, sizeof words, fields, v);
-  trace(c, "%s %s (%x): %08x%s%s", write ? "writes" : "reads ", r != NULL ? r->name : "?", at, v, *words ? "  " : "",
-        words);
+  trace(c, "%s %s%s%s (%x): %08x%s%s", write ? "writes" : "reads ", whose, of, r != NULL ? r->name : "?", at, v,
+        *words ? "  " : "", words);
 }
 
 void trace_entry(struct card *c, bool write, u32 page, u64 entry) {
