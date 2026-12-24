@@ -11,7 +11,7 @@ enum { SETS = (2 * GC_BLOCKS + 63) / 64 };
 
 // --------------------------------------------------------------- registers
 
-static u32 word_of(struct gc *g, u32 word) {
+u32 gc_word_of(struct gc *g, u32 word) {
   if (g->word[word] == 0) {
     // (Flags and a0 come back whether anybody wrote them or not. Others that nobody wrote aren't read: start() sees to it.)
     if (word >= (ARF0 + FLAGS) / 4) g->word[word] = spv_local_of(&g->s, spv_type(&g->s, U32_), spv_u32(&g->s, 0));
@@ -21,7 +21,7 @@ static u32 word_of(struct gc *g, u32 word) {
 }
 u32 gc_get(struct gc *g, u32 word) {
   struct spirv *const s = &g->s;
-  if (word < GC_WORDS) return spv_load(s, T(U32_), word_of(g, word));
+  if (word < GC_WORDS) return g->lane ? gl_word(g, word) : spv_load(s, T(U32_), gc_word_of(g, word));
   // Registers that say what the thread is, as eu.c's begin() has them.
   const u32 at = word * 4 - ARF0;
   if (at == MASK) return spv_load(s, T(U32_), g->active);
@@ -38,7 +38,9 @@ u32 gc_get(struct gc *g, u32 word) {
 void gc_set(struct gc *g, u32 word, u32 value, u32 cond) {
   if (word >= GC_WORDS) return;
   struct spirv *const s = &g->s;
-  spv_store(s, word_of(g, word), cond == 0 ? value : spv_select(s, T(U32_), cond, value, gc_get(g, word)));
+  if (cond != 0) value = spv_select(s, T(U32_), cond, value, gc_get(g, word));
+  if (g->lane) gl_set_word(g, word, value);
+  else spv_store(s, gc_word_of(g, word), value);
 }
 u32 gc_bits(struct gc *g, i32 at, u32 size) {
   struct spirv *const s = &g->s;
@@ -84,7 +86,7 @@ static u32 predicate_bits(struct gc *g, const struct inst *i) {
   return shift < 32 ? spv_and(s, spv_shr(s, gc_get(g, (ARF0 + FLAGS) / 4 + (i->flag >> 1)), N(shift)), N(all)) : N(0);
 }
 /** Of any and all: a bool for all lanes. */
-static u32 predicate_of_all(struct gc *g, const struct inst *i) {
+u32 gc_predicate_of_all(struct gc *g, const struct inst *i) {
   struct spirv *const s = &g->s;
   const u32 all = i->lanes == 32 ? ONES : BIT(i->lanes) - 1, bits = predicate_bits(g, i);
   const u32 yes = i->predicate == P_ANY ? spv_compare(s, OpINotEqual, bits, N(0)) : spv_compare(s, OpIEqual, bits, N(all));
@@ -97,7 +99,7 @@ u32 gc_runs(struct gc *g, const struct inst *i, u32 lane, bool predicated) {
   if (!predicated || i->predicate == P_NONE) return runs;
   u32 yes;
   if (i->predicate == P_NORMAL) yes = spv_compare(s, i->inverse ? OpIEqual : OpINotEqual, spv_and(s, predicate_bits(g, i), N(BIT(lane))), N(0));
-  else yes = predicate_of_all(g, i);
+  else yes = gc_predicate_of_all(g, i);
   return runs == 0 ? yes : spv_both(s, runs, yes);
 }
 u32 gc_mask(struct gc *g, const struct inst *i) {
@@ -107,23 +109,34 @@ u32 gc_mask(struct gc *g, const struct inst *i) {
   if (i->predicate == P_NORMAL) {
     const u32 bits = predicate_bits(g, i);
     mask = spv_and(s, mask, i->inverse ? spv_not(s, bits) : bits);
-  } else if (i->predicate != P_NONE) mask = spv_select(s, T(U32_), predicate_of_all(g, i), mask, N(0));
+  } else if (i->predicate != P_NONE) mask = spv_select(s, T(U32_), gc_predicate_of_all(g, i), mask, N(0));
   return mask;
 }
 
 // ------------------------------------------------------------------- stops
 
+/** How a thread ended, besides enum gpu_how: as nothing of it is done, it's GPU_LOST in the end, for the CPU to do all of it. */
+enum { ANEW = 100 };
 /** A thread stops: what it was doing is told, and the loop left. The block of the module's ends by that. */
 static void stops_at(struct gc *g, const struct gc_block *b, u32 k, enum gpu_how how, u32 why, u32 address, u32 more) {
   struct spirv *const s = &g->s;
   static _Thread_local u8 live[GC_BYTES];
+  if (g->trying) return;
   gc_wanted(g, b, k, live);
   for (u32 n = ARF0; n < ARF0 + FLAGS && !g->keep_all; n++)
     if (live[n] != 0) {
       gc_fail(g, "an accumulator would have to be kept where the thread stops (byte %x)", b->ip);
       break;
     }
-  spv_store(s, g->how, N(how));
+  // Whoever has done nothing yet that's seen may begin anew, and needn't leave its registers. (Of a group it'd be all or none.)
+  const struct gc_step *const step = k < b->count ? &g->steps[b->first + k] : NULL;
+  u32 reason = GPU_BY_CODE;
+  const bool constant = spv_known(s, why, &reason);
+  const bool anew = g->lane && how == GPU_STOPPED && step != NULL && step->fresh && g->a->from == 0 && g->a->group == 0 && !(constant && (reason == GPU_BY_CODE || reason == GPU_LONG));
+  if (anew) spv_store(s, g->how, spv_select(s, T(U32_), spv_compare(s, OpIEqual, why, N(GPU_PAGE)), N(GPU_AGAIN), N(ANEW)));
+  else spv_store(s, g->how, N(how));
+  if (g->lane && how == GPU_WAITS) gl_remember(g, (u32)(b - g->blocks));
+  else if (g->lane && !anew) gl_leave(g, live);
   spv_store(s, g->ip, N(k < b->count ? g->steps[b->first + k].ip : b->ip));
   spv_store(s, g->why, why);
   // (Nobody comes to a place where it isn't known, but by a jump over what changes it.)
@@ -138,7 +151,7 @@ void gc_stop_if(struct gc *g, u32 c, const struct gc_block *b, u32 k, enum gpu_w
 void gc_stop_if_told(struct gc *g, u32 c, const struct gc_block *b, u32 k, u32 why, u32 address, u32 more) {
   struct spirv *const s = &g->s;
   u32 v;
-  if (spv_known(s, c, &v) && !v) return;
+  if (g->trying || (spv_known(s, c, &v) && !v)) return;
   const u32 merge = spv_if(s, c);
   stops_at(g, b, k, GPU_STOPPED, why, address, more);
   spv_at(s, merge);
@@ -255,6 +268,7 @@ static u32 ways_of(const struct gc *g, u32 n, struct gc_way *ways) {
 static bool block(struct gc *g, u32 n) {
   struct spirv *const s = &g->s;
   const struct gc_block *const b = &g->blocks[n];
+  if (g->lane) gl_block(g, n);
   arrive(g, n);
   for (u32 k = 0; k < b->done; k++) {
     const struct gc_step *const step = &g->steps[b->first + k];
@@ -265,6 +279,7 @@ static bool block(struct gc *g, u32 n) {
       // Whoever sent no message before would wait for ever: that's for the CPU to say. Others wait outside of all this (rounds()).
       gc_stop_if(g, spv_compare(s, OpIEqual, spv_load(s, T(U32_), g->sent), N(0)), b, k, GPU_ODD, 0, 0);
       spv_store(s, g->to, N(b->next));
+      if (g->lane) gl_block_ends(g, n);
       stops_at(g, b, k, GPU_WAITS, N(GPU_BY_CODE), 0, 0);
       return false;
     }
@@ -286,7 +301,17 @@ static bool block(struct gc *g, u32 n) {
     return false;
   }
   if (b->jip == GC_NONE) spv_store(s, g->to, N(b->next));
+  if (g->lane) gl_block_ends(g, n);
   return true;
+}
+void gc_try_block(struct gc *g, u32 n) {
+  // (What's a result of its own, or beyond the body, may stay: nobody uses it.)
+  const u32 body = g->s.part[BODY].n, marks = g->s.part[MARKS].n;
+  g->trying = true;
+  block(g, n);
+  g->trying = false;
+  g->s.part[BODY].n = body;
+  g->s.part[MARKS].n = marks;
 }
 
 // ------------------------------------------------------- blocks in their order
@@ -405,8 +430,10 @@ static bool loop(struct gc *g, const struct gc_loop *l, struct set *at) {
       const u32 left = spv_sub(s, spv_load(s, T(U32_), g->budget), N(1));
       spv_store(s, g->budget, left);
       const u32 over = spv_compare(s, OpIEqual, left, N(0));
-      for (u32 n = first_in(&again, 0); n != GC_NONE; n = first_in(&again, n + 1))
+      for (u32 n = first_in(&again, 0); n != GC_NONE; n = first_in(&again, n + 1)) {
+        if (g->lane) gl_block(g, n);
         gc_stop_if(g, backwards == 1 ? over : spv_both(s, over, spv_compare(s, OpIEqual, to, N(n))), &g->blocks[n], 0, GPU_LONG, 0, 0);
+      }
       spv_goto(s, more);
     }
   } else {
@@ -577,7 +604,8 @@ static void go_on(struct gc *g) {
   const u32 left = beyond(g, gc_push(g, offsetof(struct gpu_push, lefts), U64_), g->thread, sizeof(struct gpu_left));
   const u32 registers = beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), g->thread, 64 * kept_of(g));
   u32 k = 0;
-  for (u32 r = 0; r < g->a->grfs; r++) {
+  // (An invocation that's a lane finds them by itself: gpu_code_lane.c.)
+  for (u32 r = 0; r < g->a->grfs && !g->lane; r++) {
     if (g->kept[r / 64] >> (r % 64) & 1) fetch(g, live, r, further(g, registers, 64 * k++));
     else
       for (u32 w = 0; w < 16; w++)
@@ -609,6 +637,8 @@ static void go_on(struct gc *g) {
   spv_store(s, g->active, spv_and(s, spv_and(s, active, lanes), spv_not(s, out)));
   free(who);
 }
+/** Where a thread's registers go when it stops. */
+u32 gc_registers(struct gc *g) { return beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), g->thread, 64 * kept_of(g)); }
 static u32 four_of(struct gc *g, const u32 *v) {
   struct spirv *const s = &g->s;
   return MAKE(s, OpCompositeConstruct, T(V4_), v[0], v[1], v[2], v[3]);
@@ -633,14 +663,15 @@ static void leave(struct gc *g) {
   spv_poke(s, T(V4_), further(g, to, 16), four_of(g, second), 8);
   for (u32 n = 0; n < g->a->lanes; n += 4) spv_poke(s, T(V4_), further(g, to, offsetof(struct gpu_left, at) + n * 4), four_of(g, at + n), 8);
   u32 v[12];
-  for (u32 n = 0; n < 4; n++) v[n] = gc_get(g, (ARF0 + FLAGS) / 4 + n);
-  for (u32 n = 0; n < 8; n++) v[4 + n] = gc_get(g, (ARF0 + ADDRESS) / 4 + n);
+  for (u32 n = 0; n < 4; n++) v[n] = spv_load(s, U, gc_word_of(g, (ARF0 + FLAGS) / 4 + n));
+  for (u32 n = 0; n < 8; n++) v[4 + n] = spv_load(s, U, gc_word_of(g, (ARF0 + ADDRESS) / 4 + n));
   for (u32 n = 0; n < 3; n++) spv_poke(s, T(V4_), further(g, to, offsetof(struct gpu_left, flags) + n * 16), four_of(g, v + 4 * n), 8);
 
   // (cr0, as the program may have changed it.)
   spv_poke(s, U, further(g, to, offsetof(struct gpu_left, unused)), spv_load(s, U, g->cr0_left), 4);
 
-  const u32 registers = beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), g->thread, 64 * kept_of(g));
+  if (g->lane) return;
+  const u32 registers = gc_registers(g);
   u32 k = 0;
   for (u32 r = 0; r < g->a->grfs; r++) {
     if (!(g->kept[r / 64] >> (r % 64) & 1)) continue;
@@ -709,8 +740,8 @@ static void rounds(struct gc *g) {
   if (g->a->slm >= 4) {
     // It's 0 at first, or as the group left it: what whoever ran there before had in it is nobody's business. Each thread sees to a part.
     const u32 was = beyond(g, gc_push(g, offsetof(struct gpu_push, slm), U64_), g->group, g->a->slm), words = g->a->slm / 4;
-    const struct spv_for f = spv_for(s, N((words + group - 1) / group));
-    const u32 word = spv_add(s, spv_mul(s, f.n, N(group)), g->place), one = spv_if(s, spv_compare(s, OpULessThan, word, N(words)));
+    const struct spv_for f = spv_for(s, N((words + g->m->invocations - 1) / g->m->invocations));
+    const u32 word = spv_add(s, spv_mul(s, f.n, N(g->m->invocations)), g->nth), one = spv_if(s, spv_compare(s, OpULessThan, word, N(words)));
     spv_store(s, gc_shared(g, word), g->a->from == 0 ? N(0) : spv_peek(s, U, beyond(g, was, word, 4), 4));
     spv_fi(s, one);
     spv_rof(s, &f);
@@ -750,7 +781,7 @@ static void rounds(struct gc *g) {
   spv_at(s, merge);
   if (g->a->slm < 4) return;
   // Shared memory is told, if somebody has something left to do. (All are through with it.)
-  const u32 first = spv_compare(s, OpIEqual, g->place, N(0));
+  const u32 first = spv_compare(s, OpIEqual, g->nth, N(0));
   const u32 tells = spv_if(s, spv_both(s, first, spv_compare(s, OpINotEqual, spv_load(s, U, some), N(0))));
   const u32 to = beyond(g, gc_push(g, offsetof(struct gpu_push, slm), U64_), g->group, g->a->slm);
   const struct spv_for w = spv_for(s, N(g->a->slm / 4));
@@ -790,7 +821,45 @@ static void float_modes(struct gc *g, u32 main) {
   }
 }
 
-bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
+/** Which invocation this is, and what's found by that. */
+static void find_place(struct gc *g) {
+  struct spirv *const s = &g->s;
+  struct gpu_made *const m = g->m;
+  const u32 U = T(U32_), lanes = g->a->lanes, group = spv_builtin(s, WorkgroupId, T(V3_)), index = spv_builtin(s, LocalInvocationIndex, U);
+  u32 lane = 0;
+  // (Threads of no group are put into some: so many that there's something to do at once, and few enough for any device.)
+  m->of_thread = g->lane ? lanes : 1;
+  m->subgroup = g->lane ? lanes : 0;
+  const u32 threads = g->a->group != 0 ? g->a->group : g->lane ? 8 : 32;
+  m->invocations = threads * m->of_thread;
+  spv_at_start(s);
+  if (g->lane) {
+    // (Nobody says that subgroups' invocations follow each other.)
+    g->place = spv_load(s, U, spv_builtin(s, SubgroupId, U));
+    lane = spv_load(s, U, spv_builtin(s, SubgroupLocalInvocationId, U));
+    g->nth = spv_add(s, spv_mul(s, g->place, N(lanes)), lane);
+  } else g->nth = g->place = spv_load(s, U, index);
+  g->group = spv_add(s, MAKE(s, OpCompositeExtract, U, spv_load(s, T(V3_), group), 0), gc_push(g, offsetof(struct gpu_push, first), U32_));
+  g->thread = spv_add(s, spv_mul(s, g->group, N(threads)), g->place);
+  // (There's one thread at least; nobody knows but we.)
+  const u32 many = gc_push(g, offsetof(struct gpu_push, threads), U32_);
+  if (g->lane) {
+    gl_begin(g, lane);
+    // What registers are at first is read for whoever there is; if there's no such thread, it's the last one's.
+    const u32 last = spv_sub(s, many, N(1)), thread = spv_glsl2(s, U, GlUMin, g->thread, last);
+    if (g->a->from != 0) gl_given(g, 0, beyond(g, gc_push(g, offsetof(struct gpu_push, registers), U64_), thread, 64 * kept_of(g)));
+    for (u32 n = 0; n < GPU_GIVEN && g->a->from == 0; n++) {
+      const struct gpu_given *const v = &g->a->given[n];
+      if (v->count == 0) continue;
+      const u32 which = v->per == GPU_THREAD ? thread : v->per == GPU_PLACE ? g->place : N(0);
+      gl_given(g, n, beyond(g, gc_push(g, offsetof(struct gpu_push, given) + 8 * n, U64_), which, 64 * v->count));
+    }
+  }
+  s->ones = spv_sub(s, N(0), spv_glsl2(s, U, GlUMin, many, N(1)));
+  spv_at_start(s);
+}
+/** One form of it: an invocation is a lane, or a thread. */
+static bool make_form(const struct gpu_ask *a, struct gpu_made *m, bool keep_all, bool lanes) {
   struct gc *const g = calloc(1, sizeof *g);
   if (g == NULL) bug("no memory for a shader");
   memset(m, 0, sizeof *m);
@@ -803,7 +872,7 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
   struct spirv *const s = &g->s;
   spv_new(s);
   make_push(g);
-  const u32 U = T(U32_), index = spv_builtin(s, LocalInvocationIndex, U), group = spv_builtin(s, WorkgroupId, T(V3_)), nothing = T(VOID_);
+  const u32 U = T(U32_), nothing = T(VOID_);
   const u32 kind = ONCE(s, OpTypeFunction, 0, nothing), main = spv_label(s);
   DO(s, OpFunction, nothing, main, 0, kind);
   spv_at(s, spv_label(s));
@@ -822,6 +891,8 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
   g->vector = spv_local(s, U);
   g->number = spv_local(s, U);
   if (gc_read(g)) {
+    g->lane = lanes;
+    if (lanes) gl_new(g);
     g->wait = calloc(2 * g->blocks_n, sizeof *g->wait);
     if (g->wait == NULL) bug("no memory for a shader");
     for (u32 n = 0; n < g->blocks_n; n++) {
@@ -837,14 +908,9 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
         }
     }
     find_loops(g);
+    find_place(g);
+    if (lanes) gl_homes(g);
 
-    m->invocations = a->group != 0 ? a->group : 32;
-    m->of_thread = 1;
-    g->place = spv_load(s, U, index);
-    g->group = spv_add(s, MAKE(s, OpCompositeExtract, U, spv_load(s, T(V3_), group), 0), gc_push(g, offsetof(struct gpu_push, first), U32_));
-    g->thread = spv_add(s, spv_mul(s, g->group, N(m->invocations)), g->place);
-    // (There's one thread at least; nobody knows but we.)
-    s->ones = spv_sub(s, N(0), spv_glsl2(s, U, GlUMin, gc_push(g, offsetof(struct gpu_push, threads), U32_), N(1)));
     // Whoever isn't there has no lanes, and counts as through: others may wait for it.
     const u32 there = spv_if(s, spv_compare(s, OpULessThan, g->thread, gc_push(g, offsetof(struct gpu_push, threads), U32_)));
     const u32 begins = spv_peek(s, T(V4_), beyond(g, gc_push(g, offsetof(struct gpu_push, starts), U64_), g->thread, sizeof(struct gpu_start)), 4);
@@ -865,18 +931,34 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
     spv_store(s, g->number, MAKE(s, OpCompositeExtract, U, begins, 3));
     spv_store(s, g->budget, gc_push(g, offsetof(struct gpu_push, budget), U32_));
     if (a->from != 0) go_on(g);
-    else start(g);
+    else if (!lanes) start(g);
+    if (lanes) gl_enter(g);
     spv_fi(s, any);
     spv_fi(s, there);
     spv_store(s, g->to, N(g->from));
     rounds(g);
 
-    const u32 how = spv_load(s, U, g->how);
     const u32 is_one = spv_if(s, spv_compare(s, OpINotEqual, spv_load(s, U, g->lanes), N(0)));
+    const u32 how = spv_load(s, U, g->how);
+    // Registers of those who wait at a barrier, by where that is: until now it wasn't known whether they go on.
+    for (u32 n = 0; n < g->blocks_n && lanes; n++) {
+      if (!gl_recall(g, n)) continue;
+      const struct gc_block *const b = &g->blocks[n];
+      const u32 here = spv_compare(s, OpIEqual, spv_load(s, U, g->ip), N(g->steps[b->first + b->done - 1].ip));
+      const u32 waits = spv_if(s, spv_both(s, spv_compare(s, OpIEqual, how, N(GPU_WAITS)), here));
+      static _Thread_local u8 live[GC_BYTES];
+      gc_wanted(g, b, b->done - 1, live);
+      gl_leave(g, live);
+      spv_fi(s, waits);
+    }
+    // One lane tells of the thread.
+    const u32 one = lanes ? spv_if(s, gl_first(g)) : 0;
     const u32 stopped = spv_if(s, spv_compare(s, OpUGreaterThanEqual, how, N(GPU_STOPPED)));
     leave(g);
     spv_fi(s, stopped);
-    spv_poke(s, U, beyond(g, gc_push(g, offsetof(struct gpu_push, hows), U64_), g->thread, 4), how, 4);
+    const u32 told = spv_select(s, U, spv_compare(s, OpIEqual, how, N(ANEW)), N(GPU_LOST), how);
+    spv_poke(s, U, beyond(g, gc_push(g, offsetof(struct gpu_push, hows), U64_), g->thread, 4), told, 4);
+    if (one != 0) spv_fi(s, one);
     spv_fi(s, is_one);
     spv_put(s, BODY, OpReturn, NULL, 0);
     spv_put(s, BODY, OpFunctionEnd, NULL, 0);
@@ -886,6 +968,7 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
     if (!g->failed) m->words = spv_whole(s, main, &m->count);
   }
   const bool good = !g->failed;
+  if (g->lane) gl_free(g);
   gc_forget(g);
   free(g->wait);
   free(g->loops);
@@ -894,4 +977,9 @@ bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all) {
   free(g);
   return good;
 }
-bool gpu_code(const struct gpu_ask *a, struct gpu_made *m) { return gc_make(a, m, false); }
+bool gc_make(const struct gpu_ask *a, struct gpu_made *m, u32 how) {
+  if (!(how & GC_THREADS) && gl_can(a) && make_form(a, m, how & GC_KEEP_ALL, true)) return true;
+  if (how & GC_LANES) return false;
+  return make_form(a, m, how & GC_KEEP_ALL, false);
+}
+bool gpu_code(const struct gpu_ask *a, struct gpu_made *m) { return gc_make(a, m, 0); }

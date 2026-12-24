@@ -34,6 +34,8 @@ struct making {
   bool flush, flush_half, flush_twice;
   /** The whole of an integer's result matters, not only what's written of it. */
   bool exact;
+  /** Each lane does its own: whatever's asked for by a lane is this invocation's then. */
+  bool own;
   const char *cannot;
 };
 #define T(name) spv_type(m->s, name)
@@ -212,6 +214,16 @@ static struct val read(struct making *m, u32 k, u32 lane) {
   if (o->file == IMM) {
     const u64 v = immediate(o, lane, &type);
     raw = type_size(type) == 8 ? spv_u64(s, v) : N((u32)v);
+    if (m->own && (o->type == UV || o->type == V || o->type == VF)) {
+      i32 all[LANES];
+      for (u32 n = 0; n < LANES; n++) all[n] = (i32)immediate(o, (n - m->i->first) & 31, &type);
+      raw = gl_by_lane(m->g, all);
+    }
+  } else if (m->own) {
+    i32 at[LANES];
+    gl_places(m->g, m->i, o, true, at);
+    // (What isn't a register that's kept here is the same for all: gl_own() sees to it.)
+    raw = at[m->i->first] >= GC_BYTES ? gc_bits(m->g, at[m->i->first], type_size(type)) : gl_read(m->g, at, type_size(type));
   } else raw = gc_bits(m->g, eu_lane(m->g->who, m->i, o, true, lane), type_size(type));
   struct val v = {.type = (u8)type, .bits = (u8)(8 * type_size(type))};
   const u32 size = type_size(type);
@@ -568,12 +580,36 @@ static u32 table_of_bits(struct making *m, u32 f, u32 p, u32 q, u32 r) {
 /** Where the accumulator is that an instruction takes without saying so. */
 static u32 accumulator(const struct inst *i, u32 lane, u32 size) { return ACC + ((lane + i->first % 16) * size) % 1024; }
 static u32 high_part(u32 at) { return ARF0 + ACC_HIGH + (at - ACC) % 128; }
+/** The same for all lanes, if each does its own. high: what it has above 32 bits. */
+static void accumulators(const struct making *m, u32 size, bool high, i32 *at) {
+  const struct inst *const i = m->i;
+  for (u32 n = 0; n < LANES; n++) {
+    const bool there = n >= i->first && n < (u32)i->first + i->lanes;
+    const u32 mine = there ? accumulator(i, n - i->first, size) : 0;
+    at[n] = !there ? -1 : (i32)(high ? high_part(mine) : ARF0 + mine);
+  }
+}
+/** What an accumulator has, of a lane: size bytes of it. */
+static u32 accumulator_bits(struct making *m, u32 at, u32 size, bool high) {
+  if (!m->own) return gc_bits(m->g, (i32)(high ? high_part(at) : ARF0 + at), size);
+  i32 all[LANES];
+  accumulators(m, size, high, all);
+  return gl_read(m->g, all, size);
+}
 static u32 accumulated(struct making *m, u32 at) {
   struct spirv *const s = m->s;
-  const u32 a = gc_bits(m->g, (i32)(ARF0 + at), 4), b = gc_bits(m->g, (i32)high_part(at), 4);
+  const u32 a = accumulator_bits(m, at, 4, false), b = accumulator_bits(m, at, 4, true);
   return MAKE(s, OpBitcast, T(U64_), MAKE(s, OpCompositeConstruct, T(V2_), a, b));
 }
 static void accumulate(struct making *m, u32 at, u32 low_part, u32 high, u32 runs) {
+  if (m->own) {
+    i32 all[LANES];
+    accumulators(m, 4, false, all);
+    gl_write(m->g, all, 4, low_part, runs);
+    accumulators(m, 4, true, all);
+    gl_write(m->g, all, 4, high, runs);
+    return;
+  }
   gc_put(m->g, (i32)(ARF0 + at), 4, low_part, runs);
   gc_put(m->g, (i32)high_part(at), 4, high, runs);
 }
@@ -774,7 +810,7 @@ static struct val compute(struct making *m, struct val *x, u32 lane, u32 runs) {
     if (doubles) return of_double(cannot(m, "mac of doubles", F64_));
     if (floats) {
       const bool halves = i->src[0].type == HF && i->src[1].type == HF && to == HF;
-      const u32 raw = gc_bits(m->g, (i32)(ARF0 + accumulator(i, lane, halves ? 2 : 4)), halves ? 2 : 4);
+      const u32 raw = accumulator_bits(m, accumulator(i, lane, halves ? 2 : 4), halves ? 2 : 4, false);
       struct val was = {.type = halves ? HF : F, .is = SINGLE, .raw = raw};
       return of_single(fused(m, single(m, a), single(m, b), single(m, &was)));
     }
@@ -811,7 +847,8 @@ static struct val compute(struct making *m, struct val *x, u32 lane, u32 runs) {
     return of_single(r);
   }
   case OP_SRND: {
-    const u32 v = bits_of(m, single(m, a)), rest = spv_and(s, v, N(0x1fff)), chance = spv_and(s, bits_of(m, single(m, b)), N(0x1fff));
+    // (The second is a number of random bits, whatever they'd be as a float: it isn't flushed.)
+    const u32 v = bits_of(m, single(m, a)), rest = spv_and(s, v, N(0x1fff)), chance = spv_and(s, b->raw != 0 && b->type == F ? b->raw : bits_of(m, single(m, b)), N(0x1fff));
     const u32 size = spv_and(s, v, N(0x7fffffff));
     const u32 stays = spv_either(s, spv_compare(s, OpUGreaterThanEqual, size, N(0x7f800000)), spv_compare(s, OpULessThan, size, N(0x38800000)));
     const u32 up = spv_select(s, T(U32_), spv_compare(s, OpUGreaterThan, rest, chance), N(0x2000), N(0));
@@ -843,58 +880,100 @@ static u32 choose(struct making *m, struct val *x, u32 chosen) {
   return spv_select(s, type, first, finish(m, *a, C_NONE, NULL), finish(m, *b, C_NONE, NULL));
 }
 
-static void lanes_done(struct making *m, const struct gc_step *step, u32 from, u32 to) {
-  struct gc *const g = m->g;
+/** What comes of a lane: its result as it's written, what an accumulator has above that, and whether the condition holds. */
+struct done {
+  u32 raw, high, yes;
+};
+/** chosen: of a sel with a predicate, whether it's the first source. */
+static struct done lane_done(struct making *m, u32 n, u32 runs, u32 chosen) {
   struct spirv *const s = m->s;
   const struct inst *const i = m->i;
   const bool compares = i->op == OP_CMP || i->op == OP_CMPN, chooses = i->op == OP_SEL || i->op == OP_CSEL;
-  const bool conditional = i->cond != C_NONE && !chooses;
+  const bool conditional = i->cond != C_NONE && !chooses, null = is_null(&i->dst), acc = is_acc(&i->dst) && !type_float(i->dst.type);
+  const u32 size = type_size(i->dst.type);
+  struct done d = {.high = N(0)};
+  struct val x[3] = {0};
+  for (u32 k = 0; k < i->sources; k++)
+    if (k == 0 || !is_null(&i->src[k])) x[k] = read(m, k, n);
+    else x[k] = i->op == OP_MATH ? of_single(spv_f32(s, 0)) : integer(N(0), S32 | U32 | S64 | U64, 1);
+  if (compares) {
+    d.yes = holds_for(m, i->cond, &x[0], &x[1]);
+    if (i->op == OP_CMPN && (i->cond == C_GE || i->cond == C_L)) d.yes = spv_either(s, d.yes, is_none(m, &x[1]));
+    if (!null)
+      d.raw = size == 8 ? spv_select(s, T(U64_), d.yes, spv_u64(s, ~0ull), spv_u64(s, 0)) : spv_select(s, T(U32_), d.yes, N((u32)(~0ull >> (64 - 8 * size))), N(0));
+    if (acc) d.high = spv_select(s, T(U32_), d.yes, N(ONES), N(0));
+  } else if (chooses) {
+    if (i->op == OP_SEL && i->cond == C_NONE && chosen == 0) chosen = cannot(m, "sel without a condition or a predicate", BOOL_);
+    d.raw = choose(m, x, chosen);
+    if (acc) d.high = cannot(m, "sel to an accumulator", U32_);
+  } else {
+    struct val r = compute(m, x, n, runs);
+    if (acc && size == 4)
+      d.high = r.is != WHOLE ? N(0) : r.fits == 0 ? cannot(m, "an accumulator's upper bits", U32_) : MAKE(s, OpCompositeExtract, T(U32_), MAKE(s, OpBitcast, T(V2_), wide(m, &r)), 1);
+    d.raw = finish(m, r, conditional ? i->cond : C_NONE, &d.yes);
+  }
+  if (acc && size < 4 && !compares) d.high = type_signed(i->dst.type) ? spv_sar(s, narrowed(m, d.raw, size, true), N(31)) : N(0);
+  return d;
+}
+/** All lanes from one to another, by whoever does them all: one after the other, and written once they're all known. */
+static void lanes_done(struct making *m, u32 from, u32 to) {
+  struct gc *const g = m->g;
+  struct spirv *const s = m->s;
+  const struct inst *const i = m->i;
+  const bool conditional = i->cond != C_NONE && i->op != OP_SEL && i->op != OP_CSEL;
   const bool through = i->op == OP_MATH && (i->function == M_INVM || i->function == M_RSQRTM);
-  const bool null = is_null(&i->dst), acc = is_acc(&i->dst) && !type_float(i->dst.type);
+  const bool acc = is_acc(&i->dst) && !type_float(i->dst.type);
   const u32 size = type_size(i->dst.type), flag = (ARF0 + FLAGS) / 4 + (i->flag >> 1), shift = (i->flag & 1) * 16 + i->first;
   const u32 flags = i->op == OP_SEL && i->predicate != P_NONE ? gc_get(g, flag) : 0;
-  u32 raw[LANES], high[LANES] = {0}, runs[LANES], holding = N(0), mask = N(0);
+  u32 runs[LANES], holding = N(0), mask = N(0);
+  struct done d[LANES];
   for (u32 n = from; n < to; n++) {
     runs[n] = gc_runs(g, i, n, i->op != OP_SEL);
-    struct val x[3] = {0};
-    for (u32 k = 0; k < i->sources; k++)
-      if (k == 0 || !is_null(&i->src[k])) x[k] = read(m, k, n);
-      else x[k] = i->op == OP_MATH ? of_single(spv_f32(s, 0)) : integer(N(0), S32 | U32 | S64 | U64, 1);
-    u32 yes = 0;
-    if (compares) {
-      yes = holds_for(m, i->cond, &x[0], &x[1]);
-      if (i->op == OP_CMPN && (i->cond == C_GE || i->cond == C_L)) yes = spv_either(s, yes, is_none(m, &x[1]));
-      if (!null) raw[n] = size == 8 ? spv_select(s, T(U64_), yes, spv_u64(s, ~0ull), spv_u64(s, 0)) : spv_select(s, T(U32_), yes, N((u32)(~0ull >> (64 - 8 * size))), N(0));
-      if (acc) high[n] = spv_select(s, T(U32_), yes, N(ONES), N(0));
-    } else if (chooses) {
-      u32 chosen = 0;
-      if (flags != 0) {
-        chosen = spv_compare(s, OpINotEqual, spv_and(s, flags, N(shift + n < 32 ? BIT(shift + n) : 0)), N(0));
-        if (i->inverse) chosen = spv_never(s, chosen);
-      } else if (i->op == OP_SEL && i->cond == C_NONE) chosen = cannot(m, "sel without a condition or a predicate", BOOL_);
-      raw[n] = choose(m, x, chosen);
-      if (acc) high[n] = cannot(m, "sel to an accumulator", U32_);
-    } else {
-      struct val r = compute(m, x, n, runs[n]);
-      if (acc && size == 4) high[n] = r.is != WHOLE ? N(0) : r.fits == 0 ? cannot(m, "an accumulator's upper bits", U32_)
-                                    : MAKE(s, OpCompositeExtract, T(U32_), MAKE(s, OpBitcast, T(V2_), wide(m, &r)), 1);
-      raw[n] = finish(m, r, conditional ? i->cond : C_NONE, &yes);
+    u32 chosen = 0;
+    if (flags != 0) {
+      chosen = spv_compare(s, OpINotEqual, spv_and(s, flags, N(shift + n < 32 ? BIT(shift + n) : 0)), N(0));
+      if (i->inverse) chosen = spv_never(s, chosen);
     }
-    if (acc && size < 4 && !compares) high[n] = type_signed(i->dst.type) ? spv_sar(s, narrowed(m, raw[n], size, true), N(31)) : N(0);
-    if (conditional && shift + n < 32) holding = spv_or(s, holding, spv_select(s, T(U32_), yes, N(BIT(shift + n)), N(0)));
-    if ((conditional || through) && shift + n < 32) mask = spv_or(s, mask, runs[n] == 0 ? N(BIT(shift + n)) : spv_select(s, T(U32_), runs[n], N(BIT(shift + n)), N(0)));
+    d[n] = lane_done(m, n, runs[n], chosen);
+    if (shift + n >= 32) continue;
+    if (conditional) holding = spv_or(s, holding, spv_select(s, T(U32_), d[n].yes, N(BIT(shift + n)), N(0)));
+    if (conditional || through) mask = spv_or(s, mask, runs[n] == 0 ? N(BIT(shift + n)) : spv_select(s, T(U32_), runs[n], N(BIT(shift + n)), N(0)));
   }
-  for (u32 n = from; n < to && !null; n++) {
+  for (u32 n = from; n < to && !is_null(&i->dst); n++) {
     const i32 at = eu_lane(g->who, i, &i->dst, false, n);
     if (at < 0) continue;
-    gc_put(g, at, size, raw[n], runs[n]);
-    if (acc && at < ARF0 + ACC + 128 && size < 8) gc_put(g, ARF0 + ACC_HIGH + ((at - ARF0 - ACC) & ~3), 4, high[n], runs[n]);
+    gc_put(g, at, size, d[n].raw, runs[n]);
+    if (acc && at < ARF0 + ACC + 128 && size < 8) gc_put(g, ARF0 + ACC_HIGH + ((at - ARF0 - ACC) & ~3), 4, d[n].high, runs[n]);
   }
   if ((conditional || through) && shift < 32) {
     if (through) holding = mask;
     const u32 was = gc_get(g, flag);
     gc_set(g, flag, spv_or(s, spv_and(s, was, spv_not(s, mask)), spv_and(s, holding, mask)), 0);
   }
+}
+/** By each lane for itself (gpu_code_lane.c). What lanes had that don't run is only kept if somebody wants it. */
+static void own_done(struct making *m, const struct gc_step *step) {
+  struct gc *const g = m->g;
+  struct spirv *const s = m->s;
+  const struct inst *const i = m->i;
+  const bool through = i->op == OP_MATH && (i->function == M_INVM || i->function == M_RSQRTM);
+  const u32 active = gl_runs(g, i), predicate = i->op == OP_SEL ? 0 : gl_predicate(g, i);
+  const u32 parts[2] = {step->idle_kept ? active : 0, step->off_kept ? predicate : 0}, of_flags[2] = {step->idle_flags ? active : 0, step->off_flags ? predicate : 0};
+  const u32 runs = parts[0] != 0 && parts[1] != 0 ? spv_both(s, parts[0], parts[1]) : parts[0] | parts[1];
+  const u32 changes = of_flags[0] != 0 && of_flags[1] != 0 ? spv_both(s, of_flags[0], of_flags[1]) : of_flags[0] | of_flags[1];
+  const struct done d = lane_done(m, 0, runs, i->op == OP_SEL && i->predicate != P_NONE ? gl_predicate(g, i) : 0);
+  if (m->cannot != NULL) return;
+  if (!is_null(&i->dst)) {
+    i32 at[LANES];
+    gl_places(g, i, &i->dst, false, at);
+    gl_write(g, at, type_size(i->dst.type), d.raw, runs);
+    if (is_acc(&i->dst) && !type_float(i->dst.type) && type_size(i->dst.type) < 8) {
+      for (u32 n = 0; n < LANES; n++) at[n] = at[n] < 0 || at[n] >= ARF0 + ACC + 128 ? -1 : ARF0 + ACC_HIGH + ((at[n] - ARF0 - ACC) & ~3);
+      gl_write(g, at, 4, d.high, runs);
+    }
+  }
+  if (through) gl_set_flag(g, i, spv_bool(s, true), changes);
+  else if (gc_sets_flags(i)) gl_set_flag(g, i, d.yes, changes);
 }
 
 bool gc_alu_floats(const struct inst *i) {
@@ -945,10 +1024,12 @@ static const char *make(struct gc *g, const struct gc_step *step, bool really) {
   // An integer that becomes a float does so whole.
   m->exact |= sums && type_float(i->dst.type);
   const u32 body = g->s.part[BODY].n, marks = g->s.part[MARKS].n;
-  if (step->halves) {
-    lanes_done(m, step, 0, 16);
-    lanes_done(m, step, 16, 32);
-  } else lanes_done(m, step, 0, i->lanes);
+  m->own = g->lane && gl_own(g, step);
+  if (m->own) own_done(m, step);
+  else if (step->halves) {
+    lanes_done(m, 0, 16);
+    lanes_done(m, 16, 32);
+  } else lanes_done(m, 0, i->lanes);
   if (!really) {
     g->s.part[BODY].n = body;
     g->s.part[MARKS].n = marks;

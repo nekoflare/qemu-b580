@@ -3,10 +3,13 @@
 //   gpu_code.c         all of it together: threads, how they begin and end, jumps
 //   gpu_code_read.c    the program: blocks, who may wait where, which registers are still wanted
 //   gpu_code_alu.c     arithmetic, a lane at a time: what eu_slow.c does
+//   gpu_code_lane.c    where registers are if an invocation is a lane
 //   gpu_code_mem.c     messages to memory: what eu_mem.c does
 //   gpu_code_spirv.c   the words themselves
 //
-// A thread is one invocation, with a variable for each word of a register that
+// A thread is a subgroup, each of whose invocations is one of its lanes, if
+// the device has subgroups of that size and the program's such that it can be;
+// else it's one invocation, with a variable for each word of a register that
 // the code has to do with, and its lanes are done one after the other. The
 // thread goes through the code as eu.c has it go: lanes whose place is
 // elsewhere wait in a mask of their own for each such place. A jump forward
@@ -34,6 +37,12 @@ struct gc_step {
   const char *stops;
   /** Nobody knows where it goes on. */
   bool lost_way;
+  /** What lanes have that don't run, or are left out by a predicate, is wanted afterwards of what it writes: of registers, of flags. */
+  bool idle_kept, off_kept, idle_flags, off_flags;
+  /** No memory was written to before it, whichever way the thread came. */
+  bool fresh;
+  /** gpu_code_lane.c's: each lane does its own, or all do all of it. */
+  enum { UNDECIDED, OWN, ALL } way;
 };
 struct gc_block {
   u32 ip;
@@ -49,10 +58,24 @@ struct gc_block {
   bool lost, seen;
   /** Which blocks lanes may wait at when it begins: a bit each; and then those who left a loop, by the block of its end. */
   u64 *waits;
-  /** Each byte of registers, as it's wanted when it begins: 0: nobody reads it; 1 to 32: only that lane does, for itself; ANY. */
+  /** Each byte of registers, as it's wanted when it begins: 0: nobody reads it; 1 to 32: only that lane does, for itself; EACH: of flags,
+   *  each lane its bit; ANY. */
   u8 *live;
+  /** gpu_code_lane.c's: where each word of registers is when it begins, and each half of the flags; and where they are as it ends, if threads
+   *  wait at a barrier there. */
+  struct gc_home *homes, *waiting;
 };
-enum { ANY = 255 };
+enum { EACH = 254, ANY = 255 };
+/**
+ * Where a word of registers is, if an invocation is a lane. FIRST: as the thread began. SHARED: all lanes have it. Else each lane has a part
+ * of a block of registers, `stride` bytes for each, which begins at byte `base`: a word is part of one lane's, or of several's.
+ */
+struct gc_home {
+  u8 kind, stride;
+  int16_t base;
+};
+enum { NOWHERE, FIRST_, SHARED, PARTED };
+enum { GC_HOMES = GC_WORDS + 8 };
 
 struct gc {
   struct spirv s;
@@ -91,6 +114,8 @@ struct gc {
   u32 dispatch, vector, number;
   /** The push constants, and which thread it is: of all, of its group; which group. */
   u32 push, thread, place, group;
+  /** Which invocation of its workgroup. */
+  u32 nth;
   /** Where the innermost loop is left for; loops, each from its first block to its last, no two of which lie half over each other. */
   u32 leaving;
   struct gc_loop {
@@ -106,7 +131,62 @@ struct gc {
   u32 buffers_n, at_long, at_short, there, numbers, slm;
   /** Registers that come back of whoever stops. */
   u64 kept[4];
+
+  /** An invocation is a lane, and a subgroup a thread: gpu_code_lane.c. Else none of what follows is there. */
+  bool lane;
+  struct gc_lane *l;
+  /** A block is made only to see what comes of it: it's taken back. */
+  bool trying;
 };
+
+// ---------------------------------------------------------- gpu_code_lane.c
+
+/** Whether it can be so. */
+bool gl_can(const struct gpu_ask *a);
+void gl_new(struct gc *g);
+void gl_free(struct gc *g);
+/** Which lane it is, and whether that's 0. */
+u32 gl_lane(struct gc *g);
+u32 gl_first(struct gc *g);
+/** Said once each, where the program begins: which lane it is, and where registers are that are given (or were left: 0). */
+void gl_begin(struct gc *g, u32 lane);
+void gl_given(struct gc *g, u32 which, u32 address);
+/** Works out where registers are when each block begins; and has them there, when the thread begins. */
+void gl_homes(struct gc *g);
+void gl_enter(struct gc *g);
+/** Where registers are now, as a block ends where threads wait at a barrier; and to go by that again (false: it's no such block). */
+void gl_remember(struct gc *g, u32 n);
+bool gl_recall(struct gc *g, u32 n);
+/** A block begins; and it ends: registers go where the blocks after it have them. */
+void gl_block(struct gc *g, u32 n);
+void gl_block_ends(struct gc *g, u32 n);
+/** Whether each lane does its own of an instruction. */
+bool gl_own(struct gc *g, const struct gc_step *s);
+/** A word for all; and it's written by all. */
+u32 gl_word(struct gc *g, u32 word);
+void gl_set_word(struct gc *g, u32 word, u32 value);
+/** This lane's of an operand of an instruction it does by itself, by where each lane's is (LANES of them, -1: nowhere). */
+u32 gl_read(struct gc *g, const i32 *at, u32 size);
+/** cond: 0, or whether it's written; if not, what was there is kept. */
+void gl_write(struct gc *g, const i32 *at, u32 size, u32 value, u32 cond);
+/** Where each of the thread's lanes has an operand. */
+void gl_places(const struct gc *g, const struct inst *i, const struct operand *o, bool source, i32 *at);
+/** Whether this lane runs, but for the predicate: a bool, or 0: it does. And the predicate, or 0. */
+u32 gl_runs(struct gc *g, const struct inst *i);
+u32 gl_predicate(struct gc *g, const struct inst *i);
+/** This lane's flag of an instruction's, and it's written. */
+u32 gl_flag(struct gc *g, const struct inst *i);
+void gl_set_flag(struct gc *g, const struct inst *i, u32 value, u32 cond);
+/** A number that depends on the lane alone. */
+u32 gl_by_lane(struct gc *g, const i32 *v);
+/** Whether it's one of a mask's lanes: a bool. */
+u32 gl_among(struct gc *g, u32 mask);
+/** A bool: whether any lane has it so; which one is the first; and a value (of any type) as one lane has it. */
+u32 gl_any(struct gc *g, u32 c);
+u32 gl_who(struct gc *g, u32 c);
+u32 gl_of_lane(struct gc *g, u32 type, u32 value, u32 lane);
+/** A thread that stops leaves its registers, as they're needed from there on. */
+void gl_leave(struct gc *g, const u8 *live);
 
 // ---------------------------------------------------------- gpu_code_read.c
 
@@ -117,6 +197,7 @@ void gc_forget(struct gc *g);
 /** What's still wanted right before step k of a block, for those who run and those who wait: GC_BYTES of them, nobody's but 0. */
 void gc_wanted(struct gc *g, const struct gc_block *b, u32 k, u8 *live);
 bool gc_waits(const struct gc_block *b, u32 at);
+bool gc_sets_flags(const struct inst *i);
 bool gc_nobody_waits(const struct gc *g, const struct gc_block *b);
 struct gc_way {
   u32 to, at[2], many;
@@ -143,6 +224,12 @@ u32 gc_shared(struct gc *g, u32 word);
 
 // --------------------------------------------------------------- gpu_code.c
 
+/** The variable a word of registers is in, if all of the thread's in it; whether a predicate of all lanes holds; where registers are left. */
+u32 gc_word_of(struct gc *g, u32 word);
+u32 gc_predicate_of_all(struct gc *g, const struct inst *i);
+u32 gc_registers(struct gc *g);
+/** Makes a block and takes it back. */
+void gc_try_block(struct gc *g, u32 n);
 /** A word of registers, by its number; and to write it (cond: a bool, or 0: in any case). */
 u32 gc_get(struct gc *g, u32 word);
 void gc_set(struct gc *g, u32 word, u32 value, u32 cond);
@@ -159,5 +246,6 @@ void gc_stop_if(struct gc *g, u32 c, const struct gc_block *b, u32 k, enum gpu_w
 void gc_stop_if_told(struct gc *g, u32 c, const struct gc_block *b, u32 k, u32 why, u32 address, u32 more);
 /** A member of struct gpu_push, by its offset. */
 u32 gc_push(struct gc *g, u32 offset, enum spv_type type);
-/** gpu_code(), but whoever stops leaves all registers that are written anywhere, if keep_all: for tests. */
-bool gc_make(const struct gpu_ask *a, struct gpu_made *m, bool keep_all);
+/** gpu_code(), for tests: whoever stops leaves all registers that are written anywhere; only the one form, or only the other. */
+enum { GC_KEEP_ALL = 1, GC_LANES = 2, GC_THREADS = 4 };
+bool gc_make(const struct gpu_ask *a, struct gpu_made *m, u32 how);
