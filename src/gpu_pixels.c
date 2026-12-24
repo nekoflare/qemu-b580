@@ -21,8 +21,8 @@
 #include <stdlib.h>
 
 enum {
-  /** Threads that a worker takes for itself at a time. */
-  SOME = 256,
+  /** Threads that a worker takes for itself at a time, at most: so many times what one primitive may have in a tile. */
+  TIMES = 5,
   NONE = ONES,
 };
 /** One that was gathered. */
@@ -55,8 +55,9 @@ struct pixels {
   } halves[2], *half;
   /** With which primitive each tile goes on. */
   u32 *from, tiles_n, from_room;
-  /** Threads at most that a primitive has in a tile. */
-  u32 most;
+  /** Threads at most that a primitive has in a tile. Workers take TIMES as many at once for themselves, and what's left over has to be copied, too:
+   *  so there are only as many of them as are worth it. */
+  u32 most, workers;
   struct {
     /** Threads it has taken and not used, from here to there; and the tile it's at. */
     u32 at, end, tile;
@@ -74,7 +75,7 @@ bool pixels_room(struct worker *w, struct draw *d) {
   if (*end - *at >= a->most) return true;
   // (What's left over is for nobody.)
   for (u32 i = *at; i < *end; i++) h->batch.starts[i].lanes = 0;
-  const u32 want = most(a->most, SOME);
+  const u32 want = a->most * TIMES;
   *at = *end = 0;
   const u32 from = atomic_fetch_add(&h->taken, want);
   if (from > h->room || want > h->room - from) {
@@ -207,7 +208,7 @@ static bool larger(void **at, u32 *room, u32 n, size_t each) {
 static bool next_batch(struct worker *w, struct draw *d, struct half *h) {
   struct pixels *const a = &all;
   h->begins = pool_clock();
-  h->room = most(gpu_batch_most(a->gpu, a->program), (u32)pool_workers(w->pool) * most(a->most, SOME));
+  h->room = most(gpu_batch_most(a->gpu, a->program), a->workers * a->most * TIMES);
   h->batch = (struct gpu_batch){.program = a->program, .shader = &d->ps[a->kernel], .threads = h->room, .which = (u32)(h - a->halves)};
   if (!larger((void **)&h->threads, &h->threads_room, h->room, sizeof *h->threads) || !larger((void **)&h->tiles, &h->tiles_room, a->tiles_n, sizeof *h->tiles) ||
       !gpu_batch_new(a->gpu, &h->batch))
@@ -218,7 +219,7 @@ static bool next_batch(struct worker *w, struct draw *d, struct half *h) {
   atomic_store(&d->next, 0);
   a->half = h;
   d->gathers = a;
-  pool_all(w, gather, d);
+  pool_some(w, gather, d, a->workers);
   d->gathers = NULL;
   h->batch.threads = least(atomic_load(&h->taken), h->room);
   a->gpu->gathering += pool_clock() - h->begins;
@@ -244,9 +245,12 @@ bool pixels_draw(struct worker *w, struct draw *d, i64 area, u32 tiles, float co
   atomic_store(&p->cpu, cost);
   if (!gpu_program_worth(g, p, (u64)area, workers)) return false;
   p->watches = w->x->c->o.shaders == SHADERS_SOME;
+  const u32 lanes = d->ps_wide[a->kernel] ? 32 : 16;
   a->tiles_n = tiles;
   // (Of 32 squares together none may be left but some of the last thread's.)
   a->most = (TILE / 2 * TILE / 2 / 4 + 8) * (d->per_sample ? d->samples : 1);
+  const i64 shares = 1 + area * (d->per_sample ? d->samples : 1) / lanes / (3 * a->most);
+  a->workers = shares < workers ? (u32)shares : workers;
   if (!larger((void **)&a->from, &a->from_room, tiles, sizeof *a->from)) return false;
   memset(a->from, 0, tiles * sizeof *a->from);
   const u64 began = pool_clock();
