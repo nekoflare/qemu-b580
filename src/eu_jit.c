@@ -183,8 +183,9 @@ static bool jumps(const struct building *b, const struct step *s, u32 ip) {
 }
 /** One that isn't translated: eu.c does it, and what's after it. */
 static bool stops(const struct building *b, const struct step *s, u32 ip) {
-  return (s->i.form == FORM_SEND && s->i.ends) || (s->i.form == FORM_BRANCH && !jumps(b, s, ip));
+  return s->i.form == FORM_BRANCH && !jumps(b, s, ip);
 }
+static bool ends(const struct step *s) { return s->i.form == FORM_SEND && s->i.ends; }
 /** It says how floats are reckoned with from here on. */
 static bool changes(const struct step *s) { return s->special && s->i.dst.file == ARF && !s->i.dst.indirect && s->i.dst.nr >> 4 == A_CONTROL; }
 
@@ -216,7 +217,7 @@ static u32 look_for_code(struct building *b, struct card *c, struct thread *t, s
         }
       last_page = slot / 512;
       const struct inst *const i = &s->i;
-      if ((i->form == FORM_SEND && i->ends) || changes(s)) break;
+      if (ends(s) || changes(s)) break;
       if (i->form == FORM_BRANCH) {
         const u32 ends[2] = {ip + (u32)i->jip, ip + (u32)i->uip};
         for (u32 k = 0; k < 2 && i->src[0].file == IMM && i->op != OP_RET && i->op != OP_CALLA; k++)
@@ -246,7 +247,7 @@ static bool look_for_places(struct building *b, struct program *p) {
         if (within(b, ends[k])) mark(b, ends[k], BEGINS | JOINS | ENTERED);
       continue;
     }
-    if (i->form != FORM_BRANCH) continue;
+    if (i->form != FORM_BRANCH || ends(s)) continue;
     mark(b, next, BEGINS);
     mark(b, jip, BEGINS | ENTERED);
     switch (i->op) {
@@ -486,6 +487,11 @@ static void leave_at(struct jit *j, u32 ip) {
 static void by_c(struct jit *j, const struct plan *p, u32 ip, u32 undone) {
   const struct inst *const i = &p->s->i;
   jit_flush(j, false);
+  if (p->what == P_SEND && i->ends && !j->all) {
+    // Lanes that wait elsewhere never come here any more: that's eu.c's to say.
+    gr(j, CMP, ACTIVE, G(total));
+    seldom(j, jcc(j, NOT_EQUAL), SPENT, ip, undone + 1, j->building->places);
+  }
   if (p->what == P_SPECIAL) {
     store_constant(j, T(ip), ip);
     gm(j, 1, MOV, RDI, G(run), 0);
@@ -500,7 +506,7 @@ static void by_c(struct jit *j, const struct plan *p, u32 ip, u32 undone) {
   const bool predicated = i->predicate != P_NONE && i->op != OP_SEL, known = !predicated && (i->no_mask || j->all);
   jit_mask(j, i, predicated);
   u8 *skip = NULL;
-  if (!known) {
+  if (!known && !(p->what == P_SEND && i->ends)) {
     gr(j, TEST, RAX, host(RAX));
     skip = jcc(j, EQUAL);
   }
@@ -536,7 +542,7 @@ static bool block(struct jit *j, struct place *at, u32 grfs, bool some, bool hel
     if (stopped || (n > 0 && (b->marks[(ip - b->root) / 8] & BEGINS))) break;
     jit_plan(&b->plans[n], s, grfs);
     ip += s->i.bytes;
-    if (s->i.form == FORM_BRANCH || changes(s)) {
+    if (s->i.form == FORM_BRANCH || changes(s) || ends(s)) {
       last = s;
       n++;
       break;
@@ -603,6 +609,11 @@ static bool block(struct jit *j, struct place *at, u32 grfs, bool some, bool hel
     }
     together(j, last, ip);
     return true;
+  }
+  if (last != NULL && ends(last)) {
+    store_constant(j, G(ran), ENDED);
+    aim(jmp(j), j->leave);
+    return false;
   }
   if (last != NULL || stopped) {
     leave_at(j, last != NULL ? ip + last->i.bytes : ip + b->plans[n - 1].s->i.bytes);
