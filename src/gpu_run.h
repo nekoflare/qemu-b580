@@ -30,7 +30,8 @@ struct gpu {
   /** Of pixels: what the CPU's workers took to gather threads, all of the GPU's part as worker 0 saw it, and to finish them. */
   u64 gathering, shading, finishing;
 };
-/** The card's, opened when it's first asked for. NULL: nobody wants one (--gpu), there's none, or it's lost: that's said once. */
+/** The card's. It's opened by gpu_start(), or else when it's first asked for, which is waited for. NULL: nobody wants one (--gpu), there's none (yet), or
+ *  it's lost: that's said once. */
 struct gpu *gpu_of(struct card *c);
 void gpu_free(struct gpu *g);
 /** For whoever finds that it was lost. */

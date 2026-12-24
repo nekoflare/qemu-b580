@@ -364,6 +364,12 @@ bool pool_slowly(const struct pool *p);
 u64 pool_clock(void);
 /** false: give up (a fault, or it's been called off). */
 bool pool_goes_on(struct worker *w);
+/**
+ * For somebody who only waits for something that isn't the card's (the host's GPU), in between: he looks at nothing of the card's, and the main
+ * loop needn't wait for him. Afterwards all's as after pool_goes_on(), which is to be asked, too: the card may have been reset meanwhile.
+ */
+void pool_aside(struct worker *w);
+void pool_back(struct worker *w);
 /** It can't go on: an address that isn't there, or what was said. */
 void pool_fault(struct worker *w, u64 va, bool write, const char *why);
 

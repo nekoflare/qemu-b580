@@ -284,10 +284,14 @@ void eu_invalidate(struct card *c);
 
 // -------------------------------------------------------------------- gpu.c
 
+/** Has the host's GPU be opened, in the background, if it's wanted. */
+void gpu_start(struct card *c);
 /** Memory may have changed for shaders to see it (a flush, a new batch, something that was waited for): the host's GPU has copies of some. */
 void gpu_look(struct card *c);
 /** Says what it did, if there's one. */
 void gpu_summary(struct card *c);
+/** The last of all: if there's one, the process ends here. */
+void gpu_end(struct card *c);
 
 // ------------------------------------------------------ display.c, window.c
 

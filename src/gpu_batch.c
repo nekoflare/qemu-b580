@@ -255,7 +255,12 @@ static void send(struct gpu *g, struct gpu_batch *b, struct worker *w, bool begi
 static bool landed(struct gpu *g, struct gpu_batch *b, struct worker *w, u64 *ns) {
   const u64 number = b->number;
   b->number = 0;
-  if (number == 0 || !gpu_wait(g->d, number, ns)) {
+  // (The guest's accesses to registers go on meanwhile.)
+  pool_aside(w);
+  const bool good = number != 0 && gpu_wait(g->d, number, ns);
+  pool_back(w);
+  gpu_table_settle(g->table);
+  if (!good) {
     if (gpu_device_lost(g->d) != NULL) gpu_is_lost(g);
     return false;
   }
@@ -272,7 +277,7 @@ static const struct gpu_final *final_of(const struct gpu_batch *b, u32 n) {
   return b->briefs[n].ip == p->finals[0].ip ? &p->finals[0] : b->briefs[n].ip == p->finals[1].ip ? &p->finals[1] : NULL;
 }
 /** All that threads left, if some are somewhere else. */
-static bool get_others(struct gpu *g, const struct gpu_batch *b) {
+static bool get_others(struct gpu *g, const struct gpu_batch *b, struct worker *w) {
   const struct gpu_program *const p = b->program;
   u32 n = 0;
   while (n < b->threads && ((b->hows[n] != GPU_STOPPED && b->hows[n] != GPU_WAITS) || final_of(b, n) != NULL)) n++;
@@ -286,7 +291,12 @@ static bool get_others(struct gpu *g, const struct gpu_batch *b) {
     gpu_together(g->d);
     take(g, b, lefts, many * sizeof(struct gpu_left));
     take(g, b, registers, many * each);
-    if (gpu_wait(g->d, gpu_submit(g->d), &ns)) {
+    const u64 number = gpu_submit(g->d);
+    pool_aside(w);
+    const bool good = gpu_wait(g->d, number, &ns);
+    pool_back(w);
+    gpu_table_settle(g->table);
+    if (good) {
       g->ns += ns;
       return true;
     }
@@ -356,7 +366,7 @@ bool gpu_batch_end(struct gpu *g, struct gpu_batch *b, struct worker *w) {
   }
   free(lanes);
   if (p->turns > 0 && ++p->turned == TURNS_KEPT) p->turns--, p->turned = 0;
-  if (!get_others(g, b)) {
+  if (!get_others(g, b, w)) {
     give_up(b);
     return false;
   }

@@ -574,12 +574,14 @@ bool gpu_table_own(struct gpu_table *t, u64 va, const struct gpu_buffer *b, stru
   push->regions = s->slots_n - 1;
   return true;
 }
+void gpu_table_settle(struct gpu_table *t) {
+  if (!t->full && t->age == guest_age(t->c)) return;
+  drop_all(t);
+  t->age = guest_age(t->c);
+  t->full = false;
+}
 bool gpu_table_ready(struct gpu_table *t, struct worker *w, const struct space *space, struct gpu_push *push) {
-  if (t->full || t->age != guest_age(t->c)) {
-    drop_all(t);
-    t->age = guest_age(t->c);
-    t->full = false;
-  }
+  gpu_table_settle(t);
   struct space_table *const s = space_of(t, space);
   if (s == NULL) return false;
   s->used = ++t->now;

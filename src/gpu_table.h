@@ -15,6 +15,9 @@ bool gpu_table_ready(struct gpu_table *t, struct worker *w, const struct space *
 bool gpu_table_own(struct gpu_table *t, u64 va, const struct gpu_buffer *b, struct gpu_push *push);
 /** Somebody stopped for want of an address: its 2 MiB come into the table, if they may. Whether that changed anything. */
 bool gpu_table_want(struct gpu_table *t, const struct space *s, u64 va, bool write);
+/** After the main loop may have done something: if some of the guest's memory is gone since, the GPU has none of it any more, before anything else
+ *  is submitted (which would fail). */
+void gpu_table_settle(struct gpu_table *t);
 /** Commands that have to come after a dispatch, before it's submitted. */
 void gpu_table_after(struct gpu_table *t);
 /** Once it's done: what's known of pages (what's in the L2, what's compressed) is as if the CPU had written what was written. */

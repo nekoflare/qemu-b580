@@ -40,6 +40,8 @@ bool gpu_buffer_import(struct gpu_device *d, struct gpu_buffer *b, void *at, u64
 void gpu_buffer_free(struct gpu_device *d, struct gpu_buffer *b);
 
 struct gpu_pipeline;
+/** Pipelines it made: those that were on disk (gpu_cache.h), others, and how long those took. */
+void gpu_device_pipelines(const struct gpu_device *d, u32 *kept, u32 *compiled, u64 *ns);
 /** `constants`: what the shader's specialization constants from 0 on are; `subgroup`: the size it wants, all of them full, or 0. May be called by several of the
  *  host's threads at once. NULL: the driver doesn't take it. */
 struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup, const u32 *constants, u32 constants_n);
