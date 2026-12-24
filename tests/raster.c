@@ -709,8 +709,9 @@ static bool round_of(struct scene *s, u64 round, u64 *pixels, FILE *said) {
       if (getenv("VERBOSE") != NULL) printf("round %llu, %s: a fault at %llx\n", (unsigned long long)round, o->name, (unsigned long long)o->fault);
       continue;
     }
-    // What's marked as compressed was written: a mark that's wrong is a mistake told later of somebody who made none.
-    for (u32 b = 0; b < BUFFERS_N && s->packed && s->exact; b++) {
+    // What's marked as compressed was written: a mark that's wrong is a mistake told later of somebody who made none. (But not of the stencil:
+    // what's inverted twice is as it was, and was written.)
+    for (u32 b = 0; b < 3 && s->packed && s->exact; b++) {
       u32 wrong = 0;
       for (u32 at = 0; at < s->used[b]; at += 256)
         if (vram_is_compressed(&o->c, IN_VRAM + BUFFERS + b * BUFFER + at) && memcmp(before + b * BUFFER + at, o->memory + BUFFERS + b * BUFFER + at, 256) == 0 &&
