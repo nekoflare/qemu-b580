@@ -1156,7 +1156,9 @@ static void cost(const char *path, bool looked) {
   for (u32 ip = 0; ip < ask.bytes && loud && eu_decode((const u32 *)(const void *)(code + ip), &listed) == NULL; ip += listed.bytes) {
     char text[200];
     eu_text(&listed, text, sizeof text);
-    printf("%4x %s\n", ip, text);
+    struct gc g = {.a = &ask};
+    const char *const why = listed.form == FORM_SEND ? gc_send_cannot(&g, &listed) : NULL;
+    printf("%4x %s%s%s\n", ip, text, why != NULL ? "   <-- stops: " : "", why != NULL ? why : "");
   }
   for (u32 ip = 0; ip < ask.bytes || ip == 0;) {
     // (ip: where it's to begin; then the next message to the sampler's end.)
