@@ -794,7 +794,8 @@ int main(int argc, char **argv) {
     page_faults();
     faults_mended();
     time_slices();
-    // (Not parallel() yet: it registers the context and reads its queue, but doesn't load any engine's ports, whatever it waits for.)
+    // (Not parallel(): it takes the context and reads its queue, but loads no copy engine's ports, whatever it waits for. Two video engines it
+    // has run at once, under Linux: tests/linux/store.c.)
     activity();
     soft_reset();
     if (checks_failed == 0) printf("GuC's own code runs as it should\n");

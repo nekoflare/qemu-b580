@@ -114,6 +114,30 @@ static bool banned(u32 queue) {
   struct drm_xe_exec_queue_get_property p = {.exec_queue_id = queue, .property = DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN};
   return ask(DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, &p) == 0 && p.value != 0;
 }
+/** A queue of both engines of a class (a parallel context), which has a batch run on each at once. */
+static void both(const struct drm_xe_query_engines *engines, u32 class, u32 *batch, u64 batch_at, volatile u32 *out, u64 out_at, u32 sync) {
+  struct drm_xe_engine_class_instance two[2];
+  u64 at[2] = {batch_at, batch_at + 256};
+  u32 n = 0;
+  for (u32 i = 0; i < engines->num_engines && n < 2; i++)
+    if (engines->engines[i].instance.engine_class == class) two[n++] = engines->engines[i].instance;
+  if (n < 2) return;
+  for (u32 i = 0; i < 2; i++) {
+    u32 *b = batch + i * 64;
+    b[0] = 0x10000002, b[1] = (u32)out_at + i * 4, b[2] = (u32)(out_at >> 32), b[3] = 0xb0b0 + i, b[4] = 0x05000000;
+    out[i] = 0;
+  }
+  char name[100];
+  struct drm_xe_exec_queue_create q = {.width = 2, .num_placements = 1, .vm_id = vm, .instances = (u64)(uintptr_t)two};
+  struct drm_xe_sync done = {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = sync};
+  struct drm_xe_exec x = {.num_syncs = 1, .syncs = (u64)(uintptr_t)&done, .address = (u64)(uintptr_t)at, .num_batch_buffer = 2};
+  bool ran = ask(DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q) == 0;
+  x.exec_queue_id = q.exec_queue_id;
+  ran = ran && ask(DRM_IOCTL_XE_EXEC, &x) == 0 && sync_wait(sync);
+  snprintf(name, sizeof name, "%s, two at once: both batches end (%x, %x)", CLASSES[class], out[0], out[1]);
+  step(ran && out[0] == 0xb0b0 && out[1] == 0xb0b1, name);
+  if (q.exec_queue_id != 0) ask(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &(struct drm_xe_exec_queue_destroy){.exec_queue_id = q.exec_queue_id});
+}
 /** A batch that's given up, and one after it, of a queue of its own, that has to run. */
 static void hang(struct drm_xe_engine_class_instance e, u32 *batch, u64 batch_at, volatile u32 *out, u64 out_at, u32 sync, bool lost) {
   char name[120], who[40];
@@ -241,6 +265,7 @@ int main(int argc, char **argv) {
     struct drm_xe_exec_queue_destroy d = {.exec_queue_id = q.exec_queue_id};
     ask(DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &d);
   }
+  for (u32 class = 0; class < 5; class++) both(engines, class, batch + 8192, BATCH_AT + 32768, in_ours + 4096, OURS_AT + 16384, sync);
   if (argc > 1 && strcmp(argv[1], "hangs") == 0) {
     less_patience();
     for (int lost = 0; lost < 2; lost++)
