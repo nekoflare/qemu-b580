@@ -54,6 +54,8 @@ enum {
   COPIES_MOST = 256,
   /** Pages that nobody had touched yet, and which come to be there as they're given to the GPU: so many at most. */
   STIRRED_MOST = 1 << 18,
+  /** Regions of the GPU's own memory at most. */
+  OWNED_MOST = 72,
   SLOTS_LEAST = 1024,
   SLOTS_MOST = 1 << 16,
 };
@@ -107,6 +109,8 @@ struct space_table {
   u32 marked[WRITTEN_MOST];
   /** The region that was found last. */
   u32 found;
+  /** Slots that lead to memory of the GPU's own. */
+  u32 owned[OWNED_MOST], owned_n;
 };
 struct gpu_table {
   struct card *c;
@@ -243,6 +247,7 @@ static bool hash_new(struct gpu_table *t, struct space_table *s, u32 n) {
     s->slots = calloc(n, sizeof *s->slots);
     if (s->slots == NULL) return false;
     s->slots_n = n;
+    s->owned_n = 0;
     bool good = true;
     for (u32 i = 0; i < s->n; i++) good &= slot_find(s, s->regions[i]);
     if (!good) continue;
@@ -364,6 +369,14 @@ static u32 region_at(struct space_table *s, u32 number) {
     if (s->regions[i]->number == number) return s->found = i;
   return ONES;
 }
+/** (The last row is for memory that nobody asks of.) */
+static bool marks_there(struct gpu_table *t, struct space_table *s) {
+  if (s->marks.at != 0) return true;
+  if (!gpu_buffer_new(t->d, &s->marks, (WRITTEN_MOST + 1) * ROWS * 4, GPU_NEAR) || !gpu_buffer_new(t->d, &s->marks_here, WRITTEN_MOST * ROWS * 4, GPU_FAR))
+    return false;
+  memset(s->marks.map, 0, (WRITTEN_MOST + 1) * ROWS * 4);
+  return true;
+}
 /** Shaders may write there from now on. */
 static bool region_writes(struct gpu_table *t, struct space_table *s, u32 n) {
   struct region *const r = s->regions[n];
@@ -371,11 +384,7 @@ static bool region_writes(struct gpu_table *t, struct space_table *s, u32 n) {
     t->full = true;
     return false;
   }
-  if (s->marks.at == 0) {
-    if (!gpu_buffer_new(t->d, &s->marks, WRITTEN_MOST * ROWS * 4, GPU_NEAR) || !gpu_buffer_new(t->d, &s->marks_here, WRITTEN_MOST * ROWS * 4, GPU_FAR))
-      return false;
-    memset(s->marks.map, 0, WRITTEN_MOST * ROWS * 4);
-  }
+  if (!marks_there(t, s)) return false;
   r->writes = true;
   r->mark = (u16)s->marks_n;
   s->marked[s->marks_n++] = n;
@@ -535,6 +544,36 @@ static void copies_hold(struct gpu_table *t, struct space_table *s) {
   t->copies = false;
   for (u32 i = 0; i < s->n; i++) region_tell(t, s, i);
 }
+static void slot_tell(const struct space_table *s, u32 slot) { memcpy((struct gpu_region *)s->hash.map + slot, &s->slots[slot], sizeof *s->slots); }
+static void disown(struct space_table *s) {
+  while (s->owned_n > 0) {
+    const u32 slot = s->owned[--s->owned_n];
+    s->slots[slot] = (struct gpu_region){0};
+    slot_tell(s, slot);
+  }
+}
+bool gpu_table_own(struct gpu_table *t, u64 va, const struct gpu_buffer *b, struct gpu_push *push) {
+  struct space_table *const s = t->last;
+  if (s == NULL || va % WHOLE != 0 || b->size > OWNED_MOST * (u64)WHOLE || !marks_there(t, s)) return false;
+  for (u64 n = 0; n < b->size;) {
+    struct region r = {.number = (u32)((va + n) / WHOLE) + 1};
+    if (slot_find(s, &r)) {
+      s->slots[r.slot].to = (b->at + n) | GPU_THERE | GPU_WRITES;
+      s->slots[r.slot].marks = s->marks.at + WRITTEN_MOST * (ROWS * 4ull);
+      slot_tell(s, r.slot);
+      s->owned[s->owned_n++] = r.slot;
+      n += WHOLE;
+      continue;
+    }
+    // (There's no place for it: a larger table, and all of it anew.)
+    if (!hash_new(t, s, s->slots_n * 2)) return false;
+    for (u32 i = 0; i < s->n; i++) region_tell(t, s, i);
+    n = 0;
+  }
+  push->table = s->hash.at;
+  push->regions = s->slots_n - 1;
+  return true;
+}
 bool gpu_table_ready(struct gpu_table *t, struct worker *w, const struct space *space, struct gpu_push *push) {
   if (t->full || t->age != guest_age(t->c)) {
     drop_all(t);
@@ -544,6 +583,7 @@ bool gpu_table_ready(struct gpu_table *t, struct worker *w, const struct space *
   struct space_table *const s = space_of(t, space);
   if (s == NULL) return false;
   s->used = ++t->now;
+  disown(s);
   const bool other = t->last != s;
   t->last = s;
   for (u32 i = 0; i < s->n; i++) {

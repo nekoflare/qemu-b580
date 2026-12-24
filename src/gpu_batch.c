@@ -125,6 +125,7 @@ u32 gpu_batch_most(const struct gpu *g, const struct gpu_program *p) {
   if (n * far / (1024 * group) > FAR_MOST) n = (u64)FAR_MOST * 1024 * group / far;
   const u64 grown = p->last == 0 ? SCOUTS : (u64)p->last * GROWS;
   if (n > grown) n = grown;
+  if (p->scratch != 0 && n > (GPU_SCRATCH_MOST - 4 * MIB) / p->scratch) n = (GPU_SCRATCH_MOST - 4 * MIB) / p->scratch;
   if (p->gpu > 0 && (double)n * (double)p->gpu > WANTED) n = (u64)(WANTED / (double)p->gpu);
   if (n < group) n = group;
   return (u32)(n / group * group);
@@ -134,7 +135,8 @@ bool gpu_batch_new(struct gpu *g, struct gpu_batch *b) {
   sizes(g, b->program, NULL, b->threads, &near, &far);
   struct gpu_room *const r = b->room = &g->rooms[b->which];
   b->number = 0;
-  if (!larger(g, &r->near, near, GPU_NEAR) || !larger(g, &r->far, far, GPU_FAR) || !larger(g, &r->middle, far, GPU_NEAR)) {
+  if (!larger(g, &r->near, near, GPU_NEAR) || !larger(g, &r->far, far, GPU_FAR) || !larger(g, &r->middle, far, GPU_NEAR) ||
+      (b->program->scratch != 0 && !larger(g, &r->scratch, b->threads * (u64)b->program->scratch + 2 * MIB, GPU_NEAR))) {
     gpu_is_lost(g);
     return false;
   }
@@ -214,6 +216,8 @@ static void chain(struct gpu *g, const struct gpu_batch *b, u32 groups) {
       gpu_dispatch(g->d, l->goes_on, &push, sizeof push, groups - push.first < 65535 ? groups - push.first : 65535);
   }
 }
+/** The guest's address, as the thread takes it, of its scratch memory. It's 2 MiB from a multiple of that at the most. */
+static u64 scratch_from(const struct gpu_batch *b, u32 n) { return b->program->scratch_at + gpu_batch_number(b, n) * (u64)b->program->scratch; }
 /** One submission: threads from their start (`begins`), then the links. Its number is 0 if the GPU's lost, or there can't be a table. */
 static void send(struct gpu *g, struct gpu_batch *b, struct worker *w, bool begins) {
   struct gpu_program *const p = b->program;
@@ -222,6 +226,7 @@ static void send(struct gpu *g, struct gpu_batch *b, struct worker *w, bool begi
   const u32 groups = (b->threads + group - 1) / group;
   b->number = 0;
   if (!gpu_table_ready(g->table, w, &w->x->job.space, push)) return;
+  if (p->scratch != 0 && !gpu_table_own(g->table, scratch_from(b, 0) & ~(2 * MIB - 1ull), &b->room->scratch, push)) return;
   gpu_surfaces_ready(g->surfaces, w, push);
   for (u32 i = 0; i < p->links_n; i++)
     if (p->links[i].wanted && p->links[i].slot < 240) gpu_surface_want_slot(g->surfaces, w, b->shader, p->links[i].slot);
@@ -371,7 +376,7 @@ bool gpu_batch_end(struct gpu *g, struct gpu_batch *b, struct worker *w) {
   return true;
 }
 
-void gpu_batch_thread(const struct gpu_batch *b, u32 n, struct thread *t) {
+void gpu_batch_thread(const struct gpu_batch *b, u32 n, struct worker *w, struct thread *t) {
   const struct gpu_program *const p = b->program;
   const struct gpu_final *const f = final_of(b, n);
   if (f != NULL) {
@@ -389,6 +394,11 @@ void gpu_batch_thread(const struct gpu_batch *b, u32 n, struct thread *t) {
   const u8 *from = b->registers + (u64)n * p->kept * GRF_BYTES;
   for (u32 i = 0; i < 4; i++)
     for (u64 m = p->made.kept[i]; m != 0; m &= m - 1, from += GRF_BYTES) memcpy(t->grf[i * 64 + (u32)__builtin_ctzll(m)], from, GRF_BYTES);
+  if (p->scratch != 0) {
+    // (It goes on with a part of the guest's, as it's here.)
+    const u64 at = scratch_from(b, n) - (scratch_from(b, 0) & ~(2 * MIB - 1ull));
+    reach_write(&w->reach, p->scratch_at + t->number * (u64)p->scratch, (const u8 *)b->room->scratch.map + at, p->scratch);
+  }
   t->ip = l->ip;
   t->left = l->left;
   t->ran = l->ran;

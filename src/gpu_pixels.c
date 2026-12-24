@@ -115,7 +115,7 @@ void pixels_add(struct worker *w, struct draw *d, const struct prim *p, const st
     b->starts[i].lanes = 0;
     return;
   }
-  b->starts[i] = (struct gpu_start){t->lanes, s.pixels, s.whole, t->number};
+  b->starts[i] = (struct gpu_start){t->lanes, s.pixels, s.whole, gpu_batch_number(b, i)};
   const struct gpu_given *const g = b->program->ask.given;
   for (u32 k = 0; k < GPU_GIVEN; k++)
     if (g[k].count != 0 && g[k].per == GPU_THREAD) memcpy(b->given[k] + (u64)i * g[k].count * GRF_BYTES, t->grf[g[k].first], g[k].count * GRF_BYTES);
@@ -152,7 +152,7 @@ static void finish_thread(struct worker *w, struct draw *d, struct pixels *a, u3
   }
   struct shading s;
   struct thread *const t = shade_new(w, d, one->p, one->q, one->n, one->kernel, &s);
-  if (how == GPU_STOPPED) gpu_batch_thread(&h->batch, i, t);
+  if (how == GPU_STOPPED) gpu_batch_thread(&h->batch, i, w, t);
   else if (how == GPU_ENDED) t->ended = true;
   else {
     shade_given(w, t, &s);

@@ -316,7 +316,7 @@ static void one(struct worker *w, struct trial *t, struct gpu_program *p) {
     went++;
     thread_begin(w, &by_gpu, &t->shader, n, mask);
     grf_given(&by_gpu, 0, GIVEN);
-    gpu_batch_thread(&b, n, &by_gpu);
+    gpu_batch_thread(&b, n, w, &by_gpu);
     thread_begin(w, &by_cpu, &t->shader, n, mask);
     struct user of = {w, &t->shader};
     by_cpu.of = &of;

@@ -123,10 +123,35 @@ static bool same_ask(const struct gpu_ask *a, const struct gpu_ask *b) {
   return a->bytes == b->bytes && a->grfs == b->grfs && a->lanes == b->lanes && a->cr0 == b->cr0 && a->group == b->group && a->slm == b->slm &&
          a->barriers == b->barriers && memcmp(a->given, b->given, sizeof a->given) == 0 && memcmp(a->code, b->code, a->bytes) == 0;
 }
+struct gpu_scratch {
+  u64 at;
+  u32 each, numbers;
+};
+/** Where a shader's scratch memory is, by the surface that r0.5 says, and which numbers lead to where nothing of the guest's is. */
+static bool scratch_of(struct worker *w, const struct shader *s, struct gpu_scratch *to) {
+  u32 state[16];
+  u64 at;
+  struct region_look l;
+  const struct space *const space = &w->x->job.space;
+  if (!space_read(w->x->c, space, s->surfaces + (s->r0_5 >> 10 << 6), state, sizeof state, NULL, &at) || state[0] >> 29 != TYPE_SCRATCH) return false;
+  to->each = (state[3] & 0x3ffff) + 1;
+  to->at = (state[8] | (u64)state[9] << 32) & 0xffffffffffffull;
+  // (Two TiB on.)
+  const u64 numbers = (2048ull * GIB / to->each) & ~1023ull;
+  if (to->each < 512 || numbers > ONES / 2 || to->at + 4096ull * GIB >= BIT64(47)) return false;
+  to->numbers = (u32)numbers;
+  const u64 there = to->at + numbers * to->each;
+  for (u64 n = 0; n <= GPU_SCRATCH_MOST; n += 2 * MIB) {
+    space_look(w->x->c, space, there + n, &l);
+    if (l.pages != NULL || l.large != 0) return false;
+  }
+  return true;
+}
 struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct shader *s, struct gpu_ask *a) {
   struct gpu_programs *const all = g->programs;
   const struct gpu_text *const k = gpu_text_at(g->programs->texts, g->c, &w->x->job.space, s->instructions);
-  if (k == NULL || (k->scratch && s->r0_5 != 0)) return NULL;
+  struct gpu_scratch own = {0};
+  if (k == NULL || (k->numbered && s->r0_5 != 0) || (k->scratch && s->r0_5 != 0 && !scratch_of(w, s, &own))) return NULL;
   a->code = k->bytes;
   a->bytes = k->n;
   a->can = gpu_device_can(g->d);
@@ -172,6 +197,9 @@ struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct
     while (atomic_load(&p->state) == GPU_BEING_MADE) pthread_cond_wait(&all->changed, &all->lock);
     pthread_mutex_unlock(&all->lock);
   }
+  p->scratch = own.each;
+  p->scratch_at = own.at;
+  p->numbers = own.numbers;
   return atomic_load(&p->state) == GPU_READY ? p : NULL;
 }
 
@@ -280,6 +308,7 @@ void gpu_free(struct gpu *g) {
     gpu_buffer_free(g->d, &g->rooms[n].near);
     gpu_buffer_free(g->d, &g->rooms[n].middle);
     gpu_buffer_free(g->d, &g->rooms[n].far);
+    gpu_buffer_free(g->d, &g->rooms[n].scratch);
   }
   gpu_device_close(g->d);
   g->c->gpu = NULL;

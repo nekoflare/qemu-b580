@@ -212,7 +212,7 @@ static bool group_finish(struct worker *w, struct group *g, u32 k) {
       t->ended = true;
       g->running--;
     } else if (how == GPU_STOPPED || how == GPU_WAITS) {
-      gpu_batch_thread(b, first + i, t);
+      gpu_batch_thread(b, first + i, w, t);
       g->came += b->lefts[first + i].barriers >> 16;
     }
   }
@@ -241,7 +241,7 @@ static void batch_fill(struct dispatch *d, u64 n, u32 groups_n) {
     const bool cpus = cpus_own(d, k);
     for (u32 i = 0; i < d->threads; i++) {
       const u32 lanes = lanes_of(d, i), at = k * d->threads + i;
-      b->starts[at] = (struct gpu_start){cpus ? 0 : lanes, lanes, lanes, at};
+      b->starts[at] = (struct gpu_start){cpus ? 0 : lanes, lanes, lanes, gpu_batch_number(b, at)};
       u32 r[GRF_BYTES / 4] = {0};
       r[3] = d->shader.r0_3;
       r[5] = d->shader.r0_5 | (at & 0x3ff);

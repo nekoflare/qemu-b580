@@ -10,6 +10,9 @@ void gpu_table_free(struct gpu_table *t);
  *  constants that are of the table. false: there can't be one now. By worker 0, who has the others help. */
 struct worker;
 bool gpu_table_ready(struct gpu_table *t, struct worker *w, const struct space *s, struct gpu_push *push);
+/** Has memory of the GPU's own be found at an address of the space's, where nothing of the guest's is: until gpu_table_ready() comes again. All of
+ *  it is one piece, from a multiple of 2 MiB on. */
+bool gpu_table_own(struct gpu_table *t, u64 va, const struct gpu_buffer *b, struct gpu_push *push);
 /** Somebody stopped for want of an address: its 2 MiB come into the table, if they may. Whether that changed anything. */
 bool gpu_table_want(struct gpu_table *t, const struct space *s, u64 va, bool write);
 /** Commands that have to come after a dispatch, before it's submitted. */

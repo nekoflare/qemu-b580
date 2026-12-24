@@ -26,6 +26,8 @@ struct gpu_text {
   bool atomics;
   /** It looks at r0.5: which part of scratch memory is a thread's own. There are fewer parts than threads on the host's GPU at once. */
   bool scratch;
+  /** It reads that register for something else (its number among the threads that run at a time): then it's not known what for. */
+  bool numbered;
   /** Its messages to the sampler: the first of them. */
   struct gpu_message messages[GPU_MESSAGES];
   u32 messages_n;
