@@ -216,7 +216,14 @@ enum result pipe_control(struct card *c, struct engine_state *e, const u32 *w, u
   if (n != 6) return engine_bad(c, e, "has %u words: it's 6", n);
   const u32 flags = w[1], what = FIELD(flags, 15, 14);
   const bool index = flags & BIT(21), ggtt = flags & BIT(24);
-  if (is_compute(e) && (flags & only_3d) != 0)
+  // (The render target's and the depth cache's flush Mesa's iris sends on compute engines, too, before it changes
+  // STATE_BASE_ADDRESS, and B580s run with it.)
+  const u32 harmless = BIT(12) | BIT(0);
+  if (is_compute(e) && (flags & only_3d) != 0 && (flags & only_3d & ~harmless) == 0)
+    engine_say(c, e, NOTE,
+               "flushes caches of the 3D pipeline (%08x of %08x), and a compute engine has none: nothing comes of it",
+               flags & only_3d, flags);
+  else if (is_compute(e) && (flags & only_3d) != 0)
     engine_say(c, e, WRONG,
                "has flags (%08x of %08x) that need a 3D pipeline, and a compute engine has none: it may hang by them",
                flags & only_3d, flags);

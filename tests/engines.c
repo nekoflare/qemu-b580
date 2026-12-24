@@ -429,6 +429,13 @@ static void mistakes(void) {
   CODE_AT(&p, 0, 0x11001001, 0x7300, 0x50005, END);
   go(&p);
   nothing_said();
+  // Flags of PIPE_CONTROL that a compute engine has nothing for: iris sends two of them, others are mistakes.
+  CODE_AT(&p, 0, 0x7a000a04, 0x00101021, 0, 0, 0, 0, END);
+  go(&p);
+  nothing_said();
+  CODE_AT(&p, 0, 0x7a000004, BIT(20) | BIT(13) | BIT(12), 0, 0, 0, 0, END);
+  go(&p);
+  says("that need a 3D pipeline");
   // What's no command; one that's cut off by the ring's tail.
   p = new_program(CCS1, 10);
   CODE_AT(&p, 0, 0x1f800000);
