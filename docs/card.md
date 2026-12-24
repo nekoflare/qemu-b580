@@ -17,6 +17,7 @@ addresses, bits are counted from 0, and `15:8` is bits 15 to 8.
 - [GuC](#guc)
 - [Contexts and rings](#contexts-and-rings)
 - [Commands](#commands)
+- [Drawing and computing](#drawing-and-computing)
 - [Interrupts](#interrupts)
 - [The display](#the-display)
 - [When it hangs](#when-it-hangs)
@@ -295,8 +296,45 @@ many words it has, less two.
 | `56c20005` | `MEM_SET` |
 | `5100000e` | `XY_FAST_COLOR_BLT`: a rectangle of one color |
 
-Drawing and computing take many more, and state in memory that they point to.
-Mesa's `src/intel/genxml` describes each field of each.
+## Drawing and computing
+
+Shaders are programs for the card's cores, in its own machine code. A thread of one
+has 16 or 32 lanes that go together, 128 registers of 64 bytes (or 256), and gets
+its inputs in the first of them. It reads and writes memory, textures and pixels by
+messages, and the last instruction is one, too. The hardware doesn't look whether
+a result is there before it's used: each instruction says what it waits for.
+Without a compiler for them start with one that somebody else compiled.
+
+To compute, on a render or compute engine:
+
+1. `STATE_BASE_ADDRESS` says where surfaces' states, other states and shaders begin
+   in the address space. All that points to one is an offset from there.
+2. `CFE_STATE` says how many threads there may be, and where they have memory of
+   their own.
+3. `COMPUTE_WALKER` starts groups of threads. It has the interface descriptor in it:
+   where the shader is, how many threads a group has, its shared memory, its
+   barriers. It can store a value when all are done.
+4. `PIPE_CONTROL` flushes what they wrote.
+
+To draw, on the render engine, there's a line of stages, and commands called
+`3DSTATE_...` that set each of them. What's set stays until it's set again.
+A triangle takes, at the least:
+
+- `STATE_BASE_ADDRESS`, and the binding tables' pool
+- the URB's division (`3DSTATE_URB_ALLOC_VS`), which has the vertices that are shaded
+- vertices: buffers, elements, topology (`3DSTATE_VERTEX_BUFFERS`, `_ELEMENTS`,
+  `3DSTATE_VF_TOPOLOGY`)
+- `3DSTATE_VS`, and the stages that aren't used, switched off
+- viewports, scissors, clipping, `3DSTATE_SF`, `3DSTATE_RASTER`
+- `3DSTATE_SBE`, `3DSTATE_WM`, `3DSTATE_PS`, `3DSTATE_PS_EXTRA`: what pixels are given,
+  and their shader
+- blending, and depth and stencil, if only to say that there's none
+- a binding table with a surface state for the picture that's drawn to
+- `3DPRIMITIVE`, and a `PIPE_CONTROL` that flushes the render target's cache
+
+Mesa's `src/intel/genxml` describes each field of each command and state. `blorp`
+(`src/intel/blorp/blorp_genX_exec_brw.h`) is the shortest whole way to a rectangle
+there is, and the place to begin reading.
 
 ## Interrupts
 
