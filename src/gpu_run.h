@@ -23,6 +23,9 @@ struct gpu {
   /** gpu_batch.c's, for each of two batches: what threads begin with; what they leave; and that of it which the CPU wants, where it has it. */
   struct gpu_room {
     struct gpu_buffer near, middle, far, scratch;
+    /** Scratch memory of those that stopped somewhere in the middle, one after the other, and whose is where. */
+    struct gpu_buffer stopped;
+    u32 *whose, whose_n;
   } rooms[2];
   struct gpu_pipeline *pack;
   /** What it did: dispatches, threads that came to their end, that the CPU finished, or began anew; and the time it took, in ns. */

@@ -277,13 +277,28 @@ static const struct gpu_final *final_of(const struct gpu_batch *b, u32 n) {
   return b->briefs[n].ip == p->finals[0].ip ? &p->finals[0] : b->briefs[n].ip == p->finals[1].ip ? &p->finals[1] : NULL;
 }
 /** All that threads left, if some are somewhere else. */
+static bool is_other(const struct gpu_batch *b, u32 n) { return (b->hows[n] == GPU_STOPPED || b->hows[n] == GPU_WAITS) && final_of(b, n) == NULL; }
 static bool get_others(struct gpu *g, const struct gpu_batch *b, struct worker *w) {
   const struct gpu_program *const p = b->program;
   u32 n = 0;
-  while (n < b->threads && ((b->hows[n] != GPU_STOPPED && b->hows[n] != GPU_WAITS) || final_of(b, n) != NULL)) n++;
+  while (n < b->threads && !is_other(b, n)) n++;
   if (n == b->threads) return true;
   u32 last = b->threads - 1;
-  while ((b->hows[last] != GPU_STOPPED && b->hows[last] != GPU_WAITS) || final_of(b, last) != NULL) last--;
+  while (!is_other(b, last)) last--;
+  struct gpu_room *const r = b->room;
+  u32 all = 0;
+  if (p->scratch != 0) {
+    if (r->whose_n < b->threads) {
+      free(r->whose);
+      r->whose = malloc((r->whose_n = b->threads) * sizeof *r->whose);
+      if (r->whose == NULL) bug("no memory");
+    }
+    for (u32 k = n; k <= last; k++) r->whose[k] = is_other(b, k) ? all++ : ONES;
+    if (!larger(g, &r->stopped, all * (u64)p->scratch, GPU_FAR)) {
+      gpu_is_lost(g);
+      return false;
+    }
+  }
   const u64 each = p->kept * (u64)GRF_BYTES, many = last + 1 - n;
   const u64 lefts = b->push.lefts - b->room->middle.at + n * sizeof(struct gpu_left), registers = b->push.registers - b->room->middle.at + n * each;
   u64 ns = 0;
@@ -291,6 +306,8 @@ static bool get_others(struct gpu *g, const struct gpu_batch *b, struct worker *
     gpu_together(g->d);
     take(g, b, lefts, many * sizeof(struct gpu_left));
     take(g, b, registers, many * each);
+    for (u32 k = n; k <= last && all != 0; k++)
+      if (r->whose[k] != ONES) gpu_copy(g->d, &r->scratch, scratch_from(b, k) - (scratch_from(b, 0) & ~(2 * MIB - 1ull)), &r->stopped, r->whose[k] * (u64)p->scratch, p->scratch);
     const u64 number = gpu_submit(g->d);
     pool_aside(w);
     const bool good = gpu_wait(g->d, number, &ns);
@@ -406,8 +423,7 @@ void gpu_batch_thread(const struct gpu_batch *b, u32 n, struct worker *w, struct
     for (u64 m = p->made.kept[i]; m != 0; m &= m - 1, from += GRF_BYTES) memcpy(t->grf[i * 64 + (u32)__builtin_ctzll(m)], from, GRF_BYTES);
   if (p->scratch != 0) {
     // (It goes on with a part of the guest's, as it's here.)
-    const u64 at = scratch_from(b, n) - (scratch_from(b, 0) & ~(2 * MIB - 1ull));
-    reach_write(&w->reach, p->scratch_at + t->number * (u64)p->scratch, (const u8 *)b->room->scratch.map + at, p->scratch);
+    reach_write(&w->reach, p->scratch_at + t->number * (u64)p->scratch, (const u8 *)b->room->stopped.map + b->room->whose[n] * (u64)p->scratch, p->scratch);
   }
   t->ip = l->ip;
   t->left = l->left;

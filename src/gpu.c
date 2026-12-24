@@ -447,6 +447,8 @@ void gpu_free(struct gpu *g) {
     gpu_buffer_free(g->d, &g->rooms[n].middle);
     gpu_buffer_free(g->d, &g->rooms[n].far);
     gpu_buffer_free(g->d, &g->rooms[n].scratch);
+    gpu_buffer_free(g->d, &g->rooms[n].stopped);
+    free(g->rooms[n].whose);
   }
   gpu_device_close(g->d);
   g->c->gpu = NULL;
