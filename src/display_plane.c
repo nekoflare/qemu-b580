@@ -194,7 +194,7 @@ static bool check_plane(struct card *c, struct pipe *p, int layer) {
   bool scaled = false;
   for (u32 s = 0; s < 2; s++) {
     const u32 ps = peek(c, 0x68180 + (u32)p->i * 0x800 + s * 0x100);
-    scaled |= ps >> 31 && FIELD(ps, 27, 25) == (u32)layer + 1;
+    scaled |= ps >> 31 && FIELD(ps, 27, 25) == (u32)layer;
   }
   if (!scaled && (x + width > (source >> 16) + 1 || y + height > (source & 0xffff) + 1)) {
     say(c, WRONG, "%s is %ux%u at %u,%u, and the pipe %ux%u (PIPESRC): what's beyond makes the pipe run out of pixels", name, width,

@@ -146,6 +146,40 @@ static void test_formats(void) {
   check(!said("WRONG"), "a format is called wrong");
 }
 
+static void test_scaler(void) {
+  enum { PS_WIN_POS = 0x68170, PS_WIN_SZ = 0x68174, PS_CTRL = 0x68180 };
+  // Upside down, and mirrored with it: the first pixel is the last.
+  u32 *word = (u32 *)(void *)mine(0);
+  memset(word, 0, 1920 * 1080 * 4);
+  word[0] = 0x112233;
+  const u32 v = shows(8u << 23 | 2, 1920 * 4 / 64, 0x2000, 1919, 1079);
+  check(v == 0x112233, "turned by 180 degrees, the last pixel is %06x", v);
+  // A quarter of a picture, for all of the screen, by the pipe's first scaler.
+  for (u32 y = 0; y < 540; y++) for (u32 x = 0; x < 960; x++) word[y * 1920 + x] = y << 12 | x;
+  w32(SIZE1, 539u << 16 | 959);
+  w32(PS_CTRL, 1u << 31 | 1 << 25);
+  w32(PS_WIN_POS, 0);
+  w32(PS_WIN_SZ, 1920u << 16 | 1080);
+  shows(8u << 23, 1920 * 4 / 64, 0x2000, 0, 0);
+  const u32 *p = picture();
+  bool ok = p != NULL;
+  for (u32 y = 40; ok && y < 1080; y += 97) for (u32 x = 40; x < 1920; x += 101) {
+    const u32 got = p[y * 1920 + x] & 0xffffff, gx = got & 0xfff, gy = got >> 12;
+    if (gx + 2 < x / 2 || gx > x / 2 + 2 || gy + 2 < y / 2 || gy > y / 2 + 2) {
+      check(false, "scaled to twice its size, %u, %u is %u, %u of the picture", x, y, gx, gy);
+      ok = false;
+      break;
+    }
+  }
+  check(p != NULL, "with a scaler there's no picture: %s", display_status(c));
+  w32(PS_CTRL, 0);
+  w32(PS_WIN_SZ, 0);
+  w32(SIZE1, 1079u << 16 | 1919);
+  memset(word, 0, 1920 * 1080 * 4);
+  shows(8u << 23, 1920 * 4 / 64, 0x2000, 0, 0);
+  check(!said("WRONG"), "a right scaler is called wrong");
+}
+
 static void test_pointer(void) {
   shows(8u << 23, 1920 * 4 / 64, 0x2000, 0, 0);
   u32 *image = (u32 *)(void *)mine(48 << 20);
@@ -453,6 +487,7 @@ int main(int n, char **args) {
   test_time();
   test_flip();
   test_formats();
+  test_scaler();
   test_pointer();
   test_colors();
   test_ddc();

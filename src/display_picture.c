@@ -179,7 +179,7 @@ struct canvas {
   u32 *pixels;
   u32 width, height;
 };
-/** Where a scaler puts what's bound to it (0: the pipe, else a plane + 1): false if none is. */
+/** Where a scaler puts what's bound to it (0: the pipe, else the plane, counted from 1 as layers are): false if none is. */
 static bool scaler(struct card *c, const struct pipe *p, u32 binding, u32 *x, u32 *y, u32 *w, u32 *h) {
   for (u32 s = 0; s < 2; s++) {
     const u32 at = 0x68100 + (u32)p->i * 0x800 + s * 0x100;
@@ -222,7 +222,7 @@ static void draw_plane(struct card *c, struct pipe *p, int layer, const struct c
   if (width > WIDEST) width = WIDEST;
   const u32 ox = l->live[OFFSET] & 0xffff, oy = l->live[OFFSET] >> 16;
   u32 x = l->live[POS] & 0xffff, y = l->live[POS] >> 16, w = width, h = height;
-  const bool is_scaled = scaler(c, p, (u32)layer + 1, &x, &y, &w, &h);
+  const bool is_scaled = scaler(c, p, (u32)layer, &x, &y, &w, &h);
   if (x >= to->width) return;
   const u32 shown = w < to->width - x ? w : to->width - x;
 
