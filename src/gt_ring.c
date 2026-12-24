@@ -1,8 +1,7 @@
 // The registers each engine has, at its base: RING_... of Linux's
 // regs/xe_engine_regs.h, and what's to be set up in them (xe_hw_engine.c).
 // What runs there is engines.c's, which sets those that say how it's going
-// by poke(); on the media GT nothing does, but its engines' registers are
-// there, as drivers look at them.
+// by poke().
 #include "gt.h"
 
 static u32 ticks_read(struct card *c, struct reg *r) { return (u32)gt_ticks(c); }
@@ -103,9 +102,4 @@ static void ring(struct card *c, u32 base, enum domain d, u32 id) {
 void gt_ring_new(struct card *c) {
   for (enum engine e = 0; e < ENGINES; e++)
     ring(c, ENGINE[e].base, ENGINE[e].domain, (u32)ENGINE[e].irq_instance << 4 | ENGINE[e].irq_class);
-  // vcs0, vcs2, vecs0, vecs1.
-  ring(c, 0x1c0000, VDBOX0, 0 << 4 | 1);
-  ring(c, 0x1d0000, VDBOX2, 2 << 4 | 1);
-  ring(c, 0x1c8000, VEBOX0, 0 << 4 | 2);
-  ring(c, 0x1d8000, VEBOX1, 1 << 4 | 2);
 }

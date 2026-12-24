@@ -16,7 +16,8 @@
 
 // -------------------------------------------------------------------- irq.c
 
-enum engine { RCS0, BCS0, BCS8, CCS0, CCS1, ENGINES };
+/** The last four are the media GT's. */
+enum engine { RCS0, BCS0, BCS8, CCS0, CCS1, VCS0, VCS2, VECS0, VECS1, ENGINES };
 struct engine_info {
   /** "rcs0" */
   const char *name;

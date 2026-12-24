@@ -14,6 +14,8 @@ const struct engine_info ENGINE[ENGINES] = {
     [RCS0] = {"rcs0", 0x2000, 0, 0, 0, 0, 0, RENDER},  [BCS0] = {"bcs0", 0x22000, 3, 0, 15, 3, 0, GT},
     [BCS8] = {"bcs8", 0x3ee000, 3, 8, 23, 3, 1, GT},   [CCS0] = {"ccs0", 0x1a000, 5, 0, 4, 4, 0, RENDER},
     [CCS1] = {"ccs1", 0x1c000, 5, 1, 5, 4, 1, RENDER},
+    [VCS0] = {"vcs0", 0x1c0000, 1, 0, 0, 1, 0, VDBOX0},  [VCS2] = {"vcs2", 0x1d0000, 1, 2, 2, 1, 1, VDBOX2},
+    [VECS0] = {"vecs0", 0x1c8000, 2, 0, 31, 2, 0, VEBOX0}, [VECS1] = {"vecs1", 0x1d8000, 2, 1, 30, 2, 1, VEBOX1},
 };
 
 /** One half of a register: 31:16 or 15:0. */
@@ -32,6 +34,10 @@ static const struct line {
     [BCS8] = {"bcs8", 0, 23, 3, 8, {0x190030, false}, {0x19011c, false}},
     [CCS0] = {"ccs0", 0, 4, 5, 0, {0x190048, true}, {0x190100, true}},
     [CCS1] = {"ccs1", 0, 5, 5, 1, {0x190048, true}, {0x190100, false}},
+    [VCS0] = {"vcs0", 1, 0, 1, 0, {0x190034, true}, {0x1900a8, true}},
+    [VCS2] = {"vcs2", 1, 2, 1, 2, {0x190034, true}, {0x1900ac, true}},
+    [VECS0] = {"vecs0", 1, 31, 2, 0, {0x190034, false}, {0x1900d0, true}},
+    [VECS1] = {"vecs1", 1, 30, 2, 1, {0x190034, false}, {0x1900d0, false}},
     [FROM_GUC] = {"GuC", 0, 25, 4, 0, {0x190038, true}, {0x1900e8, true}},
 };
 struct irq {
