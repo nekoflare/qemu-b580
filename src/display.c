@@ -135,6 +135,7 @@ void display_new(struct card *c) {
   ddc_new(c);
   aux_new(c);
   dmc_new(c);
+  rest_new(c);
   display_reset(c);
 }
 void display_reset(struct card *c) {

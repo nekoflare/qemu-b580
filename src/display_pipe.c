@@ -103,6 +103,7 @@ static void pipe_catch_up(struct card *c, struct pipe *p) {
   p->blanks = n;
   const u32 also = planes_latch(c, p);
   happened(c, &c->display->of_pipe[p->i], VBLANK | VBLANK_UNMOD | VSYNC | also);
+  dsb_blank(c, p);
   if (p->stops) pipe_halt(c, p);
 }
 static void blank_timer(struct card *c, void *arg) {
@@ -116,11 +117,21 @@ void catch_up(struct card *c) {
 }
 
 /** It counts one behind: the first line of the picture is the frame's last here (intel_crtc_scanline_offset, intel_vblank.c). */
-static u32 line_read(struct card *c, struct reg *r) {
-  const struct pipe *p = whose(r);
-  if (!p->runs) return 0;
+u32 pipe_line(struct card *c, const struct pipe *p) {
   const u32 n = p->t.vtotal;
   return (u32)((pixels(c, p) / p->t.htotal + n - 1) % n);
+}
+u64 pipe_until(struct card *c, const struct pipe *p, u32 line) {
+  const u32 n = p->t.vtotal;
+  const u64 now = pixels(c, p) / p->t.htotal;
+  u64 then = now - now % n + (line + 1) % n;
+  if (then <= now) then += n;
+  const u64 at = when(p, then * p->t.htotal), t = now_ns(c);
+  return at > t ? at - t : 0;
+}
+static u32 line_read(struct card *c, struct reg *r) {
+  const struct pipe *p = whose(r);
+  return p->runs ? pipe_line(c, p) : 0;
 }
 static u32 frames_read(struct card *c, struct reg *r) {
   const struct pipe *p = whose(r);
@@ -212,6 +223,7 @@ void pipe_run(struct card *c, struct pipe *p) {
 void pipe_halt(struct card *c, struct pipe *p) {
   never(c, blank_timer, p);
   never(c, start, p);
+  dsb_forget(c, p);
   if (p->runs) p->frames_before += (u32)p->blanks;
   p->runs = p->stops = false;
   turn(c, at_of(p, 0x70008), 1 << 30, 0);
@@ -319,9 +331,8 @@ static void pipe_new(struct card *c, struct pipe *p) {
   static const struct {
     u32 at;
     const char *name;
-  } vrr[] = {{0x60420, "TRANS_VRR_CTL"},      {0x60424, "TRANS_VRR_VMAX"},   {0x60428, "TRANS_VRR_VMAXSHIFT"}, {0x6042c, "TRANS_VRR_STATUS"},
-             {0x60430, "TRANS_VRR_VTOTAL_PREV"}, {0x60434, "TRANS_VRR_VMIN"}, {0x60438, "TRANS_VRR_FLIPLINE"}, {0x6043c, "TRANS_VRR_STATUS2"},
-             {0x60470, "TRANS_PUSH"},         {0x60474, "TRANS_VRR_VSYNC"}};
+  } vrr[] = {{0x60420, "TRANS_VRR_CTL"},  {0x60424, "TRANS_VRR_VMAX"}, {0x60428, "TRANS_VRR_VMAXSHIFT"}, {0x6042c, "TRANS_VRR_STATUS"},
+             {0x60434, "TRANS_VRR_VMIN"}, {0x60438, "TRANS_VRR_FLIPLINE"}, {0x6043c, "TRANS_VRR_STATUS2"}};
   for (u32 i = 0; i < COUNT(vrr); i++) dreg(c, vrr[i].at + at, named("%s_%c", vrr[i].name, n), 0, ONES, trans);
 
   does(dreg(c, 0x46140 + (u32)p->i * 4, named("TRANS_CLK_SEL_%c", n), 0, ONES, trans), NULL, clock_write, p);
@@ -366,5 +377,6 @@ void pipes_new(struct card *c) {
     pipe_new(c, p);
     planes_new(c, p);
     color_new(c, p);
+    dsb_new(c, p);
   }
 }

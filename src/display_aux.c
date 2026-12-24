@@ -71,6 +71,8 @@ void aux_new(struct card *c) {
     dregs(c, aux_at(q) + 4, 5, named("DP_AUX_CH_DATA_%s", q->name), 0, 0);
     if (i > 0) does(dreg(c, q->phy + 0x70, named("PORT_HOTPLUG_CTL_%s", q->name), 0, ONES, 0), NULL, pica_detector_write, q);
   }
+  // (Port B's is asked for its state, too: it's there for a port this card hasn't got.)
+  dregs(c, 0x64110, 6, "DP_AUX_CH_B", 0, 0);
   does(dreg(c, 0xc4030, "SHOTPLUG_CTL_DDI", 0, ONES, 0), NULL, detector_write, NULL);
   does(dreg(c, 0xc4034, "SHOTPLUG_CTL_TC", 0, ONES, 0), NULL, detector_write, NULL);
   dreg(c, 0xc4038, "SHPD_FILTER_CNT", 0x1d9, ONES, 0);

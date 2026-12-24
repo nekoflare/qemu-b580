@@ -147,7 +147,7 @@ static void demand_done(struct card *c, void *arg) {
   happened(c, &c->display->of_misc, 1 << 3);
 }
 static u32 demand_write(struct card *c, struct reg *r, u32 now, u32 old) {
-  if (old >> 31 || peek(c, 0x46440) & UNDER_WAY) {
+  if ((r->at == DEMAND && old >> 31) || peek(c, 0x46440) & UNDER_WAY) {
     say(c, WRONG,
         "%s is written while the last demand is under way: wait until PMDEMAND_1's bit 31 and GEN12_DCPR_STATUS_1's bit 26 are 0",
         r->name);

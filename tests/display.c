@@ -1,0 +1,354 @@
+// The display: time, vblanks, flips, pointers, what's shown of each format,
+// the monitor's EDID by both ways, wells, a port's PLL, lists of DSB's, and
+// what's said of mistakes. The card is in this process.
+#include "../src/display.h"
+#include "client.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static struct card card;
+static struct card *const c = &card;
+
+static u32 r32(u32 at) { return mmio_read(c, at); }
+static void w32(u32 at, u32 v) { mmio_write(c, at, v); }
+/** Lets the card go on for so long. */
+static void pass(u32 ms) {
+  const u64 end = now_ns(c) + ms * MS;
+  while (now_ns(c) < end) {
+    const i64 next = card_turn(c);
+    usleep(next < 0 || next > 200000 ? 200 : (u32)(next / 1000) + 1);
+  }
+}
+static bool until(u32 at, u32 mask, u32 v, u32 ms) {
+  const u64 end = now_ns(c) + ms * MS;
+  while ((r32(at) & mask) != v) {
+    if (now_ns(c) > end) return false;
+    card_turn(c);
+    usleep(20);
+  }
+  return true;
+}
+/** What was said since the last time this was asked, from a file that's stderr. */
+static FILE *said_to;
+static bool said(const char *words) {
+  static char text[1 << 20];
+  static long from;
+  fflush(stderr);
+  fseek(said_to, 0, SEEK_END);
+  const long end = ftell(said_to);
+  fseek(said_to, from, SEEK_SET);
+  const size_t n = fread(text, 1, (size_t)(end - from) < sizeof text - 1 ? (size_t)(end - from) : sizeof text - 1, said_to);
+  text[n] = 0;
+  from = end;
+  return words == NULL ? n > 0 : strstr(text, words) != NULL;
+}
+static const u32 *picture(void) {
+  u32 w = 0, h = 0;
+  const u32 *p = display_picture(c, &w, &h);
+  return p != NULL && w == 1920 && h == 1080 ? p : NULL;
+}
+
+// Pipe A's.
+enum { CTL1 = 0x70180, STRIDE1 = 0x70188, POS1 = 0x7018c, SIZE1 = 0x70190, SURF1 = 0x7019c, OFFSET1 = 0x701a4, LIVE1 = 0x701ac, COLOR1 = 0x701cc };
+enum { IMR = 0x44404, IIR = 0x44408, IER = 0x4440c };
+/** A piece of the GGTT for pictures of ours, at video memory 64 MiB. */
+enum { OURS = 0x10000000, OURS_AT = 64 << 20 };
+static u8 *mine(u32 at) { return vram(c, OURS_AT + at, 1, "the test"); }
+
+static void test_time(void) {
+  const u32 first = r32(0x70040);
+  const u64 began = now_ns(c);
+  pass(200);
+  const double hz = (double)(r32(0x70040) - first) * 1e9 / (double)(now_ns(c) - began);
+  check(hz > 54 && hz < 66, "frames come at %.1f Hz", hz);
+  u32 seen = 0, last = 0;
+  for (int i = 0; i < 200; i++) {
+    const u32 line = r32(0x70000);
+    check(line < 1125, "it's at line %u of 1125", line);
+    seen += line != last;
+    last = line;
+    usleep(50);
+  }
+  check(seen > 100, "its line changes %u times in 200 looks", seen);
+  w32(IIR, ONES);
+  check((r32(IIR) & 1) == 0, "a vblank can't be cleared");
+  check(until(IIR, 1, 1, 40), "no vblank comes in 40 ms");
+}
+
+static void test_flip(void) {
+  for (u32 i = 0; i < 0x4000; i++) ggtt_set(c, OURS / PAGE + i, (u64)(OURS_AT + i * PAGE) | 3);
+  u32 *p = (u32 *)(void *)mine(0);
+  for (u32 i = 0; i < 1920 * 1080; i++) p[i] = 0x123456 + i;
+  w32(IMR, ~(1u << 3 | 1));
+  w32(CTL1, 0x84000000);
+  w32(IIR, ONES);
+  // Not before it's armed.
+  pass(20);
+  check(r32(LIVE1) == 0xfc000000, "it flipped without PLANE_SURF being written");
+  // Just after a vblank, so that the next is far.
+  until(0x70000, ONES, 5, 40);
+  w32(SURF1, OURS);
+  check(r32(LIVE1) == 0xfc000000, "it doesn't wait for the vblank");
+  check(until(LIVE1, ONES, OURS, 40), "it doesn't flip");
+  check(r32(IIR) & 1 << 3, "a flip isn't told in IIR (%08x)", r32(IIR));
+  const u32 *now = picture();
+  check(now != NULL && (now[0] & 0xffffff) == 0x123456 && (now[1920 * 1080 - 1] & 0xffffff) == 0x123456 + 1920 * 1080 - 1, "the picture isn't what was flipped to");
+  check(display_uses(c, OURS / PAGE + 2024) != NULL && display_uses(c, OURS / PAGE + 2025) == NULL && display_uses(c, 0xfc000) == NULL,
+        "the display's pages aren't known");
+  check(!said("WRONG"), "a right flip is called wrong");
+}
+
+/** Plane 1 as `width` by `height` of a format, and what's shown of it at x, y. */
+static u32 shows(u32 ctl, u32 stride, u32 color, u32 x, u32 y) {
+  w32(STRIDE1, stride);
+  w32(COLOR1, color);
+  w32(CTL1, 1u << 31 | ctl);
+  w32(SURF1, OURS);
+  pass(20);
+  const u32 *p = picture();
+  return p == NULL ? 0xdead0000 : p[y * 1920 + x] & 0xffffff;
+}
+static void test_formats(void) {
+  memset(mine(0), 0, 32 << 20);
+  u16 *half = (u16 *)(void *)mine(0);
+  u32 *word = (u32 *)(void *)mine(0);
+  half[7] = 0xf81f;
+  u32 v = shows(28u << 23, 1920 * 2 / 64, 0x2000, 7, 0);
+  check(v == 0xff00ff, "RGB565 is %06x", v);
+  word[1920 + 3] = 0x3ff << 20 | 0x200 << 10 | 1 << 2;
+  v = shows(4u << 23, 1920 * 4 / 64, 0x2000, 3, 1);
+  check(v == 0xff8001, "XRGB2101010 is %06x", v);
+  v = shows(4u << 23 | 1 << 20, 1920 * 4 / 64, 0x2000, 3, 1);
+  check(v == 0x0180ff, "XBGR2101010 is %06x", v);
+  // 1.0, 0.5 and 0.25, as halves of a float: R, G, B with the order turned round.
+  const u16 f[4] = {0x3c00, 0x3800, 0x3400, 0x3c00};
+  memcpy(mine(5 * 8), f, 8);
+  v = shows(12u << 23 | 1 << 20, 1920 * 8 / 64, 0x2000, 5, 0);
+  check(v == 0xff8040, "XBGR16161616F is %06x", v);
+  // White, TV's range, in YUYV.
+  memset(mine(0), 0x80, 1920 * 2);
+  for (u32 i = 0; i < 1920; i++) mine(0)[i * 2] = 235;
+  v = shows(0, 1920 * 2 / 64, 0x2000 | 2 << 17, 9, 0);
+  check(v == 0xffffff, "YUYV's white is %06x", v);
+  // Tile4: byte x, y of a tile as Mesa's picture of it has it: cell 13 (the second of the right half's second row) is at 832.
+  memset(mine(0), 0, 32 << 20);
+  const u32 stride = 1920 * 4 / 128;
+  word[(1 * 4096 + 13 * 64 + 2 * 16 + 4) / 4] = 0xabcdef;
+  v = shows(8u << 23 | 5 << 10, stride, 0x2000, 32 + (64 + 16 + 4) / 4, 4 + 2);
+  check(v == 0xabcdef, "Tile4 is %06x", v);
+  word[((stride + 3) * 4096 + 63 * 64 + 3 * 16 + 12) / 4] = 0x13579b;
+  v = shows(8u << 23 | 5 << 10, stride, 0x2000, 3 * 32 + 31, 32 + 31);
+  check(v == 0x13579b, "Tile4's last pixel is %06x", v);
+  check(!said("WRONG"), "a format is called wrong");
+}
+
+static void test_pointer(void) {
+  shows(8u << 23, 1920 * 4 / 64, 0x2000, 0, 0);
+  u32 *image = (u32 *)(void *)mine(48 << 20);
+  for (u32 i = 0; i < 64 * 64; i++) image[i] = 0x80400000;
+  // The plane gives some of its blocks, and both change at the same vblank.
+  w32(0x7027c, 0x02000000);
+  w32(SURF1, OURS);
+  w32(0x7017c, 0x02a90201);
+  w32(0x70140, 0x8003c02e);
+  w32(0x70080, 0x27);
+  w32(0x70088, 100 << 16 | 0x8000 | 10);
+  w32(0x70084, OURS + (48 << 20));
+  pass(20);
+  const u32 *p = picture();
+  check(p != NULL && (p[100 * 1920] & 0xffffff) == 0x400000 && (p[100 * 1920 + 53] & 0xffffff) == 0x400000 && (p[100 * 1920 + 54] & 0xffffff) == 0,
+        "a pointer half off the left edge isn't right");
+  check(!said("WRONG"), "a right pointer is called wrong");
+  // What's written after CURBASE takes it back.
+  w32(0x70084, OURS + (48 << 20));
+  w32(0x70088, 200 << 16 | 200);
+  pass(20);
+  p = picture();
+  check(p != NULL && (p[100 * 1920] & 0xffffff) == 0x400000, "CURPOS alone moves it");
+  w32(0x70080, 0);
+  w32(0x70084, 0);
+  pass(20);
+}
+
+static void test_colors(void) {
+  for (u32 i = 0; i < 1920; i++) ((u32 *)(void *)mine(0))[i] = 0x204080;
+  for (u32 i = 0; i < 256; i++) w32(0x4a000 + i * 4, (255 - i) * 0x010101);
+  w32(0x4a480, 1 << 30);
+  u32 v = shows(8u << 23, 1920 * 4 / 64, 0x2000, 1, 0);
+  check(v == 0xdfbf7f, "a table of 256 that inverts gives %06x", v);
+  // 1024 entries through one register, and red from blue by the matrix.
+  w32(0x4a400, 1 << 15);
+  for (u32 i = 0; i < 1024; i++) w32(0x4a404, i << 20 | i << 10 | i);
+  w32(0x4a480, 1 << 30 | 1);
+  static const u32 matrix[6] = {0, 0x7800u << 16, 0x7800, 0, 0x7800u << 16, 0};
+  // (1.0 is a half with twice its weight: 7 and 256 of 512.)
+  for (u32 i = 0; i < 6; i++) w32(0x49010 + i * 4, matrix[i]);
+  w32(0x49028, 1u << 31);
+  v = shows(8u << 23, 1920 * 4 / 64, 0x2000, 1, 0);
+  check(v == 0x804020, "a matrix that has blue as red, green as it is and red as blue gives %06x", v);
+  w32(0x49028, 0);
+  w32(0x4a480, 0);
+}
+
+static void test_ddc(void) {
+  u8 e[256];
+  bool ok = true;
+  for (u32 b = 0; b < 2 && ok; b++) {
+    w32(0xc5100, 11);
+    // Index and wait; 128 bytes; from 50, reading.
+    w32(0xc5104, 1 << 30 | 3 << 25 | 128 << 16 | b * 128 << 8 | 0xa1);
+    for (u32 i = 0; i < 128 && ok; i += 4) {
+      ok = until(0xc5108, 1 << 11, 1 << 11, 50);
+      const u32 v = ok ? r32(0xc510c) : 0;
+      memcpy(e + b * 128 + i, &v, 4);
+    }
+    until(0xc5108, 1 << 14, 1 << 14, 50);
+    w32(0xc5104, 1 << 30 | 4 << 25);
+    until(0xc5108, 1 << 9, 0, 50);
+    w32(0xc5100, 0);
+  }
+  check(ok, "GMBUS gives no EDID");
+  for (u32 b = 0; b < 2; b++) {
+    u8 sum = 0;
+    for (u32 i = 0; i < 128; i++) sum = (u8)(sum + e[b * 128 + i]);
+    check(sum == 0, "block %u of the EDID doesn't add up", b);
+  }
+  check(e[0] == 0 && e[1] == 255 && e[54] == (14850 & 255), "the EDID makes no sense");
+  // Nobody's on TC1.
+  w32(0xc5100, 9);
+  w32(0xc5104, 1 << 30 | 1 << 25 | 4 << 16 | 0xa1);
+  check(until(0xc5108, 1 << 10, 1 << 10, 10), "somebody answers on a port without a monitor");
+  w32(0xc5104, 1u << 31);
+  w32(0xc5104, 0);
+  w32(0xc5100, 0);
+  check(!said("WRONG"), "a right transfer is called wrong");
+}
+
+/** The same by hand: SCL and SDA of TC3's, each let go or pulled down. */
+enum { WIRES = 0xc5010 + 11 * 4 };
+static void wires(int clock, int data) { w32(WIRES, 1 | (clock ? 0 : 2 | 4) | 0x100 | (data ? 0 : 0x200 | 0x400)); }
+static bool put_byte(u8 v) {
+  for (int i = 7; i >= 0; i--) wires(0, v >> i & 1), wires(1, v >> i & 1), wires(0, v >> i & 1);
+  wires(0, 1), wires(1, 1);
+  const bool ok = !(r32(WIRES) >> 12 & 1);
+  wires(0, 1);
+  return ok;
+}
+static u8 get_byte(bool more) {
+  u8 v = 0;
+  for (int i = 0; i < 8; i++) wires(0, 1), wires(1, 1), v = (u8)(v << 1 | (r32(WIRES) >> 12 & 1)), wires(0, 1);
+  wires(0, !more), wires(1, !more), wires(0, !more), wires(0, 1);
+  return v;
+}
+static void test_by_hand(void) {
+  wires(1, 1), wires(1, 0), wires(0, 0);
+  check(put_byte(0xa0) && put_byte(0x08), "by hand nobody answers");
+  wires(0, 1), wires(1, 1), wires(1, 0), wires(0, 0);
+  check(put_byte(0xa1), "by hand nobody lets itself be read");
+  const u8 a = get_byte(true), b = get_byte(false);
+  check(a == 0x45 && b == 0xb5, "by hand the maker is %02x %02x", a, b);
+  wires(0, 0), wires(1, 0), wires(1, 1);
+}
+
+static void test_dsb(void) {
+  // Flips plane 1 back to the firmware's picture, at a vblank, and tells it.
+  static const u32 list[] = {
+      0, 5u << 24,                                          // (somewhere in lines 0 to 0: at the frame's second line)
+      1920 * 4 / 64, 1u << 24 | 15 << 20 | STRIDE1,         // a register
+      0x84000000, 1u << 24 | 15 << 20 | CTL1,
+      2, 9u << 24 | 0x4a000, 0x112233, 0x445566,            // two words to one
+      0xaa, 1u << 24 | 1 << 20 | 0x4a004,                   // the lowest byte of one
+      0xfc000000, 1u << 24 | 15 << 20 | SURF1,
+      1, 4u << 24,                                          // a vblank
+      0, 7u << 24,                                          // tell it
+      0, 0,
+  };
+  memset(mine(56 << 20), 0, 128);
+  memcpy(mine(56 << 20), list, sizeof list);
+  w32(IMR, ~(1u << 13));
+  w32(IIR, ONES);
+  w32(0x70b28, 1 << 16 | 1);
+  w32(0x70b08, 1u << 31);
+  w32(0x70b00, OURS + (56 << 20));
+  w32(0x70b04, OURS + (56 << 20) + 128);
+  check(r32(0x70b08) & 1, "a list that waits isn't busy");
+  check(until(IIR, 1 << 13, 1 << 13, 60), "DSB doesn't tell that it's done");
+  check(until(0x70b08, 1, 0, 5), "DSB stays busy");
+  check(r32(LIVE1) == 0xfc000000, "DSB's flip isn't there");
+  check(r32(0x4a000) == 0x445566 && r32(0x4a004) == 0xfefeaa, "DSB's words are %x and %x", r32(0x4a000), r32(0x4a004));
+  w32(0x70b28, 0x1f);
+  check(!said("WRONG"), "a right list is called wrong");
+}
+
+static void test_mistakes(void) {
+  // A pipe without power.
+  check(r32(0x73008) == 0 && said("pipe D's"), "pipe D without its well isn't told");
+  w32(0x45404, r32(0x45404) | 1 << 17);
+  check(until(0x45404, 1 << 16, 1 << 16, 5) && (r32(0x42000) >> 18 & 1), "pipe D's well doesn't come");
+  w32(0x73030, 0x55);
+  check(r32(0x73030) == 0x55, "a register in it isn't kept");
+  w32(0x45404, r32(0x45404) & ~(1u << 17));
+  pass(2);
+  w32(0x45404, r32(0x45404) | 1 << 17);
+  until(0x45404, 1 << 16, 1 << 16, 5);
+  check(r32(0x73030) == 0, "a register outlives its power");
+  said(NULL);
+
+  // A picture that isn't there.
+  w32(SURF1, 0x30000000);
+  pass(40);
+  check(said("nothing's there"), "a picture without memory isn't told");
+  check(picture() != NULL && picture()[0] == 0, "it's not black");
+  w32(SURF1, 0xfc000000);
+  // No part of the buffer.
+  w32(0x7027c, 0);
+  w32(SURF1, 0xfc000000);
+  w32(IMR, 0x7fffffff);
+  pass(40);
+  check(said("no part of the display's buffer") && r32(IIR) >> 31, "a plane without blocks isn't told");
+  w32(0x7027c, 0x02a90000);
+  w32(SURF1, 0xfc000000);
+  pass(20);
+  // The transcoder off under a plane; its PLL off under it.
+  said(NULL);
+  w32(0x70008, 0);
+  check(said("planes go first"), "a transcoder that goes off under a plane isn't told");
+  check(until(0x70008, 1 << 30, 0, 40), "a transcoder doesn't stop");
+  check(picture() == NULL && strncmp(display_status(c), "dark: ", 6) == 0, "without a transcoder it's not dark: %s", display_status(c));
+  w32(0x16f660, 0);
+  check(said("buffer drives the cable"), "a PLL that goes off under its buffer isn't told");
+  pass(1);
+  w32(0x70008, 1u << 31);
+  pass(5);
+  check(said("PLL isn't locked") && !(r32(0x70008) >> 30 & 1), "a transcoder starts without a clock");
+  display_reset(c);
+  check(strcmp(display_status(c), "1920x1080 at 60 Hz on TC3") == 0, "after a reset it's %s", display_status(c));
+}
+
+int main(void) {
+  said_to = freopen("tmp/display-said.txt", "w+", stderr);
+  card_new(c);
+  config_write(c, 4, &(u16){6}, 2);
+  check(strcmp(display_status(c), "1920x1080 at 60 Hz on TC3") == 0, "it begins with %s", display_status(c));
+  check(!said("WRONG"), "the firmware's own state is called wrong");
+  test_time();
+  test_flip();
+  test_formats();
+  test_pointer();
+  test_colors();
+  test_ddc();
+  test_by_hand();
+  test_dsb();
+  test_mistakes();
+  if (checks_failed == 0) return 0;
+  fflush(stderr);
+  rewind(said_to);
+  for (char line[1000]; fgets(line, sizeof line, said_to) != NULL;)
+    if (strncmp(line, "tests/", 6) == 0) fputs(line, stdout);
+  printf("%d of the display's checks failed (tmp/display-said.txt has what the card said)\n", checks_failed);
+  return 1;
+}

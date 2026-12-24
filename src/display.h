@@ -12,7 +12,9 @@
 //   display_ddc.c       the wire that asks an HDMI monitor what it is
 //   display_aux.c       the one that asks a DisplayPort one, and who notices that one is plugged in
 //   display_monitor.c   the monitor
-//   display_dmc.c       the display's microcontroller
+//   display_dmc.c       the display's microcontrollers
+//   display_dsb.c       engines that write registers from a list
+//   display_rest.c      registers that nothing comes of
 //
 // What's said to be so comes from Linux 7.x's drivers/gpu/drm/i915/display
 // (the file is named), or was read from a real card.
@@ -160,6 +162,9 @@ void pipe_run(struct card *c, struct pipe *p);
 void pipe_halt(struct card *c, struct pipe *p);
 /** The port isn't what it was: its PLL, its buffer. */
 void port_changed(struct card *c, struct port *q);
+/** The line it's at, as PIPEDSL has it; and how long, in ns, until it gets to one. */
+u32 pipe_line(struct card *c, const struct pipe *p);
+u64 pipe_until(struct card *c, const struct pipe *p, u32 line);
 /** Something happened of what `i` has bits for. */
 void happened(struct card *c, struct irqs *i, u32 bits);
 struct irqs irqs_new(struct card *c, u32 at, const char *name, u32 bit, u32 wells);
@@ -226,3 +231,11 @@ void i2c_stop(struct card *c);
 
 void dmc_new(struct card *c);
 bool dmc_loaded(struct card *c);
+
+// -------------------------------------------- display_dsb.c, display_rest.c
+
+void dsb_new(struct card *c, struct pipe *p);
+/** A vblank has begun; the pipe has gone off. */
+void dsb_blank(struct card *c, struct pipe *p);
+void dsb_forget(struct card *c, struct pipe *p);
+void rest_new(struct card *c);
