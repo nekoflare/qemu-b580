@@ -7,13 +7,11 @@
 // compressed. After Linux's xe_ggtt.c, xe_pt.c, xe_pat.c, regs/xe_gtt_defs.h.
 #define _GNU_SOURCE
 #include "gt.h"
-#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
-enum { ENTRIES = 1 << 20, UNDRAINED = 1100 };
-struct tlb;
+enum { ENTRIES = 1 << 20, UNDRAINED = 1100, TOLD = 256 };
 struct tables {
   u64 *ggtt;
   /** Entries that were written and may not have arrived yet, and what they were before; and a bit for each entry: it's one. */
@@ -29,9 +27,12 @@ struct tables {
   u64 *kept;
   u32 *seen, age;
 
-  /** The TLBs of address spaces, one for each of the host's threads that works for the card. */
-  struct tlb *tlbs;
-  pthread_mutex_t lock;
+  /** The last things address spaces' TLBs were told to forget, which each of them looks at when it next has something to do with it. */
+  struct {
+    u32 asid;
+    u64 va, size;
+  } told[TOLD];
+  u32 n_told;
 
   /** For each page of video memory: 0, or what `dirty` was when it was written; and whether it's compressed. */
   u32 *written;
@@ -58,7 +59,6 @@ void tables_new(struct card *c) {
   m->dirty[0] = 2;
   m->dirty[1] = 3;
   m->compressed = zeroes(VRAM / PAGE);
-  pthread_mutex_init(&m->lock, NULL);
 }
 
 // ------------------------------------------------- the L2, and compression
@@ -221,6 +221,8 @@ bool ggtt_write(struct card *c, u32 at, const void *from, u64 n, who_t who) {
 struct way {
   u64 root, page;
   u32 asid;
+  /** What had been told when it was last looked at (n_told). */
+  u32 since;
   bool there;
   /** It's been said that it's an old one. */
   bool told;
@@ -231,37 +233,44 @@ struct way {
   const u64 *at[5];
   u64 was[5];
 };
-enum { WAYS = 4096 };
+enum { WAYS = 8192 };
+/** Each of the host's threads that works for the card has a TLB of its own. */
 struct tlb {
   struct card *of;
-  struct tlb *next;
   struct way way[WAYS];
 };
 static _Thread_local struct tlb *mine;
 static struct tlb *my_tlb(struct card *c) {
   if (mine != NULL && mine->of == c) return mine;
-  struct tlb *t = zeroes(sizeof *t);
-  t->of = c;
-  pthread_mutex_lock(&c->tables->lock);
-  t->next = c->tables->tlbs;
-  c->tables->tlbs = t;
-  pthread_mutex_unlock(&c->tables->lock);
-  return mine = t;
+  if (mine == NULL) mine = zeroes(sizeof *mine);
+  memset(mine, 0, sizeof *mine);
+  mine->of = c;
+  return mine;
 }
 void tlb_forget(struct card *c, u32 asid, u64 va, u64 size) {
-  if (c->tables == NULL) return;
-  pthread_mutex_lock(&c->tables->lock);
-  for (struct tlb *t = c->tables->tlbs; t != NULL; t = t->next)
-    for (u32 i = 0; i < WAYS; i++) {
-      struct way *w = &t->way[i];
-      if (!w->there || (asid != ONES && w->asid != asid)) continue;
-      // (By the whole page it leads to, however big: any address in it has it forgotten.)
-      const u64 whole = (u64)PAGE << (9 * w->level);
-      const u64 from = w->page & ~(whole - 1);
-      if (from + (whole - 1) >= va && from - va < size) w->there = false;
-      else if (va >= from && va - from < whole) w->there = false;
-    }
-  pthread_mutex_unlock(&c->tables->lock);
+  struct tables *m = c->tables;
+  if (m == NULL || size == 0) return;
+  const u32 n = m->n_told;
+  m->told[n % TOLD].asid = asid;
+  m->told[n % TOLD].va = va;
+  m->told[n % TOLD].size = size;
+  __atomic_store_n(&m->n_told, n + 1, __ATOMIC_RELEASE);
+}
+/** Whether it has been told to forget this one since it was last looked at. */
+static bool forgotten(const struct tables *m, struct way *w) {
+  const u32 n = __atomic_load_n(&m->n_told, __ATOMIC_ACQUIRE);
+  if (w->since == n) return false;
+  // (More than is kept: nobody minds a TLB that forgets too much.)
+  if (n - w->since >= TOLD) return true;
+  // By the whole page it leads to, however big: any address in that has it forgotten.
+  const u64 whole = (u64)PAGE << (9 * w->level), from = w->page & ~(whole - 1), last = from + (whole - 1);
+  for (u32 i = w->since; i != n; i++) {
+    const u64 va = m->told[i % TOLD].va, size = m->told[i % TOLD].size;
+    const u64 end = va + (size - 1) < va ? ~0ull : va + (size - 1);
+    if ((m->told[i % TOLD].asid == ONES || m->told[i % TOLD].asid == w->asid) && from <= end && last >= va) return true;
+  }
+  w->since = n;
+  return false;
 }
 
 static const char *odd_leaf(struct card *c, const struct way *w) {
@@ -315,11 +324,11 @@ static bool walk(struct card *c, u64 root, u64 page, struct way *w, who_t who) {
 static struct way *way(struct card *c, const struct space *s, u64 va, who_t who) {
   const u64 page = va & ~(u64)(PAGE - 1);
   struct way *w = &my_tlb(c)->way[((page / PAGE) ^ (page >> 21) ^ s->asid * 0x9e5u ^ (s->root >> 12) * 0x61u) % WAYS];
-  if (w->there && w->page == page && w->asid == s->asid && w->root == s->root) {
+  if (w->there && w->page == page && w->asid == s->asid && w->root == s->root && !forgotten(c->tables, w)) {
     bool same = true;
     for (int i = w->level; i <= 4; i++) same &= __atomic_load_n(w->at[i], __ATOMIC_RELAXED) == w->was[i];
     if (same || w->told) return w;
-    struct way now = {.root = s->root, .page = page, .asid = s->asid};
+    struct way now = {.root = s->root, .page = page, .asid = s->asid, .since = w->since};
     if (walk(c, s->root, page, &now, who) && now.entry == w->entry && now.level == w->level) {
       *w = now;
       return w;
@@ -331,7 +340,7 @@ static struct way *way(struct card *c, const struct space *s, u64 va, who_t who)
     w->told = true;
     return w;
   }
-  *w = (struct way){.root = s->root, .page = page, .asid = s->asid};
+  *w = (struct way){.root = s->root, .page = page, .asid = s->asid, .since = __atomic_load_n(&c->tables->n_told, __ATOMIC_ACQUIRE)};
   if (!walk(c, s->root, page, w, who)) return NULL;
   const char *odd = odd_leaf(c, w);
   if (odd != NULL)

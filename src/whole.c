@@ -139,8 +139,8 @@ void whole_new(struct card *c) {
   reg(c, 0x108100, "GSMBASE", (u32)VRAM_GSM, 0);
   reg(c, 0x108104, "GSMBASE (upper)", (u32)(VRAM_GSM >> 32), 0);
   // (9:7 = 3: 8 MiB of WOPCM.)
-  reg(c, 0x1082c0, "STOLEN_RESERVED", 0xff8021c7, 0);
-  reg(c, 0x1082c4, "STOLEN_RESERVED (upper)", 2, 0);
+  reg(c, 0x1082c0, "STOLEN_RESERVED", (u32)(VRAM - 8 * MIB) | 0x21c7, 0);
+  reg(c, 0x1082c4, "STOLEN_RESERVED (upper)", (u32)((VRAM - 8 * MIB) >> 32), 0);
 
   reg(c, 0x138434, "BMG_PACKAGE_TEMPERATURE", 37, 0);
   reg(c, 0x1382c0, "BMG_VRAM_TEMPERATURE", 40, 0);
