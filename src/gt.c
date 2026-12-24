@@ -135,7 +135,8 @@ static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
   if (old != 0) say(c, WRONG, "GDRST (%x) is written while a reset is under way (%x): wait until its bits are 0", r->at, old);
   if (now & ~9u) say(c, UNKNOWN, "GDRST (%x) is written %x: bit 0 is the whole GT, bit 3 GuC, others aren't known", r->at, now);
   if (now & 1) {
-    c->gt->looked_at = 0;
+    for (enum engine e = 0; e < ENGINES; e++)
+      if ((ENGINE[e].domain >= MEDIA) == (gt == 1)) c->gt->looked_at &= ~BIT(e);
     engines_reset_of(c, gt);
     if (gt == 0) render_reset(c);
     regs_reset_of(c, gt);
@@ -182,6 +183,11 @@ u64 gt_ticks(struct card *c) { return now_ns(c) * 192 / 10000; }
 static u32 clock_read(struct card *c, struct reg *r) {
   // 8:0 the clock in 50/3 MHz, 12:9 the state: 3 is C6.
   return awake(c, gt_of(r->at) == 1 ? MEDIA : GT) ? r->value : 3u << 9;
+}
+/** Bit 0: the media GT's first slice; 1: render; 2: its second. */
+static u32 power_read(struct card *c, struct reg *r) {
+  const bool first = awake(c, VDBOX0) || awake(c, VEBOX0), second = awake(c, VDBOX2) || awake(c, VEBOX1);
+  return (u32)(gt_of(r->at) == 1 ? first | second << 2 : awake(c, RENDER) << 1);
 }
 /** Without GuC's SLPC a driver asks for a clock itself: what it gets is within what the fuses allow. */
 static u32 clock_asked(struct card *c, struct reg *r, u32 now, u32 old) {
@@ -256,7 +262,7 @@ static void both(struct card *c, int which) {
   reg(c, gt + 0xa0c4, "MEDIA_POWERGATE_IDLE_HYSTERESIS", 0, ONES);
   reg(c, gt + 0xa0c8, "RENDER_POWERGATE_IDLE_HYSTERESIS", 0, ONES);
   reg(c, gt + 0xa210, "POWERGATE_ENABLE", 0, ONES);
-  reg(c, gt + 0xa2a0, "POWERGATE_DOMAIN_STATUS", 0x1f, 0);
+  reg(c, gt + 0xa2a0, "POWERGATE_DOMAIN_STATUS", 0, 0)->read = power_read;
   caches(c, gt);
 }
 
