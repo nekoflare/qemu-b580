@@ -133,12 +133,15 @@ static u32 make_ads(void) {
   u8 *map = (u8 *)w + SYSTEM;
   memset(map, 32, 16 * 32);
   static const struct {
+    bool media;
     u8 class, instance, logical;
     u32 base, state;
-  } engines[] = {{0, 0, 0, 0x2000, 3 * PAGE}, {3, 0, 0, 0x22000, PAGE}, {3, 8, 1, 0x3ee000, PAGE},
-                 {4, 0, 0, 0x1a000, 2 * PAGE}, {4, 1, 1, 0x1c000, 2 * PAGE}};
+  } engines[] = {{false, 0, 0, 0, 0x2000, 3 * PAGE},  {false, 3, 0, 0, 0x22000, PAGE},     {false, 3, 8, 1, 0x3ee000, PAGE},
+                 {false, 4, 0, 0, 0x1a000, 2 * PAGE}, {false, 4, 1, 1, 0x1c000, 2 * PAGE}, {true, 1, 0, 0, 0x1c0000, PAGE},
+                 {true, 1, 2, 1, 0x1d0000, PAGE},     {true, 2, 0, 0, 0x1c8000, PAGE},     {true, 2, 1, 1, 0x1d8000, PAGE}};
   u32 list = LISTS, golden = GOLDEN;
   for (u32 i = 0; i < COUNT(engines); i++) {
+    if (engines[i].media != (gt != 0)) continue;
     map[engines[i].class * 32 + engines[i].logical] = engines[i].instance;
     w[(SYSTEM + 512 + engines[i].class * 4) / 4] |= BIT(engines[i].instance);
     const u32 header = (engines[i].class * 32 + engines[i].instance) * 8;
@@ -695,38 +698,38 @@ static void time_slices(void) {
   was_said("");
 }
 
-/** A parallel context of bcs0 and bcs8, given work by its work queue's items. */
-static void parallel(void) {
+/** A parallel context of a class' first two engines, given work by its work queue's items. */
+static void parallel(u32 id, u32 class, u32 first, u32 second) {
   u32 w[4];
-  struct context x = engine_context(12, 0x22000), y = engine_context(12, 0x3ee000);
+  struct context x = engine_context(id, first), y = engine_context(id, second);
   const u32 queue = take(2 * PAGE), out = take(PAGE);
   u32 *desc = at32(queue), *items = at32(queue + 1024);
   desc[3] = 1;
-  check((REQUEST(0x4601, 1, 12, 3, 1, queue, 0, queue + 1024, 0, 1024, 3, x.descriptor, 0, y.descriptor, 0) & 0xffff) ==
-            0x60,
+  check((REQUEST(0x4601, 1, id, class, 1, queue, 0, queue + 1024, 0, 1024, 3, x.descriptor, 0, y.descriptor, 0) & 0xffff) ==
+            either(0x60, 0x70),
         "3 LRCs in 2 of their words are taken");
   says("2 for each LRC after the first");
-  check(REQUEST(0x4601, 1, 12, 3, 1, queue, 0, queue + 1024, 0, 1024, 2, x.descriptor, 0, y.descriptor, 0) ==
+  check(REQUEST(0x4601, 1, id, class, 1, queue, 0, queue + 1024, 0, 1024, 2, x.descriptor, 0, y.descriptor, 0) ==
             0xf0000000,
         "the parallel context isn't registered");
   PUSH(&x, 0x10400002, out, 0, 1);
   PUSH(&y, 0x10400002, out + 4, 0, 2);
   // {type 5 | its length, LRC 0's descriptor, id | tail / 8, 0, the other's tail / 8}.
-  items[0] = 5 | 4 << 16, items[1] = x.descriptor, items[2] = 12 | x.tail / 8 << 18, items[3] = 0, items[4] = y.tail / 8;
+  items[0] = 5 | 4 << 16, items[1] = x.descriptor, items[2] = id | x.tail / 8 << 18, items[3] = 0, items[4] = y.tail / 8;
   at32(x.page + PAGE)[0x07] = at32(y.page + PAGE)[0x07] = 0;
   desc[1] = 20;
-  TELL(2, 0x1001, 12, 1);
-  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 12, "the parallel context isn't switched on");
+  TELL(2, 0x1001, id, 1);
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == id, "the parallel context isn't switched on");
   check(becomes(out, 1) && becomes(out + 4, 2), "both of its LRCs don't run: %x %x", at32(out)[0], at32(out)[1]);
   check(desc[0] == 20, "its work queue's head is %u", desc[0]);
   // An item that goes past the queue's end is an error of the queue's.
   items[5] = 5 | 900 << 16;
   desc[1] = 24;
-  TELL(2, 0x1000, 12);
+  TELL(2, 0x1000, id);
   check(becomes(queue + 12, 3), "a wrong item doesn't set the queue's status");
   says("Its status is set to an error (3)");
-  TELL(2, 0x1001, 12, 0);
-  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 12 && w[2] == 0, "the parallel context isn't switched off");
+  TELL(2, 0x1001, id, 0);
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == id && w[2] == 0, "the parallel context isn't switched off");
   was_said("");
 }
 
@@ -936,6 +939,18 @@ static void hashes(void) {
   }
 }
 
+/** The media GuC, by its own code: two video engines at once, and the two that enhance. */
+static void media(void) {
+  const u32 ads_was = ads, log_was = log;
+  gt = MEDIA_GT, ads = 0;
+  const u32 status = load(right());
+  check(status == 0x8002f034, "the media GuC doesn't run: %08x", status);
+  give_rings();
+  parallel(12, 1, 0x1c0000, 0x1d0000);
+  parallel(14, 2, 0x1c8000, 0x1d8000);
+  gt = 0, ads = ads_was, log = log_was;
+}
+
 int main(int argc, char **argv) {
   if (freopen(said, "w", stderr) == NULL) return 1;
   setvbuf(stderr, NULL, _IONBF, 0);
@@ -964,10 +979,11 @@ int main(int argc, char **argv) {
     errors();
     waits();
     time_slices();
-    // (Not parallel(): it takes the context and reads its queue, but loads no copy engine's ports, whatever it waits for. Two video engines it
-    // has run at once, under Linux: tests/linux/store.c.)
+    // (Not parallel(): of two copy or two compute engines it takes the context and reads its queue, but loads no ports. The same runs on media
+    // engines, media() below, and it's the same with bcs1 for bcs8. A driver has one of each on this card.)
     activity();
     soft_reset();
+    media();
     if (checks_failed == 0) printf("GuC's own code runs as it should\n");
     return checks_failed != 0;
   }
@@ -979,7 +995,7 @@ int main(int argc, char **argv) {
   hangs();
   page_faults();
   time_slices();
-  parallel();
+  parallel(12, 3, 0x22000, 0x3ee000);
   activity();
   if (checks_failed == 0) printf("GuC is as it should be\n");
   return checks_failed != 0;
