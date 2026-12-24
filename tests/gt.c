@@ -56,6 +56,11 @@ int main(void) {
   check(mcr_read(k, 0, 0x4800) == 0 && mcr_read(k, 2 << 8 | 3, 0xe48c) == 0xffff0020, "it's as before the reset");
   check(rd32(k, 0xdfc) == 1, "the GT sleeps after its reset");
 
+  // Where an older card's driver would look, and what nobody should touch.
+  check(rd32(k, 0x130044) == 0 && client_said(k, "here the GT says that it's awake at dfc"), "nothing's said of an older card's register");
+  wr32(k, 0x10100c, 0);
+  check(client_said(k, "DANGER") && rd32(k, 0x10100c) == 0x20721, "the flash's protection can be written");
+
   // What the firmware left of errors, and an interrupt of it.
   check(rd32(k, 0x190010) == BIT(27), "GFX_MSTR_IRQ is %x", rd32(k, 0x190010));
   wr32(k, 0x190008, BIT(31));

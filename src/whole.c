@@ -96,7 +96,8 @@ void whole_new(struct card *c) {
   // Bit 7: video memory is there.
   r = reg(c, 0x101010, "GU_CNTL", 0x180, BIT(31));
   r->write = gu_write;
-  reg(c, 0x10100c, "GU_CNTL_PROTECTED", 0x00020721, 0);
+  reg(c, 0x10100c, "GU_CNTL_PROTECTED", 0x00020721, 0)->danger =
+      "it says who may write to the flash, and is only for who updates that (xe_nvm.c reads it)";
   reg(c, 0x101018, "GU_DEBUG", 0, ONES)->write = cleared_write;
   // How the card's boot went: 3:1 are 4 or 7 if it failed.
   reg(c, 0x138320, "PCODE_SCRATCH(0)", 0x2001ae06, 0);

@@ -32,6 +32,7 @@ bool gt_copy_there(enum steering by, u32 group, u32 instance);
 void regs_reset_of(struct card *c, int gt);
 void gt_ring_new(struct card *c);
 void gt_oa_new(struct card *c);
+void gt_old_new(struct card *c);
 /** An error's register changed. */
 void irq_errors(struct card *c);
 
