@@ -34,7 +34,7 @@ for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
   echo system_powerdown
   for ((t = 0; t < ${LATER:-1}; t++)); do sleep 1; echo; done
   echo quit
-} | timeout $((S + 60)) qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp 2 -m 8G -nodefaults -no-reboot \
+} | timeout $((S + 60)) "${AROUND[@]}" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp 2 -m 8G -nodefaults -no-reboot \
   -display none -audio none -vga none -serial "file:tmp/$N-serial.txt" -monitor stdio \
   -object memory-backend-memfd,id=ram,size=8G,share=on -device pcie-root-port,id=port1,chassis=1 \
   -device "{\"driver\":\"vfio-user-pci\",\"bus\":\"port1\",\"socket\":{\"type\":\"unix\",\"path\":\"$PWD/tmp/$N.sock\"}}" \
