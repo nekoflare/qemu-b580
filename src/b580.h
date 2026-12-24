@@ -236,6 +236,8 @@ struct options {
   bool trace;
   /** The messages to GuC and its own, and what it writes to its log, are said. */
   bool guc_log;
+  /** Where what GuC's own code reads and writes is written down; NULL: nowhere. */
+  const char *guc_accesses;
   /** What's behind a message is said, too. */
   bool explain;
   /** Each write of an entry of the GGTT is looked at, instead of QEMU mapping the table. */

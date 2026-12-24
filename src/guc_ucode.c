@@ -19,8 +19,8 @@
 // What else interrupts it, its timer for one, does so by a tree like the
 // host's (guc_irq.c), and engines' reports by line 17.
 //
-// Only that file is run (guc.c knows it by its hash). It's a beginning. Registers the card knows are the card's; any other holds
-// what was written.
+// Only that file is run (guc.c knows it by its hash). Registers the card knows
+// are the card's; any other holds what was written.
 #include "guc.h"
 #include "xtensa.h"
 #include <stdio.h>
@@ -33,7 +33,6 @@ enum { HOST_LINE = 12, CAUSE = 0xc590, WHY = 0xc3f4, INTERRUPTS = 0x190000 };
 /** Instructions in a turn of the card's: less than a millisecond, even if it only talks to registers. */
 enum { SLICE = 20000 };
 
-u64 uc_first_go; // DEBUG
 /**
  * Its engines' reports, a queue for each class: how many there are, and where a report is taken from by reading twice. One is 64 bits, as
  * Linux knows it from the engines' status pages (xe_execlist.c, i915's xehp_csb_parse): 0 by the ports as they were just loaded, 8:4 the
@@ -192,7 +191,7 @@ void guc_page_fault_answered(struct card *c, int gt, u32 w0, u32 w1) {
   if (k != NULL && k->runs) memory_tells(k, ANSWER_QUEUE, w, sizeof w, ANSWERS);
 }
 
-static u32 register_read_(struct ucode *k, u32 at) {
+static u32 register_is(struct ucode *k, u32 at) {
   struct card *c = k->u->c;
   struct reg *r = reg_find(c, bar(k->u, at));
   for (u32 q = 0; q < COUNT(QUEUES); q++) {
@@ -210,30 +209,40 @@ static u32 register_read_(struct ucode *k, u32 at) {
   if (r == NULL || at == WHY) return k->others[at / 4];
   return reg_of_guc_read(c, r);
 }
-static bool seen_reg(struct ucode *k, bool w, u32 at, u32 v) { // DEBUG
-  static int on = -1; static FILE *f; static u32 last[4]; static u32 again;
-  if (on < 0) { on = getenv("UC_REGS") != NULL; if (on) f = fopen(getenv("UC_REGS"), "w"); }
-  if (!on) return false;
-  const u32 now[4] = {k->u->gt, w, at, v};
-  if (memcmp(now, last, sizeof now) == 0) { again++; return true; }
-  if (again) fprintf(f, "    (%u more)\n", again);
-  again = 0; memcpy(last, now, sizeof now);
-  struct reg *r = reg_find(k->u->c, bar(k->u, at));
-  fprintf(f, "%.6f gt%d %s %06x %08x %s%s pc %x a0 %x\n", (double)now_ns(k->u->c) / 1e9, k->u->gt, w ? "W" : "r", at, v, r ? r->name : "-", r && (w ? r->write != NULL : r->read != NULL) ? " (does)" : "", k->x->pc, k->x->a[0]);
+/** --guc-accesses: one of its accesses to a register, or by the GGTT; the same again is only counted. */
+static void seen(struct ucode *k, bool write, const char *what, u32 at, u32 bytes, u32 v) {
+  static FILE *f;
+  static u32 last[5], again;
+  struct card *c = k->u->c;
+  if (c->o.guc_accesses == NULL) return;
+  if (f == NULL && (f = fopen(c->o.guc_accesses, "w")) == NULL) {
+    say(c, NOTE, "%s can't be written, so nobody's told what GuC reads and writes", c->o.guc_accesses);
+    c->o.guc_accesses = NULL;
+    return;
+  }
+  const u32 now[5] = {(u32)k->u->gt << 1 | write, at, bytes, v, what != NULL};
+  if (memcmp(now, last, sizeof now) == 0) {
+    again++;
+    return;
+  }
+  if (again != 0) fprintf(f, "             (and %u times more)\n", again);
+  again = 0;
+  memcpy(last, now, sizeof now);
+  fprintf(f, "%12.6f GT%d %s %s%06x %0*x%s%s\n", (double)now_ns(c) / 1e9, k->u->gt, write ? "writes" : "reads ",
+          what == NULL ? "memory " : "", at, (int)bytes * 2, v, what != NULL && *what ? " " : "", what != NULL ? what : "");
   fflush(f);
-  return true;
 }
-static void seen_mem(struct ucode *k, bool w, u32 at, u32 n, u32 v) { // DEBUG
-  static int on = -1; static FILE *f;
-  if (on < 0) { on = getenv("UC_MEM") != NULL; if (on) f = fopen(getenv("UC_MEM"), "w"); }
-  if (!on || (k->log != 0 && at >= k->log && at < k->log + 0x90000)) return;
-  fprintf(f, "%.6f gt%d %s mem %08x %u %08x pc %x\n", (double)now_ns(k->u->c) / 1e9, k->u->gt, w ? "W" : "r", at, n, v, k->x->pc);
-  fflush(f);
+static const char *register_name(const struct ucode *k, u32 at) {
+  const struct reg *r = reg_find(k->u->c, bar(k->u, at));
+  return r != NULL ? r->name : "";
 }
-static u32 register_read(struct ucode *k, u32 at) { const u32 v = register_read_(k, at); seen_reg(k, false, at, v); return v; }
+static u32 register_read(struct ucode *k, u32 at) {
+  const u32 v = register_is(k, at);
+  seen(k, false, register_name(k, at), at, 4, v);
+  return v;
+}
 static void register_write(struct ucode *k, u32 at, u32 v) {
-  seen_reg(k, true, at, v);
-  if (at == 0x2550 && !uc_first_go) uc_first_go = now_ns(k->u->c);
+  seen(k, true, register_name(k, at), at, 4, v);
   struct uc *u = k->u;
   struct card *c = u->c;
   if (guc_irq_has(at)) {
@@ -295,7 +304,7 @@ static bool load(void *arg, u32 at, u32 n, u32 *v) {
     return true;
   }
   const bool ok = ggtt_read(k->u->c, at, v, n, uc_name(k->u));
-  seen_mem(k, false, at, n, *v);
+  seen(k, false, NULL, at, n, *v);
   return ok;
 }
 static bool store(void *arg, u32 at, u32 n, u32 v) {
@@ -306,7 +315,7 @@ static bool store(void *arg, u32 at, u32 n, u32 v) {
     return true;
   }
   if (at < WOPCM_AT) return false;
-  seen_mem(k, true, at, n, v);
+  seen(k, true, NULL, at, n, v);
   return ggtt_write(k->u->c, at, &v, n, uc_name(k->u));
 }
 
@@ -382,30 +391,6 @@ static bool turn(struct card *c) {
   for (int gt = 0; gt < GUCS; gt++) {
     struct ucode *k = uc_of(c, gt)->ucode;
     if (k == NULL || !k->runs) continue;
-    { // DEBUG
-      static u32 was[2]; static u64 when; static int next = -1;
-      if (k->x->intenable != was[gt]) { was[gt] = k->x->intenable; if (getenv("UC_REGS")) fprintf(stderr, "GuC%d INTENABLE %08x\n", gt, was[gt]); }
-      const char *pr = getenv("UC_PROBE"); // "LINE:REG:VALUE,..." 3 ms each, from 30 ms after its first context on
-      extern u64 uc_first_go;
-      if (pr && gt == 0 && uc_first_go) {
-        if (when == 0) when = uc_first_go + 30 * MS;
-        if (now_ns(c) > when) {
-          static const char *q; if (next < 0) q = pr, next = 0;
-          static u32 l, r_, v_;
-          if (l) xt_interrupt(k->x, l, false), l = 0;
-          when = now_ns(c) + 3 * MS;
-          k->others[0xc5f0 / 4] = k->others[0xc5f4 / 4] = k->others[0xc620 / 4] = k->others[0xc624 / 4] = k->others[0xc594 / 4] = 0;
-          if (q && *q && sscanf(q, "%u:%x:%x", &l, &r_, &v_) == 3) {
-            q = strchr(q, ','); if (q) q++;
-            if (r_ >= 0xc5c0 && r_ < 0xc5f0) k->others[0xc5f0 / 4] = 0xff000000;
-            k->others[0xc5c0 / 4] = k->others[0xc5c4 / 4] = k->others[0xc5c8 / 4] = k->others[0xc5cc / 4] = k->others[0xc5e4 / 4] = 0;
-            k->others[r_ / 4] = v_;
-            seen_mem(k, true, 0, 4, 0); fprintf(stderr, "PROBE %.6f line %u %x=%x\n", (double)now_ns(c) / 1e9, l, r_, v_); xt_interrupt(k->x, l, true);
-          }
-        }
-        more = true;
-      }
-    }
     const u64 did = xt_run(k->x, SLICE);
     if (c->o.guc_log) log_told(k);
     if (k->x->stopped != NULL) {

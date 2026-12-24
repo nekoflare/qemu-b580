@@ -551,7 +551,8 @@ static void page_faults(void) {
   if (!own) check((REQUEST(0x6003, 1 | 1 << 10 | 42 << 12, 1 << 7 | 3 << 13, 0) & 0xffff) == 0x0a, "an answer for bcs8 is taken");
   says("which has none told");
   // As Linux answers for a VM that isn't in fault mode: it failed (bit 1). That's a CAT error then.
-  TELL(2, 0x6003, 1 | 2 | 1 << 2 | 1 << 10 | 42 << 12, 3 << 13, 0);
+  // (As Linux has it: three words.)
+  TELL(2, 0x6003, 1 | 2 | 1 << 2 | 1 << 10 | 42 << 12, 3 << 13);
   if (own) {
     // How the card tells GuC of a CAT error isn't known: the context stands, and is reset once it's switched off, as Linux does after a while.
     check(REQUEST(0x100b, 8, 0x20020001, 5000) == took(1), "context 8's policy isn't taken");

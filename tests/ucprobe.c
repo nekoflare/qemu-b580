@@ -852,6 +852,7 @@ int main(int argc, char **argv) {
   if (getenv("UC_SAID") != NULL && freopen(getenv("UC_SAID"), "w", stderr) == NULL) return 1;
   setvbuf(stderr, NULL, _IONBF, 0); setvbuf(stdout, NULL, _IOLBF, 0);
   c->o.verbose = true; c->o.ucode = true; c->o.guc_log = getenv("UC_LOG") != NULL;
+  c->o.guc_accesses = getenv("UC_ACCESSES");
   card_new(c);
   static const u32 domains[] = {0xa188, 0xa278, 0x38a188};
   for (u32 i = 0; i < COUNT(domains); i++) mmio_write(c, domains[i], 0x00010001);
