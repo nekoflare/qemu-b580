@@ -311,9 +311,10 @@ struct worker {
   struct thread *thread;
   /** Surfaces it read the states of, for this draw. */
   struct surfaces *surfaces;
-  /** What it counts by itself while it has some work: samples that passed, pixels that were shaded; threads, and their instructions. */
+  /** What it counts by itself while it has some work: samples that passed, pixels that were shaded, primitives before and after they're
+   *  clipped; threads, and their instructions. */
   struct {
-    u64 passed, shaded, threads, instructions;
+    u64 passed, shaded, clipped_in, clipped_out, threads, instructions;
   } count;
   /** For whoever's work it is. */
   void *own;

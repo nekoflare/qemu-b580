@@ -7,7 +7,7 @@
 
 enum {
   /** Primitives that are set up, and then drawn, at once; and vertices for that. */
-  PRIMS = 256,
+  PRIMS = 1024,
   VERTICES = PRIMS * 3 + 6,
   /** Corners a triangle has at most once it's clipped: by w, near and far, four sides, and eight planes of the program's. */
   EDGES = 20,
@@ -26,19 +26,30 @@ struct plane {
 struct prim {
   /** Pixels it may cover: from x0, y0 up to but without x1, y1. */
   i32 x0, y0, x1, y1;
+  bool back;
+  u32 layer, viewport, id;
+  float z_low, z_high;
+  /** Each corner's share, over its w; and depth, before it's clamped. */
+  struct plane share[3], z;
+  double w[3];
+  /** Its attributes, as registers have them. */
+  float (*setup)[16];
   /** It's where each of these is 0 or more, of a place in 1/256 of a pixel. */
   u32 edges;
   struct {
     i64 a, b, c;
   } edge[EDGES];
-  /** Each corner's share, over its w; and depth, before it's clamped. */
-  struct plane share[3], z;
-  double w[3];
-  bool back;
-  u32 layer, viewport, id;
-  float z_low, z_high;
-  /** Its attributes, as registers have them. */
-  float (*setup)[16];
+};
+/** Which of the primitives that are ready each tile of the screen may have something of: a bit each, in their order. */
+struct bins {
+  /** Tiles from there on, so many across. */
+  i32 x, y;
+  u32 across, down;
+  /** Those with any, in the order they came: their numbers, by rows. */
+  u32 *some, n;
+  /** For each tile, which of its words have any bits. */
+  u32 *which;
+  u64 (*words)[(READY + 63) / 64];
 };
 struct element {
   /** NULL: nothing's read. */
@@ -138,7 +149,8 @@ struct draw {
 
   // Counts, which registers and queries have. (Workers count what they draw by themselves, and add it when a tile's done.)
   _Atomic u64 passed, shaded;
-  u64 vertices, shaded_vertices, primitives, clipped_in, clipped_out;
+  u64 vertices, shaded_vertices, primitives;
+  _Atomic u64 clipped_in, clipped_out;
   u64 streamed[4], wanted[4];
 
   // Of the primitives being put together.
@@ -148,7 +160,7 @@ struct draw {
       u32 index, instance;
     } vertex[VERTICES];
     u32 vertices, vertices_most;
-    u16 table[4096];
+    u16 table[8192];
     /** Three of them for each, and what it is. */
     struct {
       u16 v[3];
@@ -157,9 +169,14 @@ struct draw {
       u32 id;
     } one[PRIMS];
     u32 n;
-    struct prim prims[READY];
+    struct prim *prims;
     float (*setup)[SETUP][16];
+    /** So many of these are filled in, but for those that nothing's left of. */
     u32 ready;
+    bool there[READY];
+    /** What's shared out: vertices, 16 at a time, and primitives to be set up. */
+    _Atomic u32 next;
+    struct bins bins;
   } batch;
 
   // The raster stage's: tiles that are to be drawn yet.
@@ -177,8 +194,8 @@ struct square {
   /** For threads that are for one sample of each pixel: which. */
   u8 sample;
 };
-/** Clips and sets up one primitive; adds it to those that are ready, if anything's left of it. */
-void raster_set_up(struct draw *d, u32 which);
+/** Clips and sets up one primitive, as the `at`th that's ready; how many come of it: 0, 1, or one for each edge if it's only an outline. */
+u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 at);
 /** Draws all that are ready. */
 void raster_draw(struct worker *w, struct draw *d);
 /** Has the pixels of some squares, 32 at the most, tested, shaded and written. */

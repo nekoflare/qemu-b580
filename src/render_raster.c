@@ -166,12 +166,12 @@ static void depth_offset(const struct draw *d, struct prim *p, bool enabled, con
   p->z.c += by;
 }
 
-static void line(struct draw *d, struct prim *p, const struct place *v) {
+static bool line(struct draw *d, struct prim *p, const struct place *v) {
   double x0 = v[0].x / v[0].w, y0 = v[0].y / v[0].w, x1 = v[1].x / v[1].w, y1 = v[1].y / v[1].w;
   double width = real(d->sf, SF_LineWidth);
   if (width < 1) width = 1;
   const double dx = x1 - x0, dy = y1 - y0, length = hypot(dx, dy);
-  if (length == 0) return;
+  if (length == 0) return false;
   // With several samples a line is a rectangle; else it's as wide as that along the axis it's nearer to being across.
   double sx, sy;
   if (d->several) sx = -dy / length * width / 2, sy = dx / length * width / 2;
@@ -179,7 +179,7 @@ static void line(struct draw *d, struct prim *p, const struct place *v) {
   else sx = rint(width) / 2, sy = 0;
   const i64 at[4][2] = {{fixed(x0 + sx), fixed(y0 + sy)}, {fixed(x1 + sx), fixed(y1 + sy)}, {fixed(x1 - sx), fixed(y1 - sy)},
                         {fixed(x0 - sx), fixed(y0 - sy)}};
-  if (!polygon(p, at, 4)) return;
+  if (!polygon(p, at, 4)) return false;
   // How far along it a place is.
   const struct plane t = {dx / (length * length), dy / (length * length), -(x0 * dx + y0 * dy) / (length * length)};
   p->share[1] = (struct plane){t.a / v[1].w, t.b / v[1].w, t.c / v[1].w};
@@ -190,29 +190,29 @@ static void line(struct draw *d, struct prim *p, const struct place *v) {
   p->w[2] = 1;
   const double z0 = v[0].z / v[0].w, z1 = v[1].z / v[1].w;
   p->z = (struct plane){t.a * (z1 - z0), t.b * (z1 - z0), t.c * (z1 - z0) + z0};
-  d->batch.ready++;
+  return true;
 }
-static void point(struct draw *d, struct prim *p, const struct place *v, const u32 *words) {
+static bool point(struct draw *d, struct prim *p, const struct place *v, const u32 *words) {
   double size = on(d->sf, SF_PointWidthSource) ? real(d->sf, SF_PointWidth) : as_float(words[HEADER_SIZE]);
   if (!on(d->sf, SF_PointWidthSource)) {
     const double low = real(d->clip, CLIP_MinimumPointWidth), high = real(d->clip, CLIP_MaximumPointWidth);
     if (!(size >= low)) size = low;
     if (size > high) size = high;
   }
-  if (!(size > 0)) return;
+  if (!(size > 0)) return false;
   const double x = v[0].x / v[0].w, y = v[0].y / v[0].w, h = size / 2, w = v[0].w;
   const i64 at[4][2] = {{fixed(x - h), fixed(y - h)}, {fixed(x + h), fixed(y - h)}, {fixed(x + h), fixed(y + h)}, {fixed(x - h), fixed(y + h)}};
-  if (!polygon(p, at, 4)) return;
+  if (!polygon(p, at, 4)) return false;
   // (The second and third corner's shares are how far across and down it a place is.)
   p->share[1] = (struct plane){1 / size / w, 0, (h - x) / size / w};
   p->share[2] = (struct plane){0, 1 / size / w, (h - y) / size / w};
   p->share[0] = (struct plane){-p->share[1].a, -p->share[2].b, 1 / w - p->share[1].c - p->share[2].c};
   p->w[0] = p->w[1] = p->w[2] = w;
   p->z = (struct plane){0, 0, v[0].z / w};
-  d->batch.ready++;
+  return true;
 }
 
-void raster_set_up(struct draw *d, u32 which) {
+u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
   const u32 corners = d->batch.one[which].corners, provoking = d->batch.one[which].provoking;
   const bool rectangle = d->batch.one[which].rectangle;
   const u32 *v[3] = {0};
@@ -222,11 +222,11 @@ void raster_set_up(struct draw *d, u32 which) {
     memcpy(at[i], &v[i][POSITION], 16);
     // What isn't a number is nowhere.
     for (int k = 0; k < 4; k++)
-      if (at[i][k] != at[i][k]) return;
+      if (at[i][k] != at[i][k]) return 0;
   }
-  struct prim *p = &d->batch.prims[d->batch.ready];
-  memset(p, 0, offsetof(struct prim, setup));
-  p->setup = d->batch.setup[d->batch.ready];
+  struct prim *p = &d->batch.prims[slot];
+  p->back = false;
+  p->setup = d->batch.setup[slot];
   p->id = d->batch.one[which].id;
   p->layer = on(d->clip, CLIP_ForceZeroRTAIndexEnable) ? 0 : v[provoking][HEADER_LAYER] & 0x7ff;
   p->viewport = v[provoking][HEADER_VIEWPORT];
@@ -234,11 +234,11 @@ void raster_set_up(struct draw *d, u32 which) {
   const float *vp = d->viewports[p->viewport];
   p->z_low = d->depths[p->viewport][0];
   p->z_high = d->depths[p->viewport][1];
-  d->clipped_in++;
+  w->count.clipped_in++;
 
   // Clipping: by how far inside of each plane each corner is.
   const bool clips = on(d->clip, CLIP_ClipEnable) && !rectangle && get(d->clip, CLIP_ClipMode) != 4;
-  if (on(d->clip, CLIP_ClipEnable) && get(d->clip, CLIP_ClipMode) == 3) return;
+  if (on(d->clip, CLIP_ClipEnable) && get(d->clip, CLIP_ClipMode) == 3) return 0;
   float inside[16][3];
   u32 planes = 0, needed = 0;
   if (clips) {
@@ -251,14 +251,14 @@ void raster_set_up(struct draw *d, u32 which) {
       if (k == 2 && !on(d->raster, RAS_ViewportZFarClipTestEnable)) continue;
       if (k > 2 && (corners == 1 || (!guard && !on(d->clip, CLIP_ViewportXYClipTestEnable)))) continue;
       for (u32 i = 0; i < corners; i++) {
-        const float x = at[i][0], y = at[i][1], z = at[i][2], w = at[i][3];
-        inside[planes][i] = k == 0   ? w - 1e-7f
-                            : k == 1 ? (gl ? z + w : z)
-                            : k == 2 ? w - z
-                            : k == 3 ? x - gx0 * w
-                            : k == 4 ? gx1 * w - x
-                            : k == 5 ? y - gy0 * w
-                                     : gy1 * w - y;
+        const float x = at[i][0], y = at[i][1], z = at[i][2], far = at[i][3];
+        inside[planes][i] = k == 0   ? far - 1e-7f
+                            : k == 1 ? (gl ? z + far : z)
+                            : k == 2 ? far - z
+                            : k == 3 ? x - gx0 * far
+                            : k == 4 ? gx1 * far - x
+                            : k == 5 ? y - gy0 * far
+                                     : gy1 * far - y;
       }
       planes++;
     }
@@ -269,31 +269,31 @@ void raster_set_up(struct draw *d, u32 which) {
         inside[planes][i] = as_float(v[i][DISTANCES + k]);
         out += !(inside[planes][i] >= 0);
       }
-      if ((d->cull_planes >> k & 1) && out == corners) return;
+      if ((d->cull_planes >> k & 1) && out == corners) return 0;
       if (d->clip_planes >> k & 1) planes++;
     }
     for (u32 k = 0; k < planes; k++) {
       u32 out = 0;
       for (u32 i = 0; i < corners; i++) out += !(inside[k][i] >= 0);
-      if (out == corners) return;
+      if (out == corners) return 0;
       if (out > 0) needed |= 1u << k;
     }
   }
-  if (corners == 1 && needed != 0) return;
+  if (corners == 1 && needed != 0) return 0;
 
   // To the screen, but not divided by w yet.
   struct place place[3];
   for (u32 i = 0; i < corners; i++) {
-    const double w = d->divides ? at[i][3] : 1;
-    place[i].w = w;
-    place[i].x = d->transforms ? (double)at[i][0] * vp[0] + vp[3] * w : at[i][0];
-    place[i].y = d->transforms ? (double)at[i][1] * vp[1] + vp[4] * w : at[i][1];
-    place[i].z = d->transforms ? (double)at[i][2] * vp[2] + vp[5] * w : at[i][2];
-    if (w == 0 && !clips) return;
+    const double far = d->divides ? at[i][3] : 1;
+    place[i].w = far;
+    place[i].x = d->transforms ? (double)at[i][0] * vp[0] + vp[3] * far : at[i][0];
+    place[i].y = d->transforms ? (double)at[i][1] * vp[1] + vp[4] * far : at[i][1];
+    place[i].z = d->transforms ? (double)at[i][2] * vp[2] + vp[5] * far : at[i][2];
+    if (far == 0 && !clips) return 0;
   }
-  const u32 was = d->batch.ready;
-  if (corners == 1) point(d, p, place, v[0]);
-  else if (corners == 2) {
+  if (corners == 1) {
+    if (!point(d, p, place, v[0])) return 0;
+  } else if (corners == 2) {
     // (Its ends are moved in to where it's cut.)
     double t0 = 0, t1 = 1;
     for (u32 k = 0; k < planes; k++) {
@@ -302,7 +302,7 @@ void raster_set_up(struct draw *d, u32 which) {
       if (a < 0) t0 = fmax(t0, t);
       else t1 = fmin(t1, t);
     }
-    if (t0 >= t1) return;
+    if (t0 >= t1) return 0;
     const struct place ends[2] = {place[0], place[1]};
     for (int i = 0; i < 2; i++) {
       const double t = i == 0 ? t0 : t1;
@@ -310,8 +310,8 @@ void raster_set_up(struct draw *d, u32 which) {
       place[i] = (struct place){ends[0].x + (ends[1].x - ends[0].x) * t, ends[0].y + (ends[1].y - ends[0].y) * t,
                                 ends[0].z + (ends[1].z - ends[0].z) * t, ends[0].w + (ends[1].w - ends[0].w) * t};
     }
-    line(d, p, place);
-    if (d->batch.ready > was && (t0 > 0 || t1 < 1)) {
+    if (!line(d, p, place)) return 0;
+    if (t0 > 0 || t1 < 1) {
       // (Attributes are the whole one's: its shares, of these two's.)
       const struct plane a = p->share[0], b = p->share[1];
       p->share[0] = (struct plane){a.a * (1 - t0) + b.a * (1 - t1), a.b * (1 - t0) + b.b * (1 - t1), a.c * (1 - t0) + b.c * (1 - t1)};
@@ -320,7 +320,7 @@ void raster_set_up(struct draw *d, u32 which) {
       p->w[1] = ends[1].w;
     }
   } else {
-    if (!shares(p, place)) return;
+    if (!shares(p, place)) return 0;
     // Its corners, by the shares they have of the three it's of.
     double shape[EDGES + 2][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, -1, 1}};
     u32 n = rectangle ? 4 : 3;
@@ -344,17 +344,17 @@ void raster_set_up(struct draw *d, u32 which) {
       n = m;
       memcpy(shape, next, n * sizeof shape[0]);
     }
-    if (n < 3) return;
+    if (n < 3) return 0;
     i64 grid[EDGES + 2][2];
     for (u32 i = 0; i < n; i++) {
-      double x = 0, y = 0, w = 0;
+      double x = 0, y = 0, far = 0;
       for (int c = 0; c < 3; c++) {
         x += shape[i][c] * place[c].x;
         y += shape[i][c] * place[c].y;
-        w += shape[i][c] * place[c].w;
+        far += shape[i][c] * place[c].w;
       }
-      grid[i][0] = fixed(x / w);
-      grid[i][1] = fixed(y / w);
+      grid[i][0] = fixed(x / far);
+      grid[i][1] = fixed(y / far);
     }
     // Which side is seen: by the way round its corners go on the screen, where y goes down.
     double area = 0;
@@ -362,43 +362,40 @@ void raster_set_up(struct draw *d, u32 which) {
       const u32 k = (i + 1) % n;
       area += (double)(grid[i][0] - grid[0][0]) * (double)(grid[k][1] - grid[0][1]) - (double)(grid[k][0] - grid[0][0]) * (double)(grid[i][1] - grid[0][1]);
     }
-    if (area == 0) return;
+    if (area == 0) return 0;
     const bool clockwise = (area > 0) != d->batch.one[which].odd;
     p->back = !rectangle && clockwise == on(d->raster, RAS_FrontWinding);
     const u32 cull = (u32)get(d->raster, RAS_CullMode);
-    if (!rectangle && (cull == 0 || (cull == 2 && !p->back) || (cull == 3 && p->back))) return;
+    if (!rectangle && (cull == 0 || (cull == 2 && !p->back) || (cull == 3 && p->back))) return 0;
     const u32 fill = rectangle ? 0 : (u32)get(d->raster, p->back ? RAS_BackFaceFillMode : RAS_FrontFaceFillMode);
     if (fill == 0) {
-      if (!polygon(p, (const i64(*)[2])grid, n)) return;
+      if (!polygon(p, (const i64(*)[2])grid, n)) return 0;
       depth_offset(d, p, on(d->raster, RAS_GlobalDepthOffsetEnableSolid), place, 3);
-      d->batch.ready++;
     } else {
       // Its outline or its corners only, each as a thin rectangle of the same plane.
       depth_offset(d, p, on(d->raster, fill == 1 ? RAS_GlobalDepthOffsetEnableWireframe : RAS_GlobalDepthOffsetEnablePoint), place, 3);
       const struct prim whole_one = *p;
       attributes(d, v, corners, provoking, p, false, p->setup);
+      u32 out = 0;
       for (u32 i = 0; i < n; i++) {
-        struct prim *q = &d->batch.prims[d->batch.ready];
+        struct prim *q = &d->batch.prims[slot + out];
         *q = whole_one;
-        q->setup = d->batch.setup[d->batch.ready];
+        q->setup = d->batch.setup[slot + out];
         if (q->setup != p->setup) memcpy(q->setup, p->setup, sizeof d->batch.setup[0]);
         const i64 *a = grid[i], *b = grid[fill == 1 ? (i + 1) % n : i];
         const bool flat = llabs(b[0] - a[0]) >= llabs(b[1] - a[1]);
         const i64 h = SUB / 2, hx = fill == 2 || !flat ? h : 0, hy = fill == 2 || flat ? h : 0;
         const i64 four[4][2] = {{a[0] - hx, a[1] - hy}, {b[0] + (fill == 2 ? hx : -hx), b[1] - hy}, {b[0] + hx, b[1] + hy}, {a[0] + (fill == 2 ? -hx : hx), a[1] + hy}};
-        if (polygon(q, four, 4) && cut(d, q)) d->batch.ready++;
+        if (polygon(q, four, 4) && cut(d, q)) out++;
       }
-      d->clipped_out++;
-      return;
+      w->count.clipped_out++;
+      return out;
     }
   }
-  if (d->batch.ready == was) return;
-  if (!cut(d, p)) {
-    d->batch.ready--;
-    return;
-  }
-  d->clipped_out++;
+  if (!cut(d, p)) return 0;
+  w->count.clipped_out++;
   attributes(d, v, corners, provoking, p, corners == 1, p->setup);
+  return 1;
 }
 
 // ---------------------------------------------------------------- tiles
@@ -485,6 +482,7 @@ static void add_counts(struct worker *w, struct draw *d) {
   if (w->count.shaded != 0) atomic_fetch_add(&d->shaded, w->count.shaded);
   w->count.passed = w->count.shaded = 0;
 }
+/** The plain way: each tile looks at all primitives. */
 static void tiles(struct worker *w, void *arg) {
   struct draw *d = arg;
   const u32 across = (u32)(d->tiles[2] - d->tiles[0]), all = across * (u32)(d->tiles[3] - d->tiles[1]);
@@ -493,17 +491,67 @@ static void tiles(struct worker *w, void *arg) {
     const i32 x = (d->tiles[0] + (i32)(n % across)) * TILE, y = (d->tiles[1] + (i32)(n / across)) * TILE;
     for (u32 i = 0; i < d->batch.ready; i++) {
       const struct prim *p = &d->batch.prims[i];
-      if (p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) (d->fast ? tile_at_once : tile_of)(w, d, p, x, y);
+      if (d->batch.there[i] && p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) tile_of(w, d, p, x, y);
       if (w->reach.faulted) break;
     }
   }
   add_counts(w, d);
   pool_goes_on(w);
 }
+/** Each tile only at those that may have something of it. */
+static void binned_tiles(struct worker *w, void *arg) {
+  struct draw *d = arg;
+  const struct bins *const b = &d->batch.bins;
+  for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < b->n;) {
+    if (!pool_goes_on(w)) break;
+    const u32 tile = b->some[n];
+    const i32 x = (b->x + (i32)(tile % b->across)) * TILE, y = (b->y + (i32)(tile / b->across)) * TILE;
+    for (u32 which = b->which[tile]; which != 0 && !w->reach.faulted; which &= which - 1) {
+      const u32 word = (u32)__builtin_ctz(which);
+      for (u64 m = b->words[tile][word]; m != 0 && !w->reach.faulted; m &= m - 1)
+        tile_at_once(w, d, &d->batch.prims[word * 64 + (u32)__builtin_ctzll(m)], x, y);
+    }
+  }
+  add_counts(w, d);
+  pool_goes_on(w);
+}
+/** The widest and highest a target is, in tiles (cut() has pixels up to 32768, and one). */
+enum { TILES_MOST = 32768 / TILE + 2 };
+static void bin(struct draw *d) {
+  struct bins *const b = &d->batch.bins;
+  b->x = d->tiles[0];
+  b->y = d->tiles[1];
+  b->across = (u32)(d->tiles[2] - d->tiles[0]);
+  b->down = (u32)(d->tiles[3] - d->tiles[1]);
+  b->n = 0;
+  if (b->which == NULL) {
+    // (All but what's used is never there: it's the largest there can be.)
+    const size_t most_tiles = (size_t)TILES_MOST * TILES_MOST;
+    b->which = calloc(most_tiles, sizeof *b->which);
+    b->words = malloc(most_tiles * sizeof *b->words);
+    b->some = malloc(most_tiles * sizeof *b->some);
+    if (b->which == NULL || b->words == NULL || b->some == NULL) bug("no memory for a screen's tiles");
+  }
+  for (u32 i = 0; i < d->batch.ready; i++) {
+    if (!d->batch.there[i]) continue;
+    const struct prim *const p = &d->batch.prims[i];
+    const u32 x0 = (u32)((p->x0 >> 5) - b->x), x1 = (u32)(((p->x1 - 1) >> 5) - b->x), y0 = (u32)((p->y0 >> 5) - b->y), y1 = (u32)(((p->y1 - 1) >> 5) - b->y);
+    const u32 word = i / 64;
+    for (u32 y = y0; y <= y1; y++)
+      for (u32 x = x0; x <= x1; x++) {
+        const u32 tile = y * b->across + x;
+        if (b->which[tile] == 0) b->some[b->n++] = tile;
+        if (!(b->which[tile] >> word & 1)) b->words[tile][word] = 0;
+        b->which[tile] |= 1u << word;
+        b->words[tile][word] |= 1ull << i % 64;
+      }
+  }
+}
 void raster_draw(struct worker *w, struct draw *d) {
   i32 box[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
   i64 area = 0;
   for (u32 i = 0; i < d->batch.ready; i++) {
+    if (!d->batch.there[i]) continue;
     const struct prim *p = &d->batch.prims[i];
     if (p->x0 < box[0]) box[0] = p->x0;
     if (p->y0 < box[1]) box[1] = p->y0;
@@ -511,12 +559,20 @@ void raster_draw(struct worker *w, struct draw *d) {
     if (p->y1 > box[3]) box[3] = p->y1;
     area += (i64)(p->x1 - p->x0) * (p->y1 - p->y0);
   }
+  if (area == 0) return;
   d->tiles[0] = box[0] >> 5;
   d->tiles[1] = box[1] >> 5;
   d->tiles[2] = (box[2] + TILE - 1) >> 5;
   d->tiles[3] = (box[3] + TILE - 1) >> 5;
   atomic_store(&d->next, 0);
-  // (For a few pixels it isn't worth it to wake the others.)
-  if (area <= 256) tiles(w, d);
-  else pool_all(w, tiles, d);
+  if (!d->fast) {
+    // (For a few pixels it isn't worth it to wake the others.)
+    if (area <= 256) tiles(w, d);
+    else pool_all(w, tiles, d);
+    return;
+  }
+  struct bins *const b = &d->batch.bins;
+  bin(d);
+  pool_some(w, binned_tiles, d, area <= 256 ? 1 : b->n);
+  for (u32 i = 0; i < b->n; i++) b->which[b->some[i]] = 0;
 }
