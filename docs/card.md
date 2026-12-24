@@ -229,6 +229,15 @@ what's said. The first word of that:
 
 `--trace` shows them all.
 
+**Without GuC.** An engine still takes contexts from the driver itself, by the older
+way ("execlists"): the context's descriptor is written to `RING_EXECLIST_SQ_CONTENTS`
+(base + `510`, and its upper half, which has the context's number in 54:39, to
+`514`), then 1 to `RING_EXECLIST_CONTROL` (base + `550`). Linux keeps that for
+debugging (`force_execlist=1`). It's a good first goal, as nothing has to be loaded for
+it: `first-driver --no-guc` goes that way. But nobody takes a context off that hangs,
+and nobody looks after the clock. Whether a real B580 does all of it right that way
+hasn't been tried for this.
+
 ## Contexts and rings
 
 A context is a thread of the GPU: an image of an engine's registers in
