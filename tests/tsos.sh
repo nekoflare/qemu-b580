@@ -1,11 +1,15 @@
 #!/bin/bash
-# tsos.sh ENTRY SECONDS NAME: boots TypeScriptOS with the card as its only screen, chooses that entry of its menu, and presses the
+# tsos.sh ENTRY SECONDS NAME: boots TypeScriptOS with the card as its only screen, from that entry of its menu, and presses the
 # power button in the end. What the card said is in tmp/NAME-card.txt, the driver's log in tmp/NAME-arc.log, the guest's in
 # tmp/NAME-serial.txt, what the monitor showed in tmp/NAME-SECONDS.png.
 cd "$(dirname "$0")/.." || exit 1; E=$1 S=$2 N=$3
 IMAGE=${IMAGE:-$HOME/.cache/jsos-staged/next-o2/tmp/stick6.img}
-KEYS=; for ((i = 1; i < E; i++)); do KEYS+="down "; done
-# (15 s until the menu's keys are pressed, and 25 to switch itself off.)
-LATER=25 tests/uefi.sh "$N" $((S + 15)) "$IMAGE" "${KEYS}ret"
+# (The entry is said in the menu's own file, in a copy: keys get lost when the computer has much to do. The FAT partition is at 1 MiB.)
+mkdir -p tmp; cp --reflink=auto "$IMAGE" "tmp/$N-from.img"; trap 'rm -f "tmp/$N-from.img"' EXIT
+mtype -i "tmp/$N-from.img@@1M" ::/limine/limine.conf | sed "s/^timeout:.*/timeout: 0\ndefault_entry: $E/" > "tmp/$N-limine.conf"
+grep -q "^default_entry: $E\$" "tmp/$N-limine.conf" || { echo "tsos.sh: $IMAGE's menu has no timeout to put an entry beside"; exit 1; }
+mcopy -o -i "tmp/$N-from.img@@1M" "tmp/$N-limine.conf" ::/limine/limine.conf
+# (15 s for UEFI and the menu, and 25 to switch itself off.)
+LATER=25 tests/uefi.sh "$N" $((S + 15)) "tmp/$N-from.img"
 debugfs -R 'cat /var/log/arc.log' "tmp/$N.img?offset=269484032" 2>/dev/null > "tmp/$N-arc.log"
 tail -3 "tmp/$N-serial.txt"
