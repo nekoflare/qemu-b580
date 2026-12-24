@@ -46,6 +46,8 @@ struct engine_state {
 
   // The context that's on it. 0: none.
   u64 descriptor;
+  /** GuC's that was here last, until its ring was empty: it's saved, and GuC may still ask for more of it, or have it taken off. 0: none. */
+  u64 rests;
   u32 lrca;
   bool has_space;
   struct space space;

@@ -70,7 +70,8 @@ void engines_reset(struct card *c);
 void engines_reset_of(struct card *c, int gt);
 /** Loads a context by its descriptor (LRC_DESC, whose bits 31:12 are its GGTT address), and goes on where it was. */
 void engine_run(struct card *c, enum engine e, u64 descriptor);
-/** The tail in its context's image may have moved. (An engine whose ring is empty has saved its context, and hasn't got it any more: engine_run() then.) */
+/** The tail in its context's image may have moved. An engine whose ring is empty has saved its context before it called guc_idle(), and
+ *  loads it again for this; engine_run() with another does as well then, and engine_take_off() is answered by guc_off(). */
 void engine_look(struct card *c, enum engine e);
 /** Has it save its context and stop, as soon as it can: guc_off() comes then. */
 void engine_take_off(struct card *c, enum engine e);

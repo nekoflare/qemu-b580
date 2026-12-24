@@ -389,10 +389,14 @@ static bool put_on(struct card *c, struct engine_state *e, u64 descriptor) {
 /** Its ring is empty, or it's at a point where it may be taken off. */
 static void leaves_now(struct card *c, struct engine_state *e, bool idle) {
   const bool asked = e->leaves;
+  const u64 descriptor = e->descriptor;
   put_away(c, e);
   if (e->by_ports) return engine_ports_next(c, e);
   if (asked) guc_off(c, e->id);
-  else if (idle) guc_idle(c, e->id);
+  else if (idle) {
+    e->rests = descriptor;
+    guc_idle(c, e->id);
+  }
 }
 
 /** One engine's turn, until then. Whether it has more to do at once. */
@@ -441,6 +445,13 @@ static bool runs(struct engine_state *e) { return e->descriptor != 0 && !e->stuc
 static bool work(struct card *c) {
   if (c->stopped) return false;
   u32 n = 0;
+  for (enum engine id = 0; id < ENGINES; id++) {
+    struct engine_state *e = state_of(c, id);
+    if (e->rests == 0 || e->descriptor != 0 || !e->leaves) continue;
+    e->rests = 0;
+    e->leaves = false;
+    guc_off(c, id);
+  }
   for (enum engine id = 0; id < ENGINES; id++) n += runs(state_of(c, id));
   if (n == 0) return false;
   bool more = false;
@@ -470,6 +481,7 @@ void engine_give(struct card *c, struct engine_state *e, u64 descriptor, bool by
     put_away(c, e);
   }
   e->by_ports = by_ports;
+  e->rests = 0;
   gt_check_engine(c, e->id);
   put_on(c, e, descriptor);
   engines_wake(c);
@@ -477,13 +489,14 @@ void engine_give(struct card *c, struct engine_state *e, u64 descriptor, bool by
 void engine_run(struct card *c, enum engine id, u64 descriptor) { engine_give(c, state_of(c, id), descriptor, false); }
 void engine_look(struct card *c, enum engine id) {
   struct engine_state *e = state_of(c, id);
+  if (e->descriptor == 0 && e->rests != 0) return engine_give(c, e, e->rests, false);
   if (e->descriptor == 0 || e->stuck) return;
   if (!image_tail(c, e)) stands(c, e, e->lrca, false, "a tail that makes no sense");
   engines_wake(c);
 }
 void engine_take_off(struct card *c, enum engine id) {
   struct engine_state *e = state_of(c, id);
-  if (e->descriptor == 0) return;
+  if (e->descriptor == 0 && e->rests == 0) return;
   e->leaves = true;
   engines_wake(c);
 }
@@ -505,6 +518,7 @@ void engine_kill(struct card *c, enum engine id) {
                  e->lrca, e->idle_commands > 4096 ? ": it goes round without doing anything" : "");
   }
   let_go(e);
+  e->rests = 0;
   // Its own registers are as after a reset, but those GuC sets again.
   const u32 base = e->info->base;
   for (u32 off = 0; off < 0x1000; off += 4) {
