@@ -110,6 +110,10 @@ print("""// Where the fields of the render engine's commands and states are. Mad
 // structure) and the bits of its fraction (26:22): render.h's functions take it.
 #pragma once
 """)
+print("/** The upper half of commands' first words. */\nenum {")
+for name, prefix in PACKETS.items():
+    print(f"  OP_{prefix} = 0x{pattern(ALL[('instruction', name)]):04x},")
+print("};")
 seen = set()
 for tag, names in (("instruction", PACKETS), ("struct", STRUCTS)):
     for name, prefix in names.items():

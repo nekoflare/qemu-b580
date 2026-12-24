@@ -1,0 +1,185 @@
+// What a draw's files share: render_draw.c (vertices), render_raster.c
+// (primitives to pixels) and render_pixel.c (pixels' threads).
+#pragma once
+#include "render.h"
+#include <stdatomic.h>
+
+enum {
+  /** Primitives that are set up, and then drawn, at once; and vertices for that. */
+  PRIMS = 256,
+  VERTICES = PRIMS * 3 + 6,
+  /** Corners a triangle has at most once it's clipped: by w, near and far, four sides, and eight planes of the program's. */
+  EDGES = 20,
+  ATTRIBUTES = 32,
+  /** Registers with what attributes grow by: five components in each. */
+  SETUP = (ATTRIBUTES * 4 + 4) / 5,
+  SAMPLES = 16,
+};
+/** A value over the screen: a x + b y + c, in pixels. */
+struct plane {
+  double a, b, c;
+};
+/** A primitive, ready to be drawn. */
+struct prim {
+  /** Pixels it may cover: from x0, y0 up to but without x1, y1. */
+  i32 x0, y0, x1, y1;
+  /** It's where each of these is 0 or more, of a place in 1/256 of a pixel. */
+  u32 edges;
+  struct {
+    i64 a, b, c;
+  } edge[EDGES];
+  /** Each corner's share, over its w; and depth, before it's clamped. */
+  struct plane share[3], z;
+  double w[3];
+  bool back;
+  u32 layer, viewport, id;
+  float z_low, z_high;
+  /** Its attributes, as registers have them. */
+  float (*setup)[16];
+};
+struct element {
+  /** NULL: nothing's read. */
+  const struct format *format;
+  u32 buffer, offset, bytes;
+  u8 control[4];
+  /** Instances until the next one is taken; 0: it goes by vertices. */
+  u32 step;
+  /** Components that a shader gets. */
+  u32 components;
+};
+/** The blending of a target. */
+struct blend {
+  bool blends, logic, clamp_before, clamp_source, clamp_after;
+  u8 function, alpha_function, source, target, source_alpha, target_alpha, logic_op, range;
+  /** Components that are written. */
+  u8 mask;
+};
+/** Tests of depth or stencil. */
+struct stencil {
+  u8 function, fails, passes_not_z, passes, test_mask, write_mask, reference;
+};
+struct draw {
+  struct context *x;
+  const struct state *state;
+
+  // What's drawn.
+  u32 topology, count, start, instances, start_instance;
+  i32 base;
+  bool indexed;
+  u32 parameters[3];
+  bool cut;
+  u32 cut_index;
+  u64 indices;
+  u32 index_bytes, index_size;
+
+  // Vertices.
+  struct shader vs;
+  bool shades_vertices;
+  struct element elements[VERTEX_ELEMENTS];
+  u32 elements_n;
+  /** Where a vertex shader's inputs are: element * 4 + component, for each register after its constants. */
+  u8 inputs[256];
+  u32 inputs_n;
+  struct {
+    bool there;
+    u8 at;
+  } vertex_id, instance_id, xp[3];
+  /** The URB: a vertex's entry has so many bytes, and there are so many from `urb_at` on. */
+  u8 *urb;
+  u32 urb_at, urb_entry, urb_entries;
+
+  // Primitives.
+  const u32 *clip, *sf, *raster, *wm, *sbe, *swizzle;
+  bool divides, transforms;
+  u32 provoking, provoking_line, provoking_fan;
+  float viewports[16][16], depths[16][2];
+  i32 scissors[16][4], rectangle[4];
+  /** The fragment's inputs: so many, from this slot of a vertex on, and slots that are read. */
+  u32 attributes, first_slot, slots;
+  u32 clip_planes, cull_planes;
+
+  // Pixels.
+  struct shader ps[2];
+  bool ps_there[2], ps_wide[2];
+  bool shades;
+  u32 polygons[2];
+  const u32 *extra;
+  u32 samples, samples_log2, sample_mask;
+  /** Whether each sample is tested where it is, or all of them in the middle. */
+  bool several;
+  /** Where they are, in 1/16 of a pixel from its upper left. */
+  u8 spots[SAMPLES][2];
+  /** Barycentric coordinates threads get: bits as the state has them. */
+  u32 barycentrics;
+  bool per_sample, kills, computes_depth, computes_stencil, writes_targets, fast_clear, tests_first, coverage_to_alpha;
+  struct {
+    bool there, test, write;
+    u32 function;
+    struct surface s;
+    u32 layers;
+  } depth;
+  struct {
+    bool there, test, write;
+    struct stencil side[2];
+    struct surface s;
+    u32 layers;
+  } stencil;
+  bool bounds;
+  float bounds_low, bounds_high;
+  bool independent_alpha, alpha_to_coverage, alpha_to_one, alpha_test;
+  u32 alpha_function;
+  float alpha_reference, constant[4];
+  struct blend blend[8];
+
+  // Counts, which registers and queries have.
+  _Atomic u64 passed, shaded;
+  u64 vertices, shaded_vertices, primitives, clipped_in, clipped_out;
+  u64 streamed[4], wanted[4];
+
+  // Of the primitives being put together.
+  struct {
+    /** Vertices that are needed: number and instance, and where they come to be. */
+    struct {
+      u32 index, instance;
+    } vertex[VERTICES];
+    u32 vertices, vertices_most;
+    u16 table[4096];
+    /** Three of them for each, and what it is. */
+    struct {
+      u16 v[3];
+      u8 corners, provoking;
+      bool rectangle, odd;
+      u32 id;
+    } one[PRIMS];
+    u32 n;
+    struct prim prims[PRIMS];
+    float (*setup)[SETUP][16];
+    u32 ready;
+  } batch;
+
+  // The raster stage's: tiles that are to be drawn yet.
+  i32 tiles[4];
+  _Atomic u32 next;
+  /** Pixels are worked on by one thread only, in their order: the shader writes to memory. */
+  bool alone;
+};
+enum { TILE = 32 };
+/** Clips and sets up one primitive; adds it to those that are ready, if anything's left of it. */
+void raster_set_up(struct draw *d, u32 which);
+/** Draws all that are ready. */
+void raster_draw(struct worker *w, struct draw *d);
+/** Has the pixels of some squares of 2x2 shaded and written. */
+struct square {
+  i32 x, y;
+  /** Samples that are covered, of each of its four pixels. */
+  u16 cover[4];
+  /** For threads that are for one sample of each pixel: which. */
+  u8 sample;
+};
+void pixel_shade(struct worker *w, struct draw *d, const struct prim *p, const struct square *s, u32 n);
+/** Tests of depth and stencil for a pixel's samples: which are left of them. z: a shader's own depth, or NULL. `writes`: what comes of it is kept. */
+u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i32 y, u32 cover, const float *z, const u8 *reference, bool writes);
+/** The state of pixels, once for a draw. false: a fault. */
+bool pixel_state(struct worker *w, struct draw *d);
+/** The depth and stencil buffers, by their commands. */
+void depth_state(struct draw *d);

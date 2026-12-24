@@ -187,3 +187,169 @@ float half_to_float(u16 h);
 u16 float_to_half(float f);
 float srgb_to_linear(float x);
 float linear_to_srgb(float x);
+
+// ------------------------------------------------- state: render.c, render_say.c
+
+enum { VERTEX, HULL, DOMAIN_, GEOMETRY, PIXEL, STAGES };
+/** 34 vertex elements, 33 buffers. */
+enum { VERTEX_BUFFERS = 33, VERTEX_ELEMENTS = 34 };
+/**
+ * What a context's commands of client 3 have said: the last words of each. It's saved with the context as it is, so there are no pointers
+ * in it, and what comes back from memory isn't trusted.
+ */
+struct state {
+  /** MAGIC, or it's nothing of ours: a context that never ran. */
+  u32 magic;
+  /** Commands that were sent, a bit each, by their places in PACKETS. */
+  u32 sent[5];
+  /** Their words: those with a fixed number of them. */
+  u32 words[800];
+  u32 buffers[VERTEX_BUFFERS][4];
+  u32 elements[VERTEX_ELEMENTS][2], elements_n;
+  /** Of 3DSTATE_VF_INSTANCING, its words 1 and 2. */
+  u32 instancing[VERTEX_ELEMENTS][2];
+  /** Of 3DSTATE_SO_DECL_LIST, from word 1 on. */
+  u32 decls[2 + 2 * 128];
+  /** Constants that are pushed into threads: of four buffers for each stage where, and how much (of 32 bytes). */
+  struct {
+    u64 at[4];
+    u32 units[4];
+  } push[STAGES];
+};
+/** The last such command; all 0 if there was none. */
+const u32 *packet(const struct state *s, u32 op);
+bool was_sent(const struct state *s, u32 op);
+const char *packet_name(u32 op);
+
+struct worker;
+/** Memory that was drawn to, and what of it a reader may not see yet. */
+enum { WRITTEN = 64 };
+struct written {
+  u64 from, to;
+  /** It's still in the render cache (or depth's); or written back, and the sampler may still have what was there before. */
+  bool unflushed;
+  /** By which draw (struct context's). */
+  u64 draw;
+};
+/** An engine's part. */
+struct context {
+  struct card *c;
+  enum engine engine;
+  struct state state;
+  struct written written[WRITTEN];
+  u32 written_n;
+  /** Draws so far. */
+  u64 draws;
+  struct job job;
+  struct pool *pool;
+};
+/** Notes that a surface is drawn to (the second: only the first time in a draw that this worker does); asks whether what's read from there is what earlier draws drew: NULL, or what's missing. */
+void written_to(struct context *x, const struct surface *s, u32 z, u32 level);
+void written_to_once(struct worker *w, const struct surface *s, u32 z, u32 level);
+/** Whether it's the first time in a draw that this worker asks for that surface. */
+bool read_once(struct worker *w, const struct surface *s, u32 z, u32 level);
+const char *written_stale(const struct context *x, const struct surface *s, u32 z, u32 level);
+
+// ---------------------------------------------------- work: render_pool.c
+
+/**
+ * Draws and dispatches are worked on by threads of the host's, which run only while the main loop is inside of render_command(), and stand
+ * still when it isn't: so nobody else changes what they look at. Whoever works comes by pool_goes_on() every now and then, where it's
+ * kept waiting, or told to give up.
+ */
+enum { WORKERS = 16 };
+struct worker {
+  struct context *x;
+  struct pool *pool;
+  int n;
+  /** Memory, by the context's address space. */
+  struct reach reach;
+  struct thread *thread;
+  /** Surfaces it read the states of, for this draw. */
+  struct surfaces *surfaces;
+  /** For whoever's work it is. */
+  void *own;
+};
+typedef void work_fn(struct worker *w, void *arg);
+struct pool *pool_new(struct card *c);
+/** Has f done, by worker 0, and gives DONE, MORE if it takes longer than some ms (pool_more() goes on then), or FAULTED (told). */
+enum result pool_start(struct pool *p, struct context *x, work_fn *f, void *arg);
+enum result pool_more(struct pool *p);
+bool pool_busy(struct pool *p);
+/** What's being worked on is given up. */
+void pool_stop(struct pool *p);
+/** For worker 0: has all of them do f, itself too, and waits for them. */
+void pool_all(struct worker *w, work_fn *f, void *arg);
+int pool_workers(const struct pool *p);
+/** false: give up (a fault, or it's been called off). */
+bool pool_goes_on(struct worker *w);
+/** It can't go on: an address that isn't there, or what was said. */
+void pool_fault(struct worker *w, u64 va, bool write, const char *why);
+
+// ------------------------------------------------------- threads: render_thread.c
+
+/** What a shader's threads have in common, by its stage's state. */
+struct shader {
+  const char *kind;
+  u64 instructions, surfaces, bindless, binding_table, samplers;
+  /** Slots of its table, as its state says (0: it didn't), where dynamic state is, and what r0.3 and r0.5 have. */
+  u32 slots;
+  u64 dynamic;
+  u32 r0_3, r0_5;
+  u32 cr0;
+  bool vector_mask;
+  /** The first register after what's put there for the lanes; and constants, which begin there. */
+  u32 start;
+  u8 *push;
+  u32 push_grfs;
+};
+enum { PUSH_MOST = 64 * 64 };
+/** By the stage's packets; reads its constants. false: a fault. */
+bool shader_of(struct worker *w, struct shader *s, enum engine engine, u32 stage);
+/** Makes the worker's thread one of these: registers are as they were. */
+struct thread *thread_begin(struct worker *w, struct thread *t, const struct shader *s, u32 number, u32 lanes);
+/** Runs it to its end, or to where it waits. false: it's stuck (said), or to be given up. */
+bool thread_run(struct worker *w, struct thread *t, bool *waits);
+/** A register as words. */
+static inline u32 *grf_words(struct thread *t, u32 n) { return (u32 *)(void *)t->grf[n % GRFS]; }
+/** That so many registers from n on are written now. */
+void grf_given(struct thread *t, u32 n, u32 count);
+
+/** A surface by a message: its slot, or a bindless one's offset. NULL: there's none (a fault, or nothing to be made of it, both said). */
+struct surfaces {
+  struct {
+    /** Its state's address + 1. */
+    u64 at;
+    bool good;
+    /** What of it was noted or asked already: a layer and level + 1. */
+    u64 noted;
+    struct surface s;
+  } seen[64];
+};
+void surfaces_forget(struct worker *w);
+const struct surface *surface_by(struct worker *w, const struct shader *s, const struct message *m, u32 slot, const char *what);
+/** The same, by where its state is. */
+const struct surface *surface_in(struct worker *w, const struct shader *s, u64 at, const char *what);
+
+// ---------------------------------------------------------------- units
+
+/** The sampler's messages: sampler.c. t->of is a struct shading or a struct dispatch, both of which begin with these. */
+struct user {
+  struct worker *w;
+  const struct shader *shader;
+};
+bool sampler_message(struct card *c, struct thread *t, const struct message *m);
+bool typed_message(struct card *c, struct thread *t, const struct message *m);
+
+// ------------------------------------------- draws: render_draw.c, render_raster.c, render_pixel.c
+
+void draw_run(struct worker *w, void *arg);
+void compute_run(struct worker *w, void *arg);
+void clear_run(struct worker *w, void *arg);
+/** What a command asks for, for as long as it's worked on. */
+struct request {
+  u32 words[64];
+  u32 n;
+};
+/** Said once a draw begins: what the state lacks, or has that the card doesn't bear (render_say.c). false: nothing can be drawn by it. */
+bool state_check(struct context *x, const char *what);

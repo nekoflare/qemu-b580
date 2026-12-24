@@ -1,10 +1,309 @@
-// 3D and compute. (To be written: all of this is a stand-in.)
-#include "parts.h"
+// The render engine, and the compute one: what client 3's commands say is kept
+// (struct state), and what they ask for (a draw, a dispatch, a clear) is
+// carried out with that by the files beside this one (render.h).
+#include "render.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
 
-const u32 RENDER_STATE_BYTES = 0;
-void render_new(struct card *c) {}
-void render_reset(struct card *c) {}
-enum result render_command(struct card *c, const struct job *j, const u32 *words, u32 n) { return DONE; }
-void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1) {}
-void render_save(struct card *c, enum engine e, void *to) {}
-void render_load(struct card *c, enum engine e, const void *from) {}
+enum { MAGIC = 0xb580c003 };
+struct render {
+  struct context contexts[ENGINES];
+  struct pool *pool;
+  /** Whose work the pool has. */
+  struct context *working;
+  struct request request;
+};
+static u16 by_opcode[0x2000];
+/** Where each command's words are in struct state's `words`, by its place in PACKETS; -1: they aren't kept so. */
+static int word_places[160];
+
+/** A command's place in PACKETS; -1: there's none of that name. */
+static int place_of(u32 op) {
+  if (op < 0x6000 || op >= 0x8000) return -1;
+  return (int)by_opcode[op - 0x6000] - 1;
+}
+
+const u32 *packet(const struct state *s, u32 op) {
+  const int p = place_of(op);
+  if (p < 0 || word_places[p] < 0) bug("the state of command %04x is asked for, and it has none", op);
+  return &s->words[word_places[p]];
+}
+bool was_sent(const struct state *s, u32 op) {
+  const int p = place_of(op);
+  return p >= 0 && (s->sent[p / 32] >> p % 32 & 1);
+}
+const char *packet_name(u32 op) {
+  const int p = place_of(op);
+  return p < 0 ? NULL : PACKETS[p].name;
+}
+static u32 *words_of(struct state *s, u32 op) { return (u32 *)packet(s, op); }
+
+const u32 RENDER_STATE_BYTES = sizeof(struct state);
+_Static_assert(sizeof(struct state) <= 7040, "a context's image has that much room for it (parts.h)");
+
+void render_new(struct card *c) {
+  struct render *r = c->render = calloc(1, sizeof *r);
+  if (PACKETS_COUNT > COUNT(word_places)) bug("too many commands");
+  u32 at = 0;
+  for (u32 i = 0; i < PACKETS_COUNT; i++) {
+    by_opcode[PACKETS[i].opcode - 0x6000] = (u16)(i + 1);
+    const u32 op = PACKETS[i].opcode;
+    const bool kept = PACKETS[i].words > 0 && op < 0x7a00 && op != OP_VFI && !(op >= 0x7208 && op < 0x7300);
+    word_places[i] = kept ? (int)at : -1;
+    if (kept) at += PACKETS[i].words;
+  }
+  if (at > COUNT(((struct state *)0)->words)) bug("commands have %u words", at);
+  surfaces_new();
+  r->pool = pool_new(c);
+  for (int e = 0; e < ENGINES; e++) r->contexts[e] = (struct context){.c = c, .engine = (enum engine)e, .pool = r->pool};
+}
+void render_reset(struct card *c) {
+  struct render *r = c->render;
+  pool_stop(r->pool);
+  for (int e = 0; e < ENGINES; e++) {
+    memset(&r->contexts[e].state, 0, sizeof r->contexts[e].state);
+    r->contexts[e].written_n = 0;
+  }
+}
+void render_save(struct card *c, enum engine e, void *to) { memcpy(to, &c->render->contexts[e].state, sizeof(struct state)); }
+void render_load(struct card *c, enum engine e, const void *from) {
+  struct context *x = &c->render->contexts[e];
+  // (Another context comes: what was being drawn isn't any more.)
+  if (pool_busy(x->pool) && c->render->working == x) pool_stop(x->pool);
+  memcpy(&x->state, from, sizeof x->state);
+  if (x->state.magic != MAGIC) memset(&x->state, 0, sizeof x->state);
+  x->state.magic = MAGIC;
+  if (x->state.elements_n > VERTEX_ELEMENTS) x->state.elements_n = 0;
+  x->written_n = 0;
+}
+
+// ---------------------------------------------------------------- the state
+
+/** A word whose upper half says which bits of its lower half are meant. */
+static u32 masked(u32 was, u32 now) { return ((was & ~(now >> 16)) | (now & now >> 16)) & 0xffff; }
+
+/** One that has several kinds of base addresses, each with a bit that says it's meant. */
+static void base_addresses(struct context *x, const u32 *w) {
+  u32 *to = words_of(&x->state, OP_SBA);
+  static const u8 pairs[] = {1, 4, 6, 8, 10, 16, 19};
+  for (u32 i = 0; i < COUNT(pairs); i++)
+    if (w[pairs[i]] & 1) memcpy(&to[pairs[i]], &w[pairs[i]], 8);
+  for (u32 i = 12; i < 16; i++)
+    if (w[i] & 1) to[i] = w[i];
+  if (w[16] & 1) to[18] = w[18];
+  if (w[19] & 1) to[21] = w[21];
+  to[3] = w[3];
+}
+static void depth_stencil(struct state *s, const u32 *w) {
+  u32 *to = words_of(s, OP_DST);
+  // (Parts of it can be left as they were.)
+  const bool state = on(w, DST_StencilStateModifyDisable), depth = on(w, DST_DepthStateModifyDisable);
+  const u32 depth_bits = 0xe3, stencil_bits = ~depth_bits;
+  to[1] = (to[1] & ((state ? stencil_bits : 0) | (depth ? depth_bits : 0))) | (w[1] & ((state ? 0 : stencil_bits) | (depth ? 0 : depth_bits)));
+  const bool test = on(w, DST_StencilTestMaskModifyDisable), write = on(w, DST_StencilWriteMaskModifyDisable);
+  const u32 kept = (test ? 0xff00ff00 : 0) | (write ? 0x00ff00ff : 0);
+  to[2] = (to[2] & kept) | (w[2] & ~kept);
+  if (!on(w, DST_StencilReferenceValueModifyDisable)) to[3] = w[3];
+}
+static void constants(struct state *s, const u32 *w, u32 n) {
+  // For each stage that's named: which of the four buffers are told of, and those, two words each.
+  const u32 stages = (u32)get(w, CALL_ShaderUpdateEnable), mask = (u32)get(w, CALL_PointerBufferMask);
+  static const u8 order[STAGES] = {VERTEX, HULL, DOMAIN_, GEOMETRY, PIXEL};
+  for (u32 i = 0; i < STAGES; i++) {
+    if (!(stages >> i & 1)) continue;
+    u32 at = 2;
+    for (u32 b = 0; b < 4; b++) {
+      const bool there = (mask >> b & 1) && at + 2 <= n;
+      s->push[order[i]].units[b] = there ? (u32)get(&w[at], CAD_ConstantBufferReadLength) : 0;
+      s->push[order[i]].at[b] = there ? get(&w[at], CAD_PointerToConstantBuffer) : 0;
+      if (there) at += 2;
+    }
+  }
+}
+static void constants_of(struct state *s, u32 stage, const u32 *w) {
+  static const u32 lengths[] = {CB_ReadLength_0, CB_ReadLength_1, CB_ReadLength_2, CB_ReadLength_3};
+  static const u32 buffers[] = {CB_Buffer_0, CB_Buffer_1, CB_Buffer_2, CB_Buffer_3};
+  for (u32 b = 0; b < 4; b++) {
+    s->push[stage].units[b] = (u32)get(&w[1], lengths[b]);
+    s->push[stage].at[b] = get(&w[1], buffers[b]);
+  }
+}
+
+/** Keeps what it says; false: it's no command for the state. */
+static bool keep(struct context *x, const u32 *w, u32 n) {
+  struct state *s = &x->state;
+  const u32 op = w[0] >> 16;
+  const int p = place_of(op);
+  if (p < 0) return false;
+  switch (op) {
+  case OP_SBA:
+    base_addresses(x, w);
+    // The state cache keeps what it had by the old ones; Mesa invalidates it at once (iris: flush_after_state_base_change()).
+    break;
+  case OP_DST: depth_stencil(s, w); break;
+  case OP_DBT: {
+    u32 *to = words_of(s, op);
+    if (!on(w, DBT_DepthBoundsTestEnableModifyDisable)) to[1] = w[1];
+    if (!on(w, DBT_DepthBoundsTestValueModifyDisable)) memcpy(&to[2], &w[2], 8);
+    break;
+  }
+  case OP_MODE:
+  case OP_SCM: {
+    u32 *to = words_of(s, op);
+    for (u32 i = 1; i < PACKETS[p].words && i < n; i++) to[i] = masked(to[i], w[i]);
+    break;
+  }
+  case OP_VBS:
+    for (u32 i = 1; i + 4 <= n; i += 4) {
+      const u32 b = (u32)get(&w[i], VB_VertexBufferIndex);
+      if (b >= VERTEX_BUFFERS) say(x->c, WRONG, "%s: 3DSTATE_VERTEX_BUFFERS has a buffer %u, and there are 33", x->job.who, b);
+      else if (on(&w[i], VB_AddressModifyEnable)) memcpy(s->buffers[b], &w[i], 16);
+      else s->buffers[b][0] = w[i];
+    }
+    if ((n - 1) % 4 != 0) say(x->c, WRONG, "%s: 3DSTATE_VERTEX_BUFFERS has %u words, and each buffer has 4", x->job.who, n);
+    break;
+  case OP_VES:
+    s->elements_n = least((n - 1) / 2, VERTEX_ELEMENTS);
+    if (n - 1 > VERTEX_ELEMENTS * 2) say(x->c, WRONG, "%s: 3DSTATE_VERTEX_ELEMENTS has %u elements, and 34 are the most", x->job.who, (n - 1) / 2);
+    memcpy(s->elements, &w[1], s->elements_n * 8);
+    break;
+  case OP_VFI: {
+    const u32 e = n > 1 ? (u32)get(w, VFI_VertexElementIndex) : VERTEX_ELEMENTS;
+    if (e < VERTEX_ELEMENTS && n > 2) memcpy(s->instancing[e], &w[1], 8);
+    else say(x->c, WRONG, "%s: 3DSTATE_VF_INSTANCING is for element %u, and there are 34", x->job.who, e);
+    break;
+  }
+  case OP_CALL: constants(s, w, n); break;
+  case OP_CON: constants_of(s, VERTEX, w); break;
+  case OP_CON + 1: constants_of(s, GEOMETRY, w); break;
+  case OP_CON + 2: constants_of(s, PIXEL, w); break;
+  case OP_CON + 4: constants_of(s, HULL, w); break;
+  case OP_CON + 5: constants_of(s, DOMAIN_, w); break;
+  case OP_SOD: memcpy(s->decls, &w[1], least(n - 1, COUNT(s->decls)) * 4); break;
+  default:
+    if (word_places[p] < 0) return false;
+    memcpy(&s->words[word_places[p]], w, least(n, PACKETS[p].words) * 4);
+  }
+  s->sent[p / 32] |= 1u << p % 32;
+  return true;
+}
+
+// ---------------------------------------------------------------- caches
+
+/** For what's drawn to and read by several workers at once. */
+static pthread_mutex_t caches = PTHREAD_MUTEX_INITIALIZER;
+
+void written_to(struct context *x, const struct surface *s, u32 z, u32 level) {
+  // (As a stretch of memory from its first texel's tile to its last one's: what's near to it, too, but no other surface is in between.)
+  const u32 w = minified(s->width, level), h = minified(s->height, level);
+  u64 from = surface_at(s, 0, 0, z, level, 0, 0), to = surface_at(s, w - 1, h - 1, z, level, s->samples - 1, 0) + s->bytes;
+  if (s->tile != LINEAR) {
+    const u64 tile = s->tile == TILE64 ? 65536 : 4096;
+    from &= ~(tile - 1);
+    to = (to + tile - 1) & ~(tile - 1);
+  }
+  if (to < from) return;
+  pthread_mutex_lock(&caches);
+  for (u32 i = 0; i < x->written_n; i++)
+    if (x->written[i].from == from && x->written[i].to == to) {
+      if (!x->written[i].unflushed) x->written[i].draw = x->draws;
+      x->written[i].unflushed = true;
+      pthread_mutex_unlock(&caches);
+      return;
+    }
+  if (x->written_n == WRITTEN) {
+    // (The oldest is forgotten.)
+    memmove(&x->written[0], &x->written[1], (WRITTEN - 1) * sizeof x->written[0]);
+    x->written_n--;
+  }
+  x->written[x->written_n++] = (struct written){from, to, true, x->draws};
+  pthread_mutex_unlock(&caches);
+}
+const char *written_stale(const struct context *x, const struct surface *s, u32 z, u32 level) {
+  const u64 at = surface_at(s, 0, 0, z, level, 0, 0);
+  const struct written *found = NULL;
+  pthread_mutex_lock(&caches);
+  for (u32 i = 0; i < x->written_n && found == NULL; i++)
+    if (at >= x->written[i].from && at < x->written[i].to && x->written[i].draw != x->draws) found = &x->written[i];
+  const bool unflushed = found != NULL && found->unflushed;
+  pthread_mutex_unlock(&caches);
+  if (found == NULL) return NULL;
+  return unflushed ? "is still in the render cache (PIPE_CONTROL's Render Target Cache Flush, with a command streamer stall and a write "
+                          "after it, has to come first)"
+                        : "was written back, but the sampler still has what was there before (PIPE_CONTROL's Texture Cache Invalidation has to "
+                          "come first)";
+}
+void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1) {
+  struct context *x = &c->render->contexts[j->engine];
+  const u32 w[2] = {flags0, flags1};
+  x->job = *j;
+  if (on(w, PC_InstructionCacheInvalidateEnable)) eu_invalidate(c);
+  const bool flushed = on(w, PC_RenderTargetCacheFlushEnable) || on(w, PC_DepthCacheFlushEnable);
+  const bool stalls = on(w, PC_CommandStreamerStallEnable) || on(w, PC_DepthStallEnable) || get(w, PC_PostSyncOperation) != 0;
+  u32 n = 0;
+  for (u32 i = 0; i < x->written_n; i++) {
+    struct written *t = &x->written[i];
+    if (flushed && stalls) t->unflushed = false;
+    if (on(w, PC_TextureCacheInvalidationEnable) && !t->unflushed) continue;
+    x->written[n++] = *t;
+  }
+  x->written_n = n;
+}
+
+// ---------------------------------------------------------------- commands
+
+enum result render_command(struct card *c, const struct job *j, const u32 *words, u32 n) {
+  struct render *r = c->render;
+  struct context *x = &r->contexts[j->engine];
+  if (pool_busy(r->pool)) {
+    // (While another engine's is worked on, this one's has to wait.)
+    return r->working == x ? pool_more(r->pool) : MORE;
+  }
+  r->working = x;
+  if (n == 0) return DONE;
+  x->job = *j;
+  if (x->state.magic != MAGIC) x->state.magic = MAGIC;
+  // The words it should have: a command that's short is read on into the next one by the card.
+  const u32 op = words[0] >> 16;
+  const bool walker = (op & 0xfffc) == (OP_CW & 0xfffc), draws = (op & 0xff00) == 0x7b00 || (op & 0xff00) == 0x7c00;
+  const int p = place_of(walker ? OP_CW : op);
+  if (p < 0) {
+    say(c, UNKNOWN, "%s: command %08x of client 3 isn't known: the card may hang by it", j->who, words[0]);
+    return DONE;
+  }
+  static u32 whole[600];
+  const u32 *w = words;
+  if (PACKETS[p].words > n) {
+    say(c, WRONG, "%s: %s has %u words, and should have %u: its length field (bits 7:0) is that less 2", j->who, PACKETS[p].name, n,
+        PACKETS[p].words);
+    memset(whole, 0, sizeof whole);
+    memcpy(whole, words, n * 4);
+    w = whole;
+  }
+  if (!walker && !draws) {
+    if (op == OP_WMHZ && (on(w, WMHZ_DepthBufferClearEnable) || on(w, WMHZ_StencilBufferClearEnable))) {
+      keep(x, w, n);
+      return pool_start(r->pool, x, clear_run, NULL);
+    }
+    if (op == OP_PSEL && (w[0] & 3) == 1 && FIELD(w[0], 9, 8) != 0)
+      say(c, WRONG, "%s: PIPELINE_SELECT chooses the media pipeline, which this engine doesn't have", j->who);
+    if (!keep(x, w, n)) say(c, UNKNOWN, "%s: %s isn't carried out here", j->who, PACKETS[p].name);
+    return DONE;
+  }
+  x->draws++;
+  r->request.n = least(n, COUNT(r->request.words));
+  memcpy(r->request.words, w, r->request.n * 4);
+  if (walker) return pool_start(r->pool, x, compute_run, &r->request);
+  if (j->engine != RCS0) {
+    say(c, WRONG, "%s: %s, which only the render engine carries out", j->who, PACKETS[p].name);
+    return DONE;
+  }
+  if (op == OP_EID) return pool_start(r->pool, x, compute_run, &r->request);
+  if (op != OP_PRIM && op != OP_EDR) {
+    say(c, UNKNOWN, "%s: %s: mesh shaders aren't there yet, and nothing is drawn", j->who, PACKETS[p].name);
+    return DONE;
+  }
+  if (!state_check(x, PACKETS[p].name)) return DONE;
+  return pool_start(r->pool, x, draw_run, &r->request);
+}

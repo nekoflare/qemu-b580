@@ -1,0 +1,508 @@
+// Primitives to pixels: clipped, set up, and gone through a tile of the screen
+// at a time, by several of the host's threads: each tile is one's alone, and
+// has the primitives in their order, so what's blended comes out right.
+#include "render_draw.h"
+#include <math.h>
+#include <stdlib.h>
+
+/** Places are in 1/256 of a pixel. */
+enum { SUB = 256 };
+static const u32 HEADER_LAYER = 1, HEADER_VIEWPORT = 2, HEADER_SIZE = 3, POSITION = 4, DISTANCES = 8;
+
+static const u32 *corner_words(const struct draw *d, u32 v) { return (const u32 *)(void *)(d->urb + d->urb_at + v * d->urb_entry); }
+
+/** The values pixels get between corners: for each component one at the first corner, and what two shares add to it. */
+static void attributes(struct draw *d, const u32 *const *v, u32 corners, u32 provoking, const struct prim *p, bool point, float (*to)[16]) {
+  const u32 *sbe = d->sbe;
+  const bool swizzles = on(sbe, SBE_AttributeSwizzleEnable);
+  const u32 flat = (u32)get(sbe, SBE_ConstantInterpolationEnable), sprites = point ? (u32)get(sbe, SBE_PointSpriteTextureCoordinateEnable) : 0;
+  const u32 number_at = (u32)get(sbe, SBE_PrimitiveIDOverrideAttributeSelect), number_of = FIELD(sbe[1], 19, 16);
+  for (u32 i = 0; i < d->attributes; i++) {
+    u32 slot = i, constant = 0, overridden = 0;
+    if (swizzles && i < 16) {
+      const u32 a = d->swizzle[1 + i / 2] >> i % 2 * 16 & 0xffff;
+      slot = (u32)get(&a, ATT_SourceAttribute);
+      const u32 how = (u32)get(&a, ATT_SwizzleSelect);
+      // (Two colors, one after the other, for the front and the back.)
+      if ((how & 1) && p->back) slot++;
+      overridden = FIELD(a, 15, 12);
+      constant = (u32)get(&a, ATT_ConstantSource);
+    }
+    if (i == number_at && number_of != 0) {
+      overridden = number_of;
+      constant = 3;
+    }
+    const u32 word = (d->first_slot + slot) * 4;
+    const bool there = (word + 4) * 4 <= d->urb_entry;
+    for (u32 k = 0; k < 4; k++) {
+      const u32 n = i * 4 + k;
+      float *three = &to[n / 5][n % 5 * 3];
+      three[1] = three[2] = 0;
+      if (overridden >> k & 1) {
+        three[0] = constant == 3 ? as_float(p->id) : constant == 2 || (constant == 1 && k == 3) ? 1 : 0;
+        continue;
+      }
+      if (sprites >> i & 1) {
+        const bool upwards = on(sbe, SBE_PointSpriteTextureCoordinateOrigin);
+        three[0] = k == 3 || (k == 1 && upwards) ? 1 : 0;
+        if (k == 0) three[1] = 1;
+        if (k == 1) three[2] = upwards ? -1 : 1;
+        continue;
+      }
+      if (!there) {
+        three[0] = 0;
+        continue;
+      }
+      if ((flat >> i & 1) || corners == 1) {
+        memcpy(&three[0], &v[provoking][word + k], 4);
+        continue;
+      }
+      const float a = as_float(v[0][word + k]), b = as_float(v[1][word + k]);
+      three[0] = a;
+      three[1] = b - a;
+      if (corners == 3) three[2] = as_float(v[2][word + k]) - a;
+    }
+  }
+}
+
+/** Makes edges of a polygon's corners, which go either way round. false: it has no inside. */
+static bool polygon(struct prim *p, const i64 (*at)[2], u32 n) {
+  i64 area = 0;
+  for (u32 i = 0; i < n; i++) {
+    const u32 k = (i + 1) % n;
+    area += (at[i][0] - at[0][0]) * (at[k][1] - at[0][1]) - (at[k][0] - at[0][0]) * (at[i][1] - at[0][1]);
+  }
+  if (area == 0) return false;
+  i64 low[2] = {at[0][0], at[0][1]}, high[2] = {at[0][0], at[0][1]};
+  p->edges = 0;
+  for (u32 i = 0; i < n; i++) {
+    const i64 *from = at[i], *to = at[(i + 1) % n];
+    for (int k = 0; k < 2; k++) {
+      if (from[k] < low[k]) low[k] = from[k];
+      if (from[k] > high[k]) high[k] = from[k];
+    }
+    i64 a = -(to[1] - from[1]), b = to[0] - from[0];
+    if (a == 0 && b == 0) continue;
+    if (area < 0) a = -a, b = -b;
+    // An edge's own points are inside if it's a left one, or a top one that's level: each belongs to one of two neighbours.
+    const bool takes = a > 0 || (a == 0 && b > 0);
+    p->edge[p->edges].a = a;
+    p->edge[p->edges].b = b;
+    p->edge[p->edges++].c = -(a * from[0] + b * from[1]) - (takes ? 0 : 1);
+  }
+  // (Pixels whose any place may be inside.)
+  p->x0 = (i32)(low[0] >> 8);
+  p->y0 = (i32)(low[1] >> 8);
+  p->x1 = (i32)(high[0] >> 8) + 1;
+  p->y1 = (i32)(high[1] >> 8) + 1;
+  return true;
+}
+/** What can be seen of it, by the viewport, the scissor and the drawing rectangle. false: nothing. */
+static bool cut(const struct draw *d, struct prim *p) {
+  const float *vp = d->viewports[p->viewport];
+  const i32 *s = d->scissors[p->viewport], *r = d->rectangle;
+  // (The viewport's ends are pixels that are in it: so the state has them.)
+  const float ends[4] = {vp[12], vp[14], vp[13], vp[15]};
+  i32 box[4];
+  for (int i = 0; i < 4; i++) box[i] = ends[i] > 32768 ? 32768 : ends[i] < -32768 ? -32768 : (i32)floorf(ends[i]) + (i >= 2);
+  if (!d->transforms) box[0] = box[1] = 0, box[2] = box[3] = 32768;
+  const i32 x0 = s[0] > r[0] ? s[0] : r[0], y0 = s[1] > r[1] ? s[1] : r[1], x1 = s[2] < r[2] ? s[2] : r[2], y1 = s[3] < r[3] ? s[3] : r[3];
+  if (box[0] < x0) box[0] = x0;
+  if (box[1] < y0) box[1] = y0;
+  if (box[2] > x1) box[2] = x1;
+  if (box[3] > y1) box[3] = y1;
+  if (p->x0 < box[0]) p->x0 = box[0];
+  if (p->y0 < box[1]) p->y0 = box[1];
+  if (p->x1 > box[2]) p->x1 = box[2];
+  if (p->y1 > box[3]) p->y1 = box[3];
+  return p->x0 < p->x1 && p->y0 < p->y1;
+}
+
+/** A corner in space, once it's transformed but not divided: x, y and w in pixels. */
+struct place {
+  double x, y, z, w;
+};
+/** Each corner's share over the screen (b / w), by three corners' places: Olano and Greer's way, which needs no clipping. */
+static bool shares(struct prim *p, const struct place *v) {
+  const double det = v[0].x * (v[1].y * v[2].w - v[2].y * v[1].w) - v[0].y * (v[1].x * v[2].w - v[2].x * v[1].w) +
+                     v[0].w * (v[1].x * v[2].y - v[2].x * v[1].y);
+  if (det == 0 || det != det) return false;
+  for (u32 i = 0; i < 3; i++) {
+    const struct place *a = &v[(i + 1) % 3], *b = &v[(i + 2) % 3];
+    p->share[i].a = (a->y * b->w - a->w * b->y) / det;
+    p->share[i].b = (a->w * b->x - a->x * b->w) / det;
+    p->share[i].c = (a->x * b->y - a->y * b->x) / det;
+    p->w[i] = v[i].w;
+  }
+  p->z.a = p->z.b = p->z.c = 0;
+  for (u32 i = 0; i < 3; i++) {
+    p->z.a += p->share[i].a * v[i].z;
+    p->z.b += p->share[i].b * v[i].z;
+    p->z.c += p->share[i].c * v[i].z;
+  }
+  return true;
+}
+static i64 fixed(double x) { return (i64)llrint((x > 1e7 ? 1e7 : x < -1e7 ? -1e7 : x) * SUB); }
+
+/** What depth is moved by (Direct3D's depth bias, by 3DSTATE_RASTER). */
+static void depth_offset(const struct draw *d, struct prim *p, bool enabled, const struct place *v, u32 corners) {
+  if (!enabled) return;
+  const float constant = real(d->raster, RAS_GlobalDepthOffsetConstant), scale = real(d->raster, RAS_GlobalDepthOffsetScale),
+              clamp = real(d->raster, RAS_GlobalDepthOffsetClamp);
+  const double slope = fmax(fabs(p->z.a), fabs(p->z.b));
+  double unit = 0x1p-24;
+  if (d->depth.there && d->depth.s.format->number == 266) unit = 0x1p-16;
+  else if (!d->depth.there || d->depth.s.format->number == 216) {
+    // Floats' smallest step where the depth is largest.
+    double most_z = 0;
+    for (u32 i = 0; i < corners; i++) most_z = fmax(most_z, fabs(v[i].z / v[i].w));
+    int e;
+    frexp(most_z, &e);
+    unit = ldexp(1, e - 24);
+  }
+  double by = constant * unit + scale * slope;
+  if (clamp > 0 && by > clamp) by = clamp;
+  if (clamp < 0 && by < clamp) by = clamp;
+  p->z.c += by;
+}
+
+static void line(struct draw *d, struct prim *p, const struct place *v) {
+  double x0 = v[0].x / v[0].w, y0 = v[0].y / v[0].w, x1 = v[1].x / v[1].w, y1 = v[1].y / v[1].w;
+  double width = real(d->sf, SF_LineWidth);
+  if (width < 1) width = 1;
+  const double dx = x1 - x0, dy = y1 - y0, length = hypot(dx, dy);
+  if (length == 0) return;
+  // With several samples a line is a rectangle; else it's as wide as that along the axis it's nearer to being across.
+  double sx, sy;
+  if (d->several) sx = -dy / length * width / 2, sy = dx / length * width / 2;
+  else if (fabs(dx) >= fabs(dy)) sx = 0, sy = rint(width) / 2;
+  else sx = rint(width) / 2, sy = 0;
+  const i64 at[4][2] = {{fixed(x0 + sx), fixed(y0 + sy)}, {fixed(x1 + sx), fixed(y1 + sy)}, {fixed(x1 - sx), fixed(y1 - sy)},
+                        {fixed(x0 - sx), fixed(y0 - sy)}};
+  if (!polygon(p, at, 4)) return;
+  // How far along it a place is.
+  const struct plane t = {dx / (length * length), dy / (length * length), -(x0 * dx + y0 * dy) / (length * length)};
+  p->share[1] = (struct plane){t.a / v[1].w, t.b / v[1].w, t.c / v[1].w};
+  p->share[0] = (struct plane){-t.a / v[0].w, -t.b / v[0].w, (1 - t.c) / v[0].w};
+  p->share[2] = (struct plane){0, 0, 0};
+  p->w[0] = v[0].w;
+  p->w[1] = v[1].w;
+  p->w[2] = 1;
+  const double z0 = v[0].z / v[0].w, z1 = v[1].z / v[1].w;
+  p->z = (struct plane){t.a * (z1 - z0), t.b * (z1 - z0), t.c * (z1 - z0) + z0};
+  d->batch.ready++;
+}
+static void point(struct draw *d, struct prim *p, const struct place *v, const u32 *words) {
+  double size = on(d->sf, SF_PointWidthSource) ? real(d->sf, SF_PointWidth) : as_float(words[HEADER_SIZE]);
+  if (!on(d->sf, SF_PointWidthSource)) {
+    const double low = real(d->clip, CLIP_MinimumPointWidth), high = real(d->clip, CLIP_MaximumPointWidth);
+    if (!(size >= low)) size = low;
+    if (size > high) size = high;
+  }
+  if (!(size > 0)) return;
+  const double x = v[0].x / v[0].w, y = v[0].y / v[0].w, h = size / 2, w = v[0].w;
+  const i64 at[4][2] = {{fixed(x - h), fixed(y - h)}, {fixed(x + h), fixed(y - h)}, {fixed(x + h), fixed(y + h)}, {fixed(x - h), fixed(y + h)}};
+  if (!polygon(p, at, 4)) return;
+  // (The second and third corner's shares are how far across and down it a place is.)
+  p->share[1] = (struct plane){1 / size / w, 0, (h - x) / size / w};
+  p->share[2] = (struct plane){0, 1 / size / w, (h - y) / size / w};
+  p->share[0] = (struct plane){-p->share[1].a, -p->share[2].b, 1 / w - p->share[1].c - p->share[2].c};
+  p->w[0] = p->w[1] = p->w[2] = w;
+  p->z = (struct plane){0, 0, v[0].z / w};
+  d->batch.ready++;
+}
+
+void raster_set_up(struct draw *d, u32 which) {
+  const u32 corners = d->batch.one[which].corners, provoking = d->batch.one[which].provoking;
+  const bool rectangle = d->batch.one[which].rectangle;
+  const u32 *v[3] = {0};
+  float at[3][4];
+  for (u32 i = 0; i < corners; i++) {
+    v[i] = corner_words(d, d->batch.one[which].v[i]);
+    memcpy(at[i], &v[i][POSITION], 16);
+    // What isn't a number is nowhere.
+    for (int k = 0; k < 4; k++)
+      if (at[i][k] != at[i][k]) return;
+  }
+  struct prim *p = &d->batch.prims[d->batch.ready];
+  memset(p, 0, offsetof(struct prim, setup));
+  p->setup = d->batch.setup[d->batch.ready];
+  p->id = d->batch.one[which].id;
+  p->layer = on(d->clip, CLIP_ForceZeroRTAIndexEnable) ? 0 : v[provoking][HEADER_LAYER] & 0x7ff;
+  p->viewport = v[provoking][HEADER_VIEWPORT];
+  if (p->viewport > get(d->clip, CLIP_MaximumVPIndex)) p->viewport = 0;
+  const float *vp = d->viewports[p->viewport];
+  p->z_low = d->depths[p->viewport][0];
+  p->z_high = d->depths[p->viewport][1];
+  d->clipped_in++;
+
+  // Clipping: by how far inside of each plane each corner is.
+  const bool clips = on(d->clip, CLIP_ClipEnable) && !rectangle && get(d->clip, CLIP_ClipMode) != 4;
+  if (on(d->clip, CLIP_ClipEnable) && get(d->clip, CLIP_ClipMode) == 3) return;
+  float inside[16][3];
+  u32 planes = 0, needed = 0;
+  if (clips) {
+    const bool gl = !on(d->clip, CLIP_APIMode);
+    // (How far from the middle the rasterizer can count; what's drawn ends at the viewport's edges all the same.)
+    const bool guard = on(d->clip, CLIP_GuardbandClipTestEnable);
+    const float gx0 = guard ? vp[8] : -1, gx1 = guard ? vp[9] : 1, gy0 = guard ? vp[10] : -1, gy1 = guard ? vp[11] : 1;
+    for (u32 k = 0; k < 7; k++) {
+      if (k == 1 && !on(d->raster, RAS_ViewportZNearClipTestEnable)) continue;
+      if (k == 2 && !on(d->raster, RAS_ViewportZFarClipTestEnable)) continue;
+      if (k > 2 && (corners == 1 || (!guard && !on(d->clip, CLIP_ViewportXYClipTestEnable)))) continue;
+      for (u32 i = 0; i < corners; i++) {
+        const float x = at[i][0], y = at[i][1], z = at[i][2], w = at[i][3];
+        inside[planes][i] = k == 0   ? w - 1e-7f
+                            : k == 1 ? (gl ? z + w : z)
+                            : k == 2 ? w - z
+                            : k == 3 ? x - gx0 * w
+                            : k == 4 ? gx1 * w - x
+                            : k == 5 ? y - gy0 * w
+                                     : gy1 * w - y;
+      }
+      planes++;
+    }
+    for (u32 k = 0; k < 8; k++) {
+      if (!((d->clip_planes | d->cull_planes) >> k & 1)) continue;
+      u32 out = 0;
+      for (u32 i = 0; i < corners; i++) {
+        inside[planes][i] = as_float(v[i][DISTANCES + k]);
+        out += !(inside[planes][i] >= 0);
+      }
+      if ((d->cull_planes >> k & 1) && out == corners) return;
+      if (d->clip_planes >> k & 1) planes++;
+    }
+    for (u32 k = 0; k < planes; k++) {
+      u32 out = 0;
+      for (u32 i = 0; i < corners; i++) out += !(inside[k][i] >= 0);
+      if (out == corners) return;
+      if (out > 0) needed |= 1u << k;
+    }
+  }
+  if (corners == 1 && needed != 0) return;
+
+  // To the screen, but not divided by w yet.
+  struct place place[3];
+  for (u32 i = 0; i < corners; i++) {
+    const double w = d->divides ? at[i][3] : 1;
+    place[i].w = w;
+    place[i].x = d->transforms ? (double)at[i][0] * vp[0] + vp[3] * w : at[i][0];
+    place[i].y = d->transforms ? (double)at[i][1] * vp[1] + vp[4] * w : at[i][1];
+    place[i].z = d->transforms ? (double)at[i][2] * vp[2] + vp[5] * w : at[i][2];
+    if (w == 0 && !clips) return;
+  }
+  const u32 was = d->batch.ready;
+  if (corners == 1) point(d, p, place, v[0]);
+  else if (corners == 2) {
+    // (Its ends are moved in to where it's cut.)
+    double t0 = 0, t1 = 1;
+    for (u32 k = 0; k < planes; k++) {
+      if (!(needed >> k & 1)) continue;
+      const double a = inside[k][0], b = inside[k][1], t = a / (a - b);
+      if (a < 0) t0 = fmax(t0, t);
+      else t1 = fmin(t1, t);
+    }
+    if (t0 >= t1) return;
+    const struct place ends[2] = {place[0], place[1]};
+    for (int i = 0; i < 2; i++) {
+      const double t = i == 0 ? t0 : t1;
+      if (t == i) continue;
+      place[i] = (struct place){ends[0].x + (ends[1].x - ends[0].x) * t, ends[0].y + (ends[1].y - ends[0].y) * t,
+                                ends[0].z + (ends[1].z - ends[0].z) * t, ends[0].w + (ends[1].w - ends[0].w) * t};
+    }
+    line(d, p, place);
+    if (d->batch.ready > was && (t0 > 0 || t1 < 1)) {
+      // (Attributes are the whole one's: its shares, of these two's.)
+      const struct plane a = p->share[0], b = p->share[1];
+      p->share[0] = (struct plane){a.a * (1 - t0) + b.a * (1 - t1), a.b * (1 - t0) + b.b * (1 - t1), a.c * (1 - t0) + b.c * (1 - t1)};
+      p->share[1] = (struct plane){a.a * t0 + b.a * t1, a.b * t0 + b.b * t1, a.c * t0 + b.c * t1};
+      p->w[0] = ends[0].w;
+      p->w[1] = ends[1].w;
+    }
+  } else {
+    if (!shares(p, place)) return;
+    // Its corners, by the shares they have of the three it's of.
+    double shape[EDGES + 2][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, -1, 1}};
+    u32 n = rectangle ? 4 : 3;
+    for (u32 k = 0; k < planes && n > 0; k++) {
+      if (!(needed >> k & 1)) continue;
+      double next[EDGES + 2][3];
+      u32 m = 0;
+      for (u32 i = 0; i < n && m + 2 <= EDGES; i++) {
+        const double *a = shape[i], *b = shape[(i + 1) % n];
+        const double fa = a[0] * inside[k][0] + a[1] * inside[k][1] + a[2] * inside[k][2];
+        const double fb = b[0] * inside[k][0] + b[1] * inside[k][1] + b[2] * inside[k][2];
+        if (fa >= 0) memcpy(next[m++], a, sizeof next[0]);
+        if ((fa >= 0) != (fb >= 0)) {
+          // (From the inner one on, so that the triangle on the other side has the same.)
+          const double *in = fa >= 0 ? a : b, *out = fa >= 0 ? b : a;
+          const double fi = fa >= 0 ? fa : fb, fo = fa >= 0 ? fb : fa, t = fi / (fi - fo);
+          for (int c = 0; c < 3; c++) next[m][c] = in[c] + (out[c] - in[c]) * t;
+          m++;
+        }
+      }
+      n = m;
+      memcpy(shape, next, n * sizeof shape[0]);
+    }
+    if (n < 3) return;
+    i64 grid[EDGES + 2][2];
+    for (u32 i = 0; i < n; i++) {
+      double x = 0, y = 0, w = 0;
+      for (int c = 0; c < 3; c++) {
+        x += shape[i][c] * place[c].x;
+        y += shape[i][c] * place[c].y;
+        w += shape[i][c] * place[c].w;
+      }
+      grid[i][0] = fixed(x / w);
+      grid[i][1] = fixed(y / w);
+    }
+    // Which side is seen: by the way round its corners go on the screen, where y goes down.
+    double area = 0;
+    for (u32 i = 0; i < n; i++) {
+      const u32 k = (i + 1) % n;
+      area += (double)(grid[i][0] - grid[0][0]) * (double)(grid[k][1] - grid[0][1]) - (double)(grid[k][0] - grid[0][0]) * (double)(grid[i][1] - grid[0][1]);
+    }
+    if (area == 0) return;
+    const bool clockwise = (area > 0) != d->batch.one[which].odd;
+    p->back = !rectangle && clockwise == on(d->raster, RAS_FrontWinding);
+    const u32 cull = (u32)get(d->raster, RAS_CullMode);
+    if (!rectangle && (cull == 0 || (cull == 2 && !p->back) || (cull == 3 && p->back))) return;
+    const u32 fill = rectangle ? 0 : (u32)get(d->raster, p->back ? RAS_BackFaceFillMode : RAS_FrontFaceFillMode);
+    if (fill == 0) {
+      if (!polygon(p, (const i64(*)[2])grid, n)) return;
+      depth_offset(d, p, on(d->raster, RAS_GlobalDepthOffsetEnableSolid), place, 3);
+      d->batch.ready++;
+    } else {
+      // Its outline or its corners only, each as a thin rectangle of the same plane.
+      depth_offset(d, p, on(d->raster, fill == 1 ? RAS_GlobalDepthOffsetEnableWireframe : RAS_GlobalDepthOffsetEnablePoint), place, 3);
+      const struct prim whole_one = *p;
+      attributes(d, v, corners, provoking, p, false, p->setup);
+      for (u32 i = 0; i < n && d->batch.ready < PRIMS; i++) {
+        struct prim *q = &d->batch.prims[d->batch.ready];
+        *q = whole_one;
+        q->setup = d->batch.setup[d->batch.ready];
+        if (q->setup != p->setup) memcpy(q->setup, p->setup, sizeof d->batch.setup[0]);
+        const i64 *a = grid[i], *b = grid[fill == 1 ? (i + 1) % n : i];
+        const bool flat = llabs(b[0] - a[0]) >= llabs(b[1] - a[1]);
+        const i64 h = SUB / 2, hx = fill == 2 || !flat ? h : 0, hy = fill == 2 || flat ? h : 0;
+        const i64 four[4][2] = {{a[0] - hx, a[1] - hy}, {b[0] + (fill == 2 ? hx : -hx), b[1] - hy}, {b[0] + hx, b[1] + hy}, {a[0] + (fill == 2 ? -hx : hx), a[1] + hy}};
+        if (polygon(q, four, 4) && cut(d, q)) d->batch.ready++;
+      }
+      d->clipped_out++;
+      return;
+    }
+  }
+  if (d->batch.ready == was) return;
+  if (!cut(d, p)) {
+    d->batch.ready--;
+    return;
+  }
+  d->clipped_out++;
+  attributes(d, v, corners, provoking, p, corners == 1, p->setup);
+}
+
+// ---------------------------------------------------------------- tiles
+
+/** What a tile has of a primitive: whole squares of four pixels, some at a time. */
+static void tile_of(struct worker *w, struct draw *d, const struct prim *p, i32 tx, i32 ty) {
+  const i32 x0 = p->x0 > tx ? p->x0 : tx, y0 = p->y0 > ty ? p->y0 : ty, x1 = p->x1 < tx + TILE ? p->x1 : tx + TILE,
+            y1 = p->y1 < ty + TILE ? p->y1 : ty + TILE;
+  if (x0 >= x1 || y0 >= y1) return;
+  // Edges the tile is wholly inside of needn't be looked at; if it's outside of one, there's nothing.
+  struct {
+    i64 a, b, c;
+  } edge[EDGES];
+  u32 edges = 0;
+  const i64 left = (i64)x0 * SUB, right = (i64)x1 * SUB, top = (i64)y0 * SUB, bottom = (i64)y1 * SUB;
+  for (u32 i = 0; i < p->edges; i++) {
+    const i64 a = p->edge[i].a, b = p->edge[i].b, c = p->edge[i].c;
+    const i64 highest = a * (a > 0 ? right : left) + b * (b > 0 ? bottom : top) + c, lowest = a * (a > 0 ? left : right) + b * (b > 0 ? top : bottom) + c;
+    if (highest < 0) return;
+    if (lowest >= 0) continue;
+    edge[edges].a = a;
+    edge[edges].b = b;
+    edge[edges++].c = c;
+  }
+  const u32 samples = d->several ? d->samples : 1, all = (1u << d->samples) - 1;
+  struct square squares[32];
+  u32 n = 0;
+  for (i32 y = y0 & ~1; y < y1; y += 2)
+    for (i32 x = x0 & ~1; x < x1; x += 2) {
+      struct square q = {.x = x, .y = y};
+      u32 any = 0;
+      for (int k = 0; k < 4; k++) {
+        const i32 px = x + (k & 1), py = y + (k >> 1);
+        if (px < x0 || px >= x1 || py < y0 || py >= y1) continue;
+        u32 cover = 0;
+        if (edges == 0) cover = all;
+        else {
+          for (u32 s = 0; s < samples; s++) {
+            const i64 sx = (i64)px * SUB + d->spots[s][0] * (SUB / 16), sy = (i64)py * SUB + d->spots[s][1] * (SUB / 16);
+            bool in = true;
+            for (u32 i = 0; i < edges && in; i++) in = edge[i].a * sx + edge[i].b * sy + edge[i].c >= 0;
+            cover |= (u32)in << s;
+          }
+          if (!d->several && cover) cover = all;
+        }
+        cover &= d->sample_mask;
+        q.cover[k] = (u16)cover;
+        any |= cover;
+      }
+      if (any == 0) continue;
+      if (d->per_sample) {
+        // (Each sample that some pixel has is a square of its own.)
+        for (u32 s = 0; s < d->samples; s++) {
+          if (!(any >> s & 1)) continue;
+          struct square one = {.x = x, .y = y, .sample = (u8)s};
+          for (int k = 0; k < 4; k++) one.cover[k] = q.cover[k] & (1u << s);
+          squares[n++] = one;
+          if (n == COUNT(squares)) {
+            pixel_shade(w, d, p, squares, n);
+            n = 0;
+          }
+        }
+        continue;
+      }
+      squares[n++] = q;
+      if (n == COUNT(squares)) {
+        pixel_shade(w, d, p, squares, n);
+        n = 0;
+        if (!pool_goes_on(w)) return;
+      }
+    }
+  if (n > 0) pixel_shade(w, d, p, squares, n);
+}
+static void tiles(struct worker *w, void *arg) {
+  struct draw *d = arg;
+  const u32 across = (u32)(d->tiles[2] - d->tiles[0]), all = across * (u32)(d->tiles[3] - d->tiles[1]);
+  for (u32 n; (n = atomic_fetch_add(&d->next, 1)) < all;) {
+    if (!pool_goes_on(w)) return;
+    const i32 x = (d->tiles[0] + (i32)(n % across)) * TILE, y = (d->tiles[1] + (i32)(n / across)) * TILE;
+    for (u32 i = 0; i < d->batch.ready; i++) {
+      const struct prim *p = &d->batch.prims[i];
+      if (p->x0 < x + TILE && p->x1 > x && p->y0 < y + TILE && p->y1 > y) tile_of(w, d, p, x, y);
+      if (w->reach.faulted) break;
+    }
+  }
+  pool_goes_on(w);
+}
+void raster_draw(struct worker *w, struct draw *d) {
+  i32 box[4] = {INT32_MAX, INT32_MAX, INT32_MIN, INT32_MIN};
+  i64 area = 0;
+  for (u32 i = 0; i < d->batch.ready; i++) {
+    const struct prim *p = &d->batch.prims[i];
+    if (p->x0 < box[0]) box[0] = p->x0;
+    if (p->y0 < box[1]) box[1] = p->y0;
+    if (p->x1 > box[2]) box[2] = p->x1;
+    if (p->y1 > box[3]) box[3] = p->y1;
+    area += (i64)(p->x1 - p->x0) * (p->y1 - p->y0);
+  }
+  d->tiles[0] = box[0] >> 5;
+  d->tiles[1] = box[1] >> 5;
+  d->tiles[2] = (box[2] + TILE - 1) >> 5;
+  d->tiles[3] = (box[3] + TILE - 1) >> 5;
+  atomic_store(&d->next, 0);
+  // (For a few pixels it isn't worth it to wake the others.)
+  if (d->alone || area <= 256) tiles(w, d);
+  else pool_all(w, tiles, d);
+}
