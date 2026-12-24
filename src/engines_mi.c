@@ -5,7 +5,7 @@
 #include <string.h>
 
 /** Interrupts' reasons, xe_irq_regs.h. */
-enum { USER_INTERRUPT = BIT(0), FLUSHED = BIT(4) };
+enum { USER_INTERRUPT = BIT(0), FLUSHED = BIT(4), WAITS_FOR_SEMAPHORE = BIT(11) };
 /** Offsets of an engine's registers. */
 enum {
   NOPID = 0x94,
@@ -343,6 +343,8 @@ static enum result semaphore(struct card *c, struct engine_state *e, const u32 *
   e->wait_is = is;
   e->wait_for = w[1];
   e->point = true;
+  // At its first look only. (GT_WAIT_SEMAPHORE_INTERRUPT. GuC's own code has another context run then, if the driver opted in: KLV 4003.)
+  if (e->pause_ns == 0) irq_raise(c, (enum source)e->id, WAITS_FOR_SEMAPHORE);
   return engine_wait(c, e);
 }
 

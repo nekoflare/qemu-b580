@@ -778,7 +778,9 @@ static void step(const char *w) {
     const u32 loop = take(PAGE); u32 *m = at32(loop);
     if (b) m[0] = 0x02800000, m[1] = 0x18800001, m[2] = loop, m[3] = 0; else m[0] = 0x18800001, m[1] = loop, m[2] = 0;
     if (b) PUSH(&many[a], 0x18800001, loop, 0); else PUSH(&many[a], 0x04000000, 0x18800001, loop, 0);
-  } else if (sscanf(w, "junk:%u", &a) == 1) PUSH(&many[a], 0x7fffffff, 0);
+  } else if (sscanf(w, "sem:%u", &a) == 1) PUSH(&many[a], 0x0e409003, 1, out_at + 0x800 + a * 4, 0, 0); // it waits for sig:, polling
+  else if (sscanf(w, "sig:%u", &a) == 1) at32(out_at)[0x200 + a] = 1;
+  else if (sscanf(w, "junk:%u", &a) == 1) PUSH(&many[a], 0x7fffffff, 0);
   else if (sscanf(w, "store:%u:%x", &a, &b) == 2) PUSH(&many[a], 0x10400002, out_at + a * 4, 0, b);
   else if (sscanf(w, "on:%u", &a) == 1) TELL(2, 0x1001, a, 1);
   else if (sscanf(w, "off:%u", &a) == 1) TELL(2, 0x1001, a, 0);

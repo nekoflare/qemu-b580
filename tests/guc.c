@@ -618,6 +618,33 @@ static void errors(void) {
   was_said("");
 }
 
+/**
+ * One that waits for a semaphore, on an engine another wants: with the driver's opt-in (4003) that one doesn't wait until its time slice is over
+ * (half a second here). The first has its turns again afterwards, and goes on once the semaphore is as it wants it.
+ */
+static void waits(void) {
+  const u32 key = take(PAGE), out = take(PAGE), semaphore = out + 0x800;
+  u32 w[4];
+  at32(key)[0] = 0x4003 << 16;
+  check((REQUEST(0x550e, key, 0, 1) >> 28) == 0xf, "4003 can't be opted in");
+  struct context x = engine_context(60, 0x22000), y = engine_context(61, 0x22000);
+  check(REQUEST(0x4502, 1, 60, 3, 1, 0, 0, 0, 0, 0, x.descriptor, 0) == 0xf0000000, "context 60 isn't registered");
+  check(REQUEST(0x4502, 1, 61, 3, 1, 0, 0, 0, 0, 0, y.descriptor, 0) == 0xf0000000, "context 61 isn't registered");
+  PUSH(&x, 0x0e409003, 1, semaphore, 0, 0);
+  PUSH(&x, 0x10400002, out, 0, 60);
+  PUSH(&y, 0x10400002, out + 4, 0, 61);
+  TELL(2, 0x1001, 60, 1);
+  check(hear(0x1002, 0, w, 3, 1000) && gets(BCS0, x.page, 60), "context 60 doesn't run");
+  const u64 began = now_ns(c);
+  TELL(2, 0x1001, 61, 1);
+  check(becomes(out + 4, 61) && now_ns(c) - began < 250 * MS, "context 61 runs only after %u ms", (u32)((now_ns(c) - began) / MS));
+  check(hear(0x1002, 0, w, 3, 1000) && w[1] == 61, "context 61 isn't switched on");
+  check(at32(out)[0] == 0, "context 60 didn't wait");
+  at32(semaphore)[0] = 1;
+  check(becomes(out, 60), "context 60 doesn't go on");
+  was_said("");
+}
+
 /** CLIENT_SOFT_RESET, by registers, as Linux gives up, and GuC goes on: an engine that hangs is reset, contexts are forgotten, and the rings. */
 static void soft_reset(void) {
   u32 w[4];
@@ -935,6 +962,7 @@ int main(int argc, char **argv) {
     page_faults();
     faults_mended();
     errors();
+    waits();
     time_slices();
     // (Not parallel(): it takes the context and reads its queue, but loads no copy engine's ports, whatever it waits for. Two video engines it
     // has run at once, under Linux: tests/linux/store.c.)
