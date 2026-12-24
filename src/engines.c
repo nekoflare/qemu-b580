@@ -303,7 +303,8 @@ static enum result one_command(struct card *c, struct engine_state *e) {
 
 // ------------------------------------------------------------- its context
 
-static void let_go(struct engine_state *e) {
+static void let_go(struct card *c, struct engine_state *e) {
+  if (c->recorder != NULL) record_leave(c, e);
   e->descriptor = 0;
   e->stuck = e->leaves = e->restoring = false;
   e->pause = GOES_ON;
@@ -320,7 +321,7 @@ static void put_away(struct card *c, struct engine_state *e) {
           e->depth > 0 ? ", in a batch" : "");
   // (engine_clock() is the context's no more.)
   e->clock = engine_clock(c, e);
-  let_go(e);
+  let_go(c, e);
   engine_show(c, e);
 }
 
@@ -356,7 +357,7 @@ bool engine_run_now(struct card *c, struct engine_state *e, u32 ggtt, u32 n) {
 }
 
 static bool put_on(struct card *c, struct engine_state *e, u64 descriptor) {
-  let_go(e);
+  let_go(c, e);
   e->descriptor = descriptor;
   e->lrca = (u32)descriptor & ~(PAGE - 1);
   e->arbitrates = true;
@@ -411,6 +412,7 @@ static bool turn(struct card *c, struct engine_state *e, u64 until) {
     if (e->depth == 0 && e->head == e->tail) return leaves_now(c, e, true), false;
     e->point = false;
     const enum result r = one_command(c, e);
+    if (c->recorder != NULL) record_look(c, e);
     if (r == FAULTED) return false;
     if (e->pause != GOES_ON) {
       // Until it's as it's wanted, or, for one that only goes round: a tenth of the time.
@@ -521,7 +523,7 @@ void engine_kill(struct card *c, enum engine id) {
                  e->lrca, e->idle_commands > 4096 ? ": it goes round without doing anything" : "");
   }
   render_stop(c, id);
-  let_go(e);
+  let_go(c, e);
   e->rests = 0;
   // Its own registers are as after a reset, but those GuC sets again.
   const u32 base = e->info->base;

@@ -169,6 +169,16 @@ static inline void own_set(struct card *c, const struct engine_state *e, u32 off
   poke(c, e->info->base + off, v);
 }
 
+/** Commands that set the context's registers as they are now, those a program's batch may set; how many words. */
+u32 engine_reg_commands(struct card *c, struct engine_state *e, u32 *to, u32 room);
+
+// ---------------------------------------------------------------- record.c
+
+/** With --record, after each command: a batch may have begun, or ended. */
+void record_look(struct card *c, struct engine_state *e);
+/** The context leaves the engine, in the middle of a batch perhaps. */
+void record_leave(struct card *c, struct engine_state *e);
+
 // ------------------------------------------------------------ engines_mi.c
 
 enum result mi_command(struct card *c, struct engine_state *e, const u32 *w, u32 n);

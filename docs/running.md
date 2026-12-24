@@ -27,6 +27,7 @@ card is another `b580`, with another socket.
 | `--watch-ggtt` | every write of the GGTT's table comes to the card, instead of to memory QEMU maps: only so does it notice an entry that's used before it's sure to be there, or more than 1100 in one go (Wa_22019338487). It takes 80 µs for each, so more than a minute for the whole table |
 | `--guc-log` | the messages to GuC and what it answers, as `--trace` has them, without the rest. With `--ucode` also what it writes to its log: when by its own clock, the event's number and two values, whose meaning is its own (Linux has it write more with `xe.guc_log_level=5`) |
 | `--ucode` | runs GuC's own code, the file the driver loads, translated to x86-64 (`src/xtensa.h`), instead of what's done here in its place. A beginning: it starts, and answers by registers and rings; contexts it's given aren't run yet |
+| `--record FOLDER` | as long as there's such a folder, every batch that draws or computes is written into it, a file each, with the memory it looked at and what came of it: make the folder right before what's to be recorded, and move it away after. See [below](#a-picture-thats-wrong-or-slow) |
 | `--verbose` | notes, too: what's unusual, but not wrong |
 | `--bar2 256M` | a computer without "resizable BAR": the CPU sees only the first 256 MiB of video memory |
 | `--vram 2G` | less memory, for a driver to run out of |
@@ -144,6 +145,27 @@ new way: two kinds of mistakes are only seen then.
 
 If the driver waits for something and nothing's said, look at the end of
 `--trace`: the last register it reads again and again is what it waits for.
+
+## A picture that's wrong, or slow
+
+Start the card with `--record FOLDER`, and when the machine is about to draw what's
+wrong, `mkdir FOLDER`; `mv` it away when it's drawn. Each file there is one batch of
+the render engine's or a compute engine's: its commands, what the context had been told
+before, every page it came to as it was then, and what it had written in the end. So it
+can be drawn again by itself, on any version of the card, without a machine or a driver:
+
+```sh
+make obj/tests/render_replay
+obj/tests/render_replay FOLDER/00012-rcs0.b580          # whether it comes to the same again
+obj/tests/render_replay FOLDER/00012-rcs0.b580 OUT      # memory it may write, as it is then
+RECORDINGS=FOLDER tests/speed.sh 00012                  # how long it takes
+```
+
+Recording is slow, and files have some 100 KiB to 100 MiB each. **They have what was in the
+memory a program draws with**: its pictures, and so whatever was on the screen. The form
+is described at the beginning of [tests/render_replay.c](../tests/render_replay.c).
+`tests/speed.sh` times all of `tests/render_replay/`, and compares with an earlier run
+(`-c`).
 
 ## IOMMU
 
