@@ -21,5 +21,6 @@ card() { echo "tail -n +1 -F 'tmp/$N-card.txt' 2>/dev/null | $1"; }
   pane "The card" "$(card "grep --line-buffered -aE '$SAID'")"
   pane "Every register" "$(card "grep --line-buffered -avE '$GUC|$SAID'")"
 } > "tmp/$N-session"
-kitty -o scrollback_lines=200000 -o confirm_os_window_close=0 --start-as maximized --title "B580: $N" --session "tmp/$N-session" &
+# (By its whole path: kitty looks in its own folder else.)
+kitty -o scrollback_lines=200000 -o confirm_os_window_close=0 --start-as maximized --title "B580: $N" --session "$PWD/tmp/$N-session" &
 CARD_OPTIONS="--window --trace $CARD_OPTIONS" exec tests/linux.sh "$@"
