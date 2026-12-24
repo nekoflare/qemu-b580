@@ -173,6 +173,8 @@ void ggtt_set(struct card *c, u32 page, u64 entry);
 /** By the GGTT; false, and said, if some page isn't there. Never more than 4 GiB. */
 bool ggtt_read(struct card *c, u32 at, void *to, u64 n, who_t who);
 bool ggtt_write(struct card *c, u32 at, const void *from, u64 n, who_t who);
+/** The same for whoever looks on, not the card: what's there now, whatever the TLB has, and that a page isn't there is no mistake. */
+bool ggtt_look(struct card *c, u32 at, void *to, u64 n);
 /** The page at `at` begins there (not `at` itself): NULL as above. Good until something is written to the GGTT, or forgotten by its TLB. */
 u8 *ggtt_page(struct card *c, u32 at, bool write, who_t who);
 /** The same for the display, which has no TLB of the GT's, and sees what's in memory itself: what's still in the L2 is said. */
@@ -232,6 +234,8 @@ struct options {
   enum { SHADERS_SOME, SHADERS_ALL, SHADERS_NONE } shaders;
   /** Every access is said, in words. */
   bool trace;
+  /** The messages to GuC and its own, and what it writes to its log, are said. */
+  bool guc_log;
   /** What's behind a message is said, too. */
   bool explain;
   /** Each write of an entry of the GGTT is looked at, instead of QEMU mapping the table. */
@@ -254,12 +258,14 @@ void msi_send(struct card *c);
 
 // ----------------------------------------------------------------- trace.c
 
-// What --trace writes; whoever calls looks at o.trace first.
+// What --trace writes; whoever calls looks at o.trace first (at o.guc_log for what's GuC's: --trace has that set, too).
 void trace_register(struct card *c, bool write, u32 at, u32 v);
 void trace_entry(struct card *c, bool write, u32 page, u64 entry);
 void trace_config(struct card *c, bool write, u32 at, const u8 *bytes, u32 n);
 /** A message to that GuC, or one of its own to the host: n words, the first one its header. */
 void trace_message(struct card *c, who_t guc, bool to_guc, const u32 *words, u32 n);
+/** What GuC's own code has written to its log: when, by its clock; what, a number of its own; two values. */
+void trace_guc_log(struct card *c, who_t guc, u64 when, u32 what, const u32 values[2]);
 /** Anything else that's worth a line: "bcs0 begins with context 3". */
 void trace(struct card *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 

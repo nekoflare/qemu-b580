@@ -48,6 +48,7 @@ static _Noreturn void usage(int e) {
           "  --shaders HOW       which threads of a shader are looked at closely: some (the first ones), all (slow), none\n"
           "  --trace             says every access to a register, the GGTT and configuration space, in words\n"
           "  --watch-ggtt        looks at each write of an entry of the GGTT (that enough is waited for, Wa_22019338487), 80 us each\n"
+          "  --guc-log           says what the driver tells GuC and what it answers; with --ucode, what it writes to its log\n"
           "  --ucode             runs GuC's own code (a beginning: it starts and answers by registers, and schedules nothing)\n"
           "  --verbose           says more\n");
   exit(e);
@@ -73,6 +74,7 @@ int main(int n, char **args) {
       {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
       {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
       {"shaders", required_argument, NULL, 's'}, {"ucode", no_argument, NULL, 'u'},
+      {"guc-log", no_argument, NULL, 'l'},
       {NULL, 0, NULL, 0},
   };
   for (int o; (o = getopt_long(n, args, "vh", options, NULL)) != -1;) switch (o) {
@@ -81,7 +83,8 @@ int main(int n, char **args) {
     case 'i': c->o.input = optarg; break;
     case 'p': c->o.picture = optarg; break;
     case 'v': c->o.verbose = true; break;
-    case 't': c->o.trace = c->o.watch_ggtt = true; break;
+    case 't': c->o.trace = c->o.guc_log = c->o.watch_ggtt = true; break;
+    case 'l': c->o.guc_log = true; break;
     case 'g': c->o.watch_ggtt = true; break;
     case 'o':
       if (strcmp(optarg, "hdmi") == 0) c->o.monitor = MONITOR_HDMI;

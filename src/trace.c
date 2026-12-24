@@ -10,7 +10,7 @@
 enum { LINE = 700 };
 
 void trace(struct card *c, const char *fmt, ...) {
-  if (!c->o.trace) return;
+  if (!c->o.trace && !c->o.guc_log) return;
   static char last[LINE];
   static u64 again;
   char line[LINE];
@@ -299,4 +299,13 @@ void trace_message(struct card *c, who_t guc, bool to_guc, const u32 *words, u32
     trace(c, "%s refuses: error %x, hint %x%s", who, words[0] & 0xffff, FIELD(words[0], 27, 16), all);
   else
     trace(c, "%s %s: %x%s", who, kinds[kind], words[0] & 0x0fffffff, all);
+}
+
+void trace_guc_log(struct card *c, who_t guc, u64 when, u32 what, const u32 values[2]) {
+  // (A value it has none for is deadbeee.)
+  char all[2][12];
+  for (int i = 0; i < 2; i++)
+    if (values[i] == 0xdeadbeee) strcpy(all[i], "-");
+    else snprintf(all[i], sizeof all[i], "%x", values[i]);
+  trace(c, "%s's log, at %llu: event %x: %s %s", guc, (unsigned long long)when, what, all[0], all[1]);
 }

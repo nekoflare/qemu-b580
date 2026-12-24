@@ -222,6 +222,17 @@ static bool ggtt_copy(struct card *c, u32 at, u8 *bytes, u64 n, bool write, who_
   return true;
 }
 bool ggtt_read(struct card *c, u32 at, void *to, u64 n, who_t who) { return ggtt_copy(c, at, to, n, false, who); }
+bool ggtt_look(struct card *c, u32 at, void *to, u64 n) {
+  for (u64 done = 0, part; done < n; done += part) {
+    const u32 a = at + (u32)done, skip = a % PAGE;
+    const u64 e = ggtt_peek(c, a / PAGE);
+    const u8 *p = e & 1 ? ggtt_lead(c, a, e, false, "whoever looks on") : NULL;
+    if (p == NULL) return false;
+    part = n - done < PAGE - skip ? n - done : PAGE - skip;
+    memcpy((u8 *)to + done, p + skip, part);
+  }
+  return true;
+}
 bool ggtt_write(struct card *c, u32 at, const void *from, u64 n, who_t who) {
   return ggtt_copy(c, at, (u8 *)from, n, true, who);
 }

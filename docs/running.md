@@ -25,6 +25,7 @@ card is another `b580`, with another socket.
 | `--shaders HOW` | which of a shader's threads are looked at closely, for registers that nobody wrote and waits (SWSB) that lack: `some` (the first ones, and a few of the others), `all` (slow) or `none` |
 | `--trace` | every access to a register, the GGTT and configuration space, in words, and the messages to GuC |
 | `--watch-ggtt` | every write of the GGTT's table comes to the card, instead of to memory QEMU maps: only so does it notice an entry that's used before it's sure to be there, or more than 1100 in one go (Wa_22019338487). It takes 80 µs for each, so more than a minute for the whole table |
+| `--guc-log` | the messages to GuC and what it answers, as `--trace` has them, without the rest. With `--ucode` also what it writes to its log: when by its own clock, the event's number and two values, whose meaning is its own (Linux has it write more with `xe.guc_log_level=5`) |
 | `--ucode` | runs GuC's own code, the file the driver loads, translated to x86-64 (`src/xtensa.h`), instead of what's done here in its place. A beginning: it starts, and answers by registers and rings; contexts it's given aren't run yet |
 | `--verbose` | notes, too: what's unusual, but not wrong |
 | `--bar2 256M` | a computer without "resizable BAR": the CPU sees only the first 256 MiB of video memory |

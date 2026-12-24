@@ -629,6 +629,13 @@ static void narrow(void) {
 }
 /** The real firmware's code, run: what it says is Intel's doing, and as a real card has it. */
 static void own_code(void) {
+  // With a log, of which --guc-log tells. (It isn't asked for more: it says so by itself once half of it is full.)
+  struct load l = right();
+  l.params[3] = 3;
+  was_said("");
+  load(l);
+  answers(0xe0000030, 0x7777, 0, 0, 0);
+  check(was_said("GuC's log, at "), "--guc-log says nothing");
   const u32 s = load(right());
   check(s == 0x8002f034, "it starts with %08x: a real one has 8002f034", s);
   // The hardware's table, whose size it says first.
@@ -663,7 +670,7 @@ static void own_code(void) {
   // The one that's known, in a part of WOPCM that's large enough for the boot ROM, and not for this.
   narrow();
   // Another device's id, which its own code refuses.
-  struct load l = right();
+  l = right();
   l.params[5] = 0x56a00000;
   printf("  (told it's a 56a0, its own code has %08x)\n", load(l));
   check(load(right()) == 0x8002f034, "it doesn't start again");
@@ -674,7 +681,7 @@ int main(int argc, char **argv) {
   setvbuf(stderr, NULL, _IONBF, 0);
   c->o.verbose = true;
   const bool own = argc > 2 && strcmp(argv[2], "--ucode") == 0;
-  c->o.ucode = own;
+  c->o.ucode = c->o.guc_log = own;
   card_new(c);
   // Forcewake: all of it, for the registers GuC has once it runs.
   static const u32 domains[] = {0xa188, 0xa278, 0x38a188};

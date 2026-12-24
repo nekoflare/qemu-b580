@@ -37,6 +37,8 @@ struct ucode {
   /** What it wrote to registers the card doesn't know. */
   u32 *others;
   bool runs;
+  /** Its log's address (0: it has none), and how far that was read. */
+  u32 log, told;
 };
 
 /** As the card has it: its own registers and its GT's are at the GT's place. */
@@ -63,6 +65,9 @@ static void register_write(struct ucode *k, u32 at, u32 v) {
   }
   if (at == 0xc000) {
     // (Its upper half's bit 31 is what a real one has once the boot ROM is done.)
+    // That there's no table of the hardware isn't an error to tell the host: it gets one (ucode_rung), and Linux takes
+    // the word for a failure if it looks right then.
+    if ((v >> 8 & 0xff) == KERNEL_HWCONFIG_ERROR) v ^= (KERNEL_HWCONFIG_ERROR ^ KERNEL_HWCONFIG_DONE) << 8;
     const bool ran = u->running;
     uc_status(u, ROM_PROD_KEY, v >> 8 & 0xff, (v & 0xffff0000) | BIT(31));
     u->running = (v >> 8 & 0xff) == KERNEL_READY;
@@ -97,6 +102,30 @@ static bool store(void *arg, u32 at, u32 n, u32 v) {
   return ggtt_write(k->u->c, at, &v, n, uc_name(k->u));
 }
 
+/**
+ * --guc-log: what it has written to its log since the last time. Its first page has the events' state (guc_log.c): at 3
+ * how far it has written, at 6 where the end is that it goes on from the start at. An event is five words.
+ */
+static void log_told(struct ucode *k) {
+  enum { WRITTEN = 3, SIZE = 4, WRAP = 6, EVENT_BYTES = 20 };
+  struct uc *u = k->u;
+  u32 state[9], w[EVENT_BYTES / 4];
+  if (k->log == 0 || !ggtt_look(u->c, k->log, state, sizeof state)) return;
+  // (All of it is in the guest's memory, who may have written anything there.)
+  const u32 written = state[WRITTEN], wrap = state[WRAP];
+  if (wrap == 0 || wrap > state[SIZE] || state[SIZE] > 16 * MIB || wrap % EVENT_BYTES != 0 || written % EVENT_BYTES != 0 || written > wrap) return;
+  if (k->told > wrap) k->told = 0;
+  while (k->told != written) {
+    if (k->told == wrap) {
+      k->told = 0;
+      continue;
+    }
+    if (!ggtt_look(u->c, k->log + PAGE + k->told, w, sizeof w)) return;
+    trace_guc_log(u->c, uc_name(u), w[0] | (u64)w[1] << 32, w[2], &w[3]);
+    k->told += EVENT_BYTES;
+  }
+}
+
 /** A slice of both. */
 static bool turn(struct card *c) {
   bool more = false;
@@ -104,6 +133,7 @@ static bool turn(struct card *c) {
     struct ucode *k = uc_of(c, gt)->ucode;
     if (k == NULL || !k->runs) continue;
     const u64 did = xt_run(k->x, SLICE);
+    if (c->o.guc_log) log_told(k);
     if (k->x->stopped != NULL) {
       say(c, UNKNOWN, "%s's own code stops: %s", uc_name(k->u), k->x->stopped);
       k->runs = false;
@@ -149,6 +179,8 @@ void ucode_start(struct uc *u) {
   xt_reset(k->x, ENTRY);
   k->x->done = 0;
   k->others[WHY / 4] = 1;
+  const u32 log = uc_get(u, 0xc184); // GUC_CTL_LOG_PARAMS
+  k->log = log & 1 ? log & 0xfffff000 : 0, k->told = 0;
   k->others[0xc008 / 4] = u->header[31] >> 16;
   u32 id, revision;
   config_read(u->c, 0, &id, 4);
