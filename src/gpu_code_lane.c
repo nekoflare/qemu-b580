@@ -728,6 +728,11 @@ void gl_leave(struct gc *g, const u8 *live) {
   i32 place[GRFS];
   i32 k = 0;
   for (u32 r = 0; r < GRFS; r++) place[r] = g->kept[r / 64] >> (r % 64) & 1 ? k++ * 64 : -1;
+  for (u32 at = 0; at < g->a->grfs * 64; at++)
+    if (live[at] != 0 && place[at / 64] < 0) {
+      gc_fail(g, "r%u would have to come back, and there's no room for it", at / 64);
+      return;
+    }
   // Words that all have, lane 0 writes: four at a time.
   bool some = false;
   for (u32 w = 0; w < g->a->grfs * 16; w += 4)
@@ -742,15 +747,23 @@ void gl_leave(struct gc *g, const u8 *live) {
   if (some) {
     merge = spv_if(s, l->first);
     for (u32 w = 0; w < g->a->grfs * 16; w += 4) {
-      bool any = false;
-      for (u32 q = 0; q < 4; q++) any |= !done[w + q] && l->now[w + q].kind != PARTED;
+      // Those next to it may be anything only if nobody wants them: else they're there already, or lanes write them.
+      bool any = false, stays = false;
+      for (u32 q = 0; q < 4; q++) {
+        const u32 at = (w + q) * 4;
+        const bool mine = !done[w + q] && l->now[w + q].kind != PARTED;
+        any |= mine;
+        stays |= !mine && (live[at] | live[at + 1] | live[at + 2] | live[at + 3]) != 0;
+      }
       if (!any) continue;
-      for (u32 q = 0; q < 4; q++) values[q] = !done[w + q] && l->now[w + q].kind != PARTED ? gl_word(g, w + q) : N(0);
-      const u32 four = MAKE(s, OpCompositeConstruct, T(V4_), values[0], values[1], values[2], values[3]);
-      // (If one of them is lanes', they write it after this.)
-      spv_poke(s, T(V4_), MAKE(s, OpIAdd, T(U64_), to, spv_u64(s, (u64)(place[w / 16] + (i32)(w % 16) * 4))), four, 16);
-      for (u32 q = 0; q < 4; q++)
+      const u32 there = MAKE(s, OpIAdd, T(U64_), to, spv_u64(s, (u64)(place[w / 16] + (i32)(w % 16) * 4)));
+      for (u32 q = 0; q < 4; q++) {
+        const bool mine = !done[w + q] && l->now[w + q].kind != PARTED;
+        values[q] = mine ? gl_word(g, w + q) : N(0);
+        if (mine && stays) spv_poke(s, T(U32_), q == 0 ? there : MAKE(s, OpIAdd, T(U64_), there, spv_u64(s, q * 4)), values[q], 4);
         if (l->now[w + q].kind != PARTED) done[w + q] = true;
+      }
+      if (!stays) spv_poke(s, T(V4_), there, MAKE(s, OpCompositeConstruct, T(V4_), values[0], values[1], values[2], values[3]), 16);
     }
     spv_fi(s, merge);
   }

@@ -145,8 +145,8 @@ static u32 by_lanes;
 struct shader {
   u32 code[4096], n;
   u32 grfs, lanes, cr0, slm;
-  /** It has to do with memory. */
-  bool memory;
+  /** It has to do with memory; it has messages to the sampler, and goes on behind them. */
+  bool memory, links;
   /** How many instructions it's long, for what's said. */
   u32 steps;
   struct inst list[1024];
@@ -154,7 +154,7 @@ struct shader {
 static struct thread before[THREADS], cpu[THREADS];
 static struct gpu_made made;
 /** A thread's register, of those that came back; NULL: it didn't. */
-static const u8 *came_back(u32 thread, u32 grf) {
+static u8 *came_back(u32 thread, u32 grf) {
   u32 each = 0, at = 0;
   for (u32 r = 0; r < GRFS; r++) {
     const bool kept = made.kept[r / 64] >> (r % 64) & 1;
@@ -162,7 +162,7 @@ static const u8 *came_back(u32 thread, u32 grf) {
     each += kept;
   }
   if (!(made.kept[grf / 64] >> (grf % 64) & 1)) return NULL;
-  return (const u8 *)back.map + REGISTERS_AT + (thread * each + at) * 64;
+  return (u8 *)back.map + REGISTERS_AT + (thread * each + at) * 64;
 }
 
 /** Memory as gpu.h has the device find it. */
@@ -186,11 +186,14 @@ static double seconds(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
-/** Has a shader's threads run there. false: it can't be (which made.why says), or was told. */
-static bool run_there(const struct shader *x, const char *name, bool all) {
+/** Has a shader's threads run there; those that stopped before begin_at, if that isn't 0. false: it can't be (which made.why says), or was told. */
+static bool run_there(const struct shader *x, const char *name, bool all, u32 begin_at) {
   const struct gpu_ask ask = {.code = (const u8 *)x->code, .bytes = x->n * 4, .grfs = x->grfs, .lanes = x->lanes, .cr0 = x->cr0, .slm = x->slm, .group = x->slm != 0,
-                              .given = {{GPU_THREAD, 0, 128}}, .can = gpu_device_can(device)};
+                              .given = {{GPU_THREAD, 0, 128}}, .from = begin_at, .can = gpu_device_can(device)};
+  u64 kept[4];
+  memcpy(kept, made.kept, sizeof kept);
   if (!gc_make(&ask, &made, (all ? GC_KEEP_ALL : 0) | form)) return false;
+  check(begin_at == 0 || memcmp(kept, made.kept, sizeof kept) == 0, "%s: from byte %x on other registers come back than from the start", name, begin_at);
   words_made += made.count;
   by_lanes += made.of_thread != 1;
   if (write_to != NULL || validate) {
@@ -213,12 +216,12 @@ static bool run_there(const struct shader *x, const char *name, bool all) {
   check(p != NULL, "%s: the device doesn't take the module", name);
   if (p == NULL) return false;
   struct gpu_start *const starts = (void *)((u8 *)near.map + STARTS);
-  for (u32 t = 0; t < THREADS; t++) {
+  for (u32 t = 0; t < THREADS && begin_at == 0; t++) {
     starts[t] = (struct gpu_start){.lanes = before[t].lanes, .number = t};
     memcpy((u8 *)near.map + GIVEN + t * 128 * 64, before[t].grf, 128 * 64);
   }
-  memset(back.map, 0, REGISTERS_AT);
-  if (x->memory) make_table();
+  if (begin_at == 0) memset(back.map, 0, REGISTERS_AT);
+  if (x->memory && begin_at == 0) make_table();
   const struct gpu_push push = {.table = near.at + TABLE, .regions = 7, .surfaces = GUEST + STATES, .bindless = GUEST + STATES + 0x400,
                                 .binding_table = GUEST + STATES + 0x800, .general = GUEST, .instructions = CODE, .threads = THREADS, .budget = 1000, .starts = near.at + STARTS, .given = {near.at + GIVEN}, .hows = back.at + HOWS,
                                 .lefts = back.at + LEFTS, .registers = back.at + REGISTERS_AT, .slm = back.at + SLM};
@@ -456,7 +459,7 @@ static void instructions(struct card *c, u32 many, bool functions) {
       char text[200];
       for (u32 k = 0; k < length; k++) eu_text(&x.list[12 + k], text, sizeof text), fprintf(stderr, "%s\n", text);
     }
-    if (!run_there(&x, name, true)) {
+    if (!run_there(&x, name, true, 0)) {
       check(false, "%s can't be: %s", name, made.why);
       continue;
     }
@@ -618,10 +621,12 @@ static void compute(struct writer *w) {
 static u32 most_steps = 60;
 static void statements(struct writer *w, u32 many);
 static void message(struct writer *w);
+static void sample(struct writer *w);
 static void statement(struct writer *w) {
   const u32 how = any(w->depth < 4 ? 14 : 8), inner = w->inner, loop_end = w->loop_end;
   if (w->x->steps > most_steps) return;
-  if (w->x->memory && any(3) == 0) message(w);
+  if (w->x->links && any(6) == 0) sample(w);
+  else if (w->x->memory && any(3) == 0) message(w);
   else if (how < 5) compute(w);
   else if (how < 7 && w->loop_end != ONES) {
     const u32 f = some_flag(w);
@@ -724,7 +729,9 @@ static bool gets(struct card *c, struct thread *t, const struct message *m) {
   s->times++;
   for (u32 k = 0; k < 2; k++)
     for (u32 n = 0; n < m->from_grfs[k]; n++) memcpy(s->of + s->bytes, m->from[k] + 64 * n, 64), s->bytes += 64;
-  if (m->to != NULL) memset(m->to, 0, m->to_grfs * 64);
+  // (What comes of it are numbers of a few bits, for the lanes that asked.)
+  for (u32 n = 0; m->to != NULL && n < m->to_grfs * 16; n++)
+    if (s->lanes >> n % (t->grfs != 0 && m->to_grfs > 1 ? 32 : 16) & 1) ((u32 *)(void *)m->to)[n] = (*(const u32 *)(const void *)(m->from[0] + n * 4 % (m->from_grfs[0] * 64)) >> 1 & 7) + n % 3;
   return true;
 }
 static void send_it(struct shader *x, u32 from, u32 many, u32 more_from, u32 more, bool ends) {
@@ -782,21 +789,87 @@ static void same_memory(const char *name) {
 }
 /** The threads of a program: on the device, whose rest the CPU does; and all on the CPU. What they send has to be the same. */
 static void fill_memory(void);
+/** Which of the two memories it is from now on: the CPU keeps in mind where pages are. */
+static void on_side(u32 which) {
+  side = which;
+  eu_memory_forget();
+}
+/** Has the CPU go on with a thread from where it stopped there. */
+static void take_over(struct card *c, const struct shader *x, struct thread *p, u32 t) {
+  const struct gpu_left *const left = &((struct gpu_left *)(void *)((u8 *)back.map + LEFTS))[t];
+  *p = before[t];
+  eu_begin(p);
+  p->grfs = x->grfs;
+  p->cr0 = x->cr0;
+  p->number = t;
+  memset(p->grf, 0xee, sizeof p->grf);
+  p->job = &job;
+  p->instructions = p->instruction_base = CODE;
+  // (It begins, and does nothing yet.)
+  eu_run(c, p, 0);
+  p->ip = left->ip;
+  p->left = left->left;
+  p->cr0 = left->unused[0];
+  memcpy(p->arf + CONTROL, &p->cr0, 4);
+  memcpy(p->at, left->at, sizeof p->at);
+  memcpy(p->arf + FLAGS, left->flags, 16);
+  memcpy(p->arf + ADDRESS, left->address_register, 32);
+  for (u32 r = 0; r < GRFS; r++)
+    if (came_back(t, r) != NULL) memcpy(p->grf[r], came_back(t, r), 64);
+}
+/**
+ * Threads that stopped at a message to the sampler, but for the last: it's done for them here, and they go on there by a module that begins
+ * behind it, as the runtime has it; where most of them are first, and so on.
+ */
+static u32 links_n;
+static void links(struct card *c, const struct shader *x, const char *name) {
+  const u32 *const hows = (const u32 *)(const void *)((u8 *)back.map + HOWS);
+  struct gpu_left *const lefts = (struct gpu_left *)(void *)((u8 *)back.map + LEFTS);
+  for (u32 round = 0; round < 12; round++) {
+    u32 at[1024] = {0}, best = 0;
+    for (u32 t = 0; t < THREADS; t++) {
+      const u32 k = lefts[t].ip / 16;
+      if (hows[t] != GPU_STOPPED || lefts[t].why != GPU_BY_CODE || k + 2 >= x->steps || x->list[k].form != FORM_SEND || x->list[k].function != TO_SAMPLER) continue;
+      if (++at[k] > at[best]) best = k;
+    }
+    if (at[best] == 0) return;
+    for (u32 t = 0; t < THREADS; t++) {
+      if (hows[t] != GPU_STOPPED || lefts[t].ip != best * 16) continue;
+      struct thread *const p = &cpu[t];
+      take_over(c, x, p, t);
+      on_side(1);
+      p->sampler = gets;
+      eu_run(c, p, 1);
+      for (u32 r = 0; r < GRFS; r++)
+        if (came_back(t, r) != NULL) memcpy(came_back(t, r), p->grf[r], 64);
+      lefts[t].ip = p->ip;
+      memcpy(lefts[t].at, p->at, sizeof p->at);
+    }
+    links_n++;
+    char told[80];
+    snprintf(told, sizeof told, "%s-from-%x", name, best * 16 + 16);
+    if (!run_there(x, told, false, best * 16 + 16)) {
+      check(false, "%s can't be: %s", told, made.why);
+      return;
+    }
+  }
+}
 static void whole(struct card *c, const struct shader *x, const char *name) {
   if (x->memory) fill_memory();
-  if (!run_there(x, name, false)) {
+  if (!run_there(x, name, false, 0)) {
     check(false, "%s can't be: %s", name, made.why);
     return;
   }
   memset(sent, 0, sizeof sent);
   bring_code(c, x);
+  links(c, x, name);
   for (u32 t = 0; t < THREADS; t++) {
     struct thread *const p = &cpu[t];
     *p = before[t];
     eu_begin(p);
     p->grfs = x->grfs;
     p->cr0 = x->cr0;
-    side = 0;
+    on_side(0);
     if (!goes_on(c, p, t)) continue;
     // And what's left of it by the device.
     const u32 how = ((u32 *)((u8 *)back.map + HOWS))[t];
@@ -813,28 +886,13 @@ static void whole(struct card *c, const struct shader *x, const char *name) {
     if (how == GPU_AGAIN) check(left->why == GPU_PAGE, "%s: thread %u is to be done again, for %u", name, t, left->why);
     if (begins) anew[how == GPU_AGAIN]++;
     else stopped_for[left->why & 7]++;
-    *p = before[t];
-    eu_begin(p);
-    p->grfs = x->grfs;
-    p->cr0 = x->cr0;
-    p->number = t;
-    if (!begins) {
-      memset(p->grf, 0xee, sizeof p->grf);
-      p->job = &job;
-      p->instructions = p->instruction_base = CODE;
-      // (It begins, and does nothing yet.)
-      eu_run(c, p, 0);
-      p->ip = left->ip;
-      p->left = left->left;
-      p->cr0 = left->unused[0];
-      memcpy(p->arf + CONTROL, &p->cr0, 4);
-      memcpy(p->at, left->at, sizeof p->at);
-      memcpy(p->arf + FLAGS, left->flags, 16);
-      memcpy(p->arf + ADDRESS, left->address_register, 32);
-      for (u32 r = 0; r < GRFS; r++)
-        if (came_back(t, r) != NULL) memcpy(p->grf[r], came_back(t, r), 64);
-    }
-    side = 1;
+    if (begins) {
+      *p = before[t];
+      eu_begin(p);
+      p->grfs = x->grfs;
+      p->cr0 = x->cr0;
+    } else take_over(c, x, p, t);
+    on_side(1);
     memcpy(slm[1][t], (u8 *)back.map + SLM + t * x->slm, x->slm);
     const u32 ip = begins ? 0 : left->ip;
     check(goes_on(c, p, t), "%s: thread %u, which stopped at byte %x (%u), doesn't end on the CPU", name, t, ip, left->why);
@@ -1003,7 +1061,19 @@ static void message(struct writer *w) {
   if (eu_refuses(&i, 128) != NULL) return;
   put(w, i);
 }
-static void programs(struct card *c, u32 many, bool wild, bool memory) {
+/** One to the sampler, as the test has it: some registers, and some that come back. */
+static void sample(struct writer *w) {
+  const u32 many = w->x->lanes > 16 ? 2 : 1, from = any(4), some = 1 + any(2);
+  struct inst i = with_lanes(OP_SEND, w->x->lanes);
+  i.function = TO_SAMPLER;
+  i.descriptor = some * many << 25 | many << 20;
+  i.dst = (struct operand){.file = GRF, .nr = (u8)(8 + any(6)), .type = UD};
+  i.src[0] = (struct operand){.file = GRF, .nr = (u8)(8 + from), .type = UD};
+  i.src[1] = nowhere(UD);
+  if (any(4) == 0) i.predicate = P_NORMAL, i.flag = (u8)some_flag(w), i.inverse = any(2);
+  put(w, i);
+}
+static void programs(struct card *c, u32 many, bool wild, bool memory, bool linked) {
   static struct shader x;
   char name[80];
   for (u32 n = 0; n < many; n++) {
@@ -1014,6 +1084,7 @@ static void programs(struct card *c, u32 many, bool wild, bool memory) {
     x.lanes = width;
     x.cr0 = 0;
     x.memory = memory;
+    x.links = linked;
     x.slm = memory ? sizeof slm[0][0] : 0;
     struct writer w = {.x = &x, .loop_end = ONES};
     w.inner = w.end = label(&w);
@@ -1064,17 +1135,84 @@ static void programs(struct card *c, u32 many, bool wild, bool memory) {
         memcpy(before[t].grf[AT_SHARED] + lane * 4, &e, 4);
       }
     }
-    snprintf(name, sizeof name, "%s%u", wild ? "wild" : memory ? "memory" : "program", n);
+    snprintf(name, sizeof name, "%s%u", wild ? "wild" : memory ? "memory" : linked ? "links" : "program", n);
     const int failed = failures;
     if (only_one == ONES || only_one == n) whole(c, &x, name);
     if (smaller && failures != failed) make_smaller(c, &x, name);
   }
 }
 
+/**
+ * What real programs cost: files with a struct gpu_ask and the code behind it, as a runtime asked for them (gpu_code -p FILE...). Each is made
+ * in both forms, from its beginning and from behind each message to the sampler, and given to the device's compiler; whatever that says of it
+ * by itself (INTEL_DEBUG=cs) comes between.
+ */
+static void cost(const char *path, bool looked) {
+  struct gpu_ask ask;
+  FILE *const f = fopen(path, "rb");
+  if (f == NULL || fread(&ask, sizeof ask, 1, f) != 1 || ask.bytes > 1 << 20) bug("%s isn't a program", path);
+  u8 *const code = calloc(1, ask.bytes + 16);
+  if (code == NULL || fread(code, 1, ask.bytes + 16, f) != ask.bytes + 16) bug("%s ends too soon", path);
+  fclose(f);
+  ask.code = code;
+  ask.can = gpu_device_can(device);
+  const char *const name = strrchr(path, '/') != NULL ? strrchr(path, '/') + 1 : path;
+  struct inst listed;
+  for (u32 ip = 0; ip < ask.bytes && loud && eu_decode((const u32 *)(const void *)(code + ip), &listed) == NULL; ip += listed.bytes) {
+    char text[200];
+    eu_text(&listed, text, sizeof text);
+    struct gc g = {.a = &ask};
+    const char *const why = listed.form == FORM_SEND ? gc_send_cannot(&g, &listed) : NULL;
+    printf("%4x %s%s%s\n", ip, text, why != NULL ? "   <-- stops: " : "", why != NULL ? why : "");
+  }
+  for (u32 ip = 0; ip < ask.bytes || ip == 0;) {
+    // (ip: where it's to begin; then the next message to the sampler's end.)
+    ask.from = ip;
+    for (u32 k = 0; k < 2; k++) {
+      if (form != 0 && form != (k == 0 ? GC_LANES : GC_THREADS)) continue;
+      struct gpu_made m;
+      const double from = seconds();
+      const bool good = gc_make(&ask, &m, k == 0 ? GC_LANES : GC_THREADS);
+      const double made_in = seconds() - from;
+      printf("%s of %u bytes from %x, %s: ", name, ask.bytes, ip, k == 0 ? "lanes" : "threads");
+      if (!good) {
+        printf("no: %s\n", m.why);
+        continue;
+      }
+      if (looked) {
+        FILE *const o = fopen("tmp/cost.spv", "wb");
+        if (o == NULL) bug("no tmp/cost.spv");
+        fwrite(m.words, 4, m.count, o);
+        fclose(o);
+        check(system("spirv-val --target-env vulkan1.3 --scalar-block-layout tmp/cost.spv") == 0, "%s: spirv-val doesn't take it", name);
+      }
+      printf("%u bytes made in %.1f ms\n", m.count * 4, made_in * 1000);
+      fflush(stdout);
+      const double then = seconds();
+      struct gpu_pipeline *const p = gpu_pipeline_new(device, m.words, m.count, m.subgroup, NULL, 0);
+      free(m.words);
+      printf("%s compiled in %.3f s\n", p != NULL ? "" : "not", seconds() - then);
+      fflush(stdout);
+      if (p != NULL) gpu_pipeline_free(device, p);
+    }
+    struct inst i;
+    for (;;) {
+      if (ip >= ask.bytes || eu_decode((const u32 *)(const void *)(code + ip), &i) != NULL) {
+        ip = ask.bytes;
+        break;
+      }
+      ip += i.bytes;
+      if (i.form == FORM_SEND && i.function == TO_SAMPLER && !i.ends) break;
+    }
+    if (ip == 0) break;
+  }
+  free(code);
+}
 int main(int argc, char **args) {
   static struct card card;
   u32 many = 6;
   const char *name = "llvmpipe", *only = NULL;
+  int costs = 0;
   for (int k = 1; k < argc; k++) {
     if (strcmp(args[k], "-d") == 0 && k + 1 < argc) name = args[++k];
     else if (strcmp(args[k], "-n") == 0 && k + 1 < argc) many = (u32)atol(args[++k]);
@@ -1083,7 +1221,10 @@ int main(int argc, char **args) {
     else if (strcmp(args[k], "-o") == 0 && k + 1 < argc) only_one = (u32)atol(args[++k]);
     else if (strcmp(args[k], "-L") == 0) form = GC_LANES;
     else if (strcmp(args[k], "-T") == 0) form = GC_THREADS;
-    else if (strcmp(args[k], "-W") == 0 && k + 1 < argc) only_width = (u32)atol(args[++k]);
+    else if (strcmp(args[k], "-p") == 0) {
+      costs = k + 1;
+      break;
+    } else if (strcmp(args[k], "-W") == 0 && k + 1 < argc) only_width = (u32)atol(args[++k]);
     else if (strcmp(args[k], "-m") == 0) smaller = true;
     else if (strcmp(args[k], "-v") == 0) validate = true;
     else if (strcmp(args[k], "-l") == 0) loud = true;
@@ -1099,14 +1240,21 @@ int main(int argc, char **args) {
   if (!gpu_buffer_new(device, &near, 4 * MIB, GPU_FAR) || !gpu_buffer_new(device, &back, 4 * MIB, GPU_FAR) ||
       !gpu_buffer_new(device, &shared, MEMORY_BYTES, GPU_FAR))
     bug("no memory of the device's");
+  if (costs != 0) {
+    for (int k = costs; k < argc; k++) cost(args[k], validate);
+    gpu_device_close(device);
+    return failures != 0;
+  }
   regions[regions_n++] = (struct region){CODE, 16 * PAGE, aligned_alloc(PAGE, 16 * PAGE)};
   plain = calloc(1, MEMORY_BYTES);
   eu_new(&card);
   if (only == NULL || strcmp(only, "instructions") == 0) instructions(&card, many, false);
   if (only == NULL || strcmp(only, "functions") == 0) instructions(&card, only == NULL ? 1 : many, true);
-  if (only == NULL || strcmp(only, "programs") == 0) programs(&card, many, false, false);
-  if (only == NULL || strcmp(only, "wild") == 0) programs(&card, many, true, false);
-  if (only == NULL || strcmp(only, "memory") == 0) programs(&card, many, false, true);
+  if (only == NULL || strcmp(only, "programs") == 0) programs(&card, many, false, false, false);
+  if (only == NULL || strcmp(only, "wild") == 0) programs(&card, many, true, false, false);
+  if (only == NULL || strcmp(only, "memory") == 0) programs(&card, many, false, true, false);
+  if (only == NULL || strcmp(only, "links") == 0) programs(&card, many, false, false, true);
+  if (only == NULL || strcmp(only, "both") == 0) programs(&card, many, false, true, true);
   u32 kinds = 0, done = 0;
   for (u32 n = 0; n < COUNT(done_of); n++) kinds += done_of[n] != 0, done += done_of[n];
   static const char *const NAMES[16] = {[M_INV] = "inv", [M_LOG] = "log", [M_EXP] = "exp", [M_SQRT] = "sqrt", [M_RSQ] = "rsq", [M_SIN] = "sin", [M_COS] = "cos"};
@@ -1114,6 +1262,7 @@ int main(int argc, char **args) {
     if (NAMES[f] != NULL && furthest[f][0] != 0) printf("%s is at most %u units in the last place off (%08x, not %08x)\n", NAMES[f], furthest[f][0], furthest[f][2], furthest[f][1]);
   printf("gpu_code: of threads of whole programs %u ended there, %u stopped by code, %u for a page, %u as it took long, %u for something odd\n", ended_there, stopped_for[0],
          stopped_for[1], stopped_for[2], stopped_for[3]);
+  if (links_n != 0) printf("gpu_code: %u times threads went on behind a message to the sampler\n", links_n);
   printf("gpu_code: %u modules have an invocation for each lane; %u threads were to begin anew for a page, and %u by the CPU\n", by_lanes, anew[1], anew[0]);
   printf("gpu_code: %s: %u instructions of %u kinds, %u programs that stopped early; %.1f s for %.1f million words of SPIR-V, %.2f ms on the device\n",
          gpu_device_name(device), done, kinds, refused_n, compiling, (double)words_made * 1e-6, (double)gpu_time * 1e-6);

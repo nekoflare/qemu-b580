@@ -53,96 +53,153 @@ static u32 part(struct spirv *s, u32 v, u32 n) { return MAKE(s, OpCompositeExtra
 
 // ------------------------------------------------------------------- pages
 
-static void give(struct spirv *s, u32 v) { DO(s, OpReturnValue, v); }
+/** What where() gives besides: there's none; it's all of a region in one piece. (Distances are multiples of a page.) */
+enum { NONE = 1, WHOLE = 2 };
 /**
  * u64 where(u64 va, bool write, u64 table, u32 regions): gpu.h says how it goes. What it gives is how far the GPU's address is from the
- * guest's, or 1 if there's none (that's no multiple of a page).
+ * guest's, with WHOLE or without, or NONE. (A loop, though most are at their first place: it's in every message, and has to be short.)
  */
 static u32 where_function(struct gc *g) {
   struct spirv *const s = &g->s;
   if (g->where != 0) return g->where;
   const u32 kinds[4] = {T(U64_), T(BOOL_), T(U64_), T(U32_)};
-  u32 given[4];
+  u32 given[4], own[4];
   g->where = spv_function(s, T(U64_), kinds, given, 4);
-  const u32 va = given[0], write = given[1], none = L(1);
-  const u32 at = s->ids++, entry = s->ids++, words = spv_pointer(s, InFunction, T(U32_)), longs = spv_pointer(s, InFunction, T(U64_));
-  PUT(s, BODY, OpVariable, words, at, InFunction);
-  PUT(s, BODY, OpVariable, longs, entry, InFunction);
-  const u32 region = spv_add(s, spv_and(s, shorter(s, right64(s, va, 21)), N(0x7ffffff)), N(1));
-  spv_store(s, at, spv_shr(s, spv_mul(s, region, N(0x9e3779b1)), N(12)));
-  for (u32 n = 0; n < GPU_PROBES; n++) {
-    // (Nested, so that whoever has found it is through.)
-    const u32 slot = spv_and(s, spv_add(s, spv_load(s, T(U32_), at), N(n)), given[3]);
-    const u32 place = add64(s, given[2], MAKE(s, OpIMul, T(U64_), longer(s, slot), L(sizeof(struct gpu_region))));
-    const u32 there = part(s, spv_peek(s, T(V2_), place, 8), 0);
-    const u32 empty = spv_label(s), more = spv_label(s), yes = spv_label(s), next = spv_label(s);
-    spv_fork(s, spv_compare(s, OpIEqual, there, N(0)), empty, more, more);
-    spv_at(s, empty);
-    give(s, none);
-    spv_at(s, more);
-    spv_fork(s, spv_compare(s, OpIEqual, there, region), yes, next, next);
-    spv_at(s, yes);
+  const u32 va = given[0], write = given[1];
+  for (u32 k = 0; k < 4; k++) {
+    const u32 pointer = spv_pointer(s, InFunction, T(k == 0 ? U32_ : U64_));
+    own[k] = s->ids++;
+    PUT(s, BODY, OpVariable, pointer, own[k], InFunction);
+  }
+  const u32 left = own[0], result = own[1], entry = own[2], at = own[3];
+  const u32 region = spv_add(s, spv_and(s, shorter(s, right64(s, va, 21)), N(0x7ffffff)), N(1)), hash = spv_shr(s, spv_mul(s, region, N(0x9e3779b1)), N(12));
+  spv_store(s, left, N(GPU_PROBES));
+  spv_store(s, result, L(NONE));
+  const u32 header = spv_label(s), body = spv_label(s), more = spv_label(s), merge = spv_label(s), next = spv_label(s), there = spv_label(s), on = spv_label(s);
+  spv_goto(s, header);
+  spv_at(s, header);
+  DO(s, OpLoopMerge, merge, more, 2);
+  spv_goto(s, body);
+  spv_at(s, body);
+  const u32 slot = spv_and(s, spv_add(s, hash, spv_sub(s, N(GPU_PROBES), spv_load(s, T(U32_), left))), given[3]);
+  const u32 place = add64(s, given[2], longer(s, spv_shl(s, slot, N(5)))), four = spv_peek(s, T(V4_), place, 8), who = part(s, four, 0);
+  _Static_assert(sizeof(struct gpu_region) == 1 << 5, "where() counts on it");
+  spv_fork(s, spv_compare(s, OpIEqual, who, region), there, next, next);
+  spv_at(s, there);
+  {
     // Its pages, or all of it in one piece.
-    const u32 four = spv_peek(s, T(V4_), add64(s, place, L(8)), 8), page = spv_and(s, shorter(s, right64(s, va, 12)), N(511));
-    const u32 pages = pair(s, part(s, four, 0), part(s, four, 1)), whole = compare64(s, OpIEqual, pages, L(0));
-    spv_store(s, entry, pair(s, part(s, four, 2), part(s, four, 3)));
-    const u32 merge = spv_label(s), some = spv_label(s);
-    spv_fork(s, whole, merge, some, merge);
-    spv_at(s, some);
+    const u32 rest = spv_peek(s, T(V4_), add64(s, place, L(16)), 8), page = spv_and(s, shorter(s, right64(s, va, 12)), N(511));
+    const u32 pages = pair(s, part(s, four, 2), part(s, four, 3)), whole = compare64(s, OpIEqual, pages, L(0));
+    spv_store(s, entry, pair(s, part(s, rest, 0), part(s, rest, 1)));
+    const u32 some = spv_if(s, spv_never(s, whole));
     spv_store(s, entry, spv_peek(s, T(U64_), add64(s, pages, longer(s, spv_shl(s, page, N(3)))), 8));
-    spv_fi(s, merge);
-    const u32 e = spv_load(s, T(U64_), entry), bits = shorter(s, e);
-    const u32 needs = spv_select(s, T(U32_), write, N(GPU_THERE | GPU_WRITES), N(GPU_THERE));
-    const u32 bad = spv_label(s), good = spv_label(s);
-    spv_fork(s, spv_compare(s, OpINotEqual, spv_and(s, bits, needs), needs), bad, good, good);
-    spv_at(s, bad);
-    give(s, none);
-    spv_at(s, good);
-    const u32 writes = spv_if(s, write), marks = spv_peek(s, T(U64_), add64(s, place, L(offsetof(struct gpu_region, marks))), 8);
-    spv_poke(s, T(U32_), add64(s, marks, longer(s, spv_shl(s, page, N(2)))), N(1), 4);
+    spv_fi(s, some);
+    const u32 e = spv_load(s, T(U64_), entry), needs = spv_select(s, T(U32_), write, N(GPU_THERE | GPU_WRITES), N(GPU_THERE));
+    const u32 good = spv_if(s, spv_compare(s, OpIEqual, spv_and(s, shorter(s, e), needs), needs));
+    const u32 writes = spv_if(s, write);
+    spv_poke(s, T(U32_), add64(s, pair(s, part(s, rest, 2), part(s, rest, 3)), longer(s, spv_shl(s, page, N(2)))), N(1), 4);
     spv_fi(s, writes);
     // From where its page, or its region, begins to where that is here.
     const u32 begin = spv_select(s, T(U64_), whole, and64(s, va, 0xffffffe00000ull), and64(s, va, 0xfffffffff000ull));
-    give(s, MAKE(s, OpISub, T(U64_), and64(s, e, ~4095ull), begin));
-    spv_at(s, next);
+    spv_store(s, at, MAKE(s, OpISub, T(U64_), and64(s, e, ~4095ull), begin));
+    spv_store(s, result, MAKE(s, OpBitwiseOr, T(U64_), spv_load(s, T(U64_), at), spv_select(s, T(U64_), whole, L(WHOLE), L(0))));
+    spv_fi(s, good);
+    spv_goto(s, merge);
   }
-  give(s, none);
+  spv_at(s, next);
+  const u32 fewer = spv_sub(s, spv_load(s, T(U32_), left), N(1));
+  spv_store(s, left, fewer);
+  DO(s, OpBranchConditional, spv_both(s, spv_compare(s, OpINotEqual, who, N(0)), spv_compare(s, OpINotEqual, fewer, N(0))), on, merge);
+  spv_at(s, on);
+  spv_goto(s, more);
+  spv_at(s, more);
+  spv_goto(s, header);
+  spv_at(s, merge);
+  DO(s, OpReturnValue, spv_load(s, T(U64_), result));
   spv_function_end(s);
   return g->where;
 }
-/** Of the last page that was found, for reading and for writing: its number, and what where() gave. */
+static u32 ask_where(struct gc *g, u32 va, bool write) {
+  struct spirv *const s = &g->s;
+  const u32 where = where_function(g);
+  u32 table = gc_push(g, offsetof(struct gpu_push, table), U64_);
+  if (g->apart != 0) table = add64(s, table, g->apart);
+  return MAKE(s, OpFunctionCall, T(U64_), where, va, spv_bool(s, write), table, gc_push(g, offsetof(struct gpu_push, regions), U32_));
+}
+/**
+ * What was found last, for reading and for writing: `seen_page` is where it begins, `seen_size` how far it goes (a page, or a region that's in
+ * one piece, but for what's written: each page of that has to be marked), `seen_far` the distance.
+ */
 static void make_seen(struct gc *g) {
   struct spirv *const s = &g->s;
   if (g->seen_page[0] != 0) return;
   for (u32 k = 0; k < 2; k++) {
-    // (No address has that page.)
-    g->seen_page[k] = spv_local_of(s, T(U64_), L(~0ull));
-    g->seen_far[k] = spv_local_of(s, T(U64_), L(1));
+    // (All addresses are below 2^51, so none is within a page of that.)
+    g->seen_page[k] = spv_local_of(s, T(U64_), L(1ull << 63));
+    g->seen_far[k] = spv_local_of(s, T(U64_), L(NONE));
   }
+  g->seen_size = spv_local_of(s, T(U64_), L(PAGE));
 }
-/** How far the GPU's address is from the guest's, for an address's page. bad, a variable: it's made true if there's none; missing: which address. */
-static u32 far(struct gc *g, u32 va, bool write, u32 bad, u32 missing) {
+/**
+ * How far the GPU's addresses are from the guest's, for `bytes` bytes from an address on. bad, a variable: it's made GPU_PAGE if some of
+ * them aren't there (missing: which; one: it's a number, which is never on two pages), or GPU_ODD if they're on two pages that are apart here: that's rare, as what's large is in one piece.
+ */
+static u32 distance(struct gc *g, u32 va, u32 bytes, bool one, bool write, u32 bad, u32 missing) {
   struct spirv *const s = &g->s;
-  const u32 where = where_function(g);
   make_seen(g);
-  const u32 page = right64(s, va, 12);
-  const u32 other = spv_if(s, compare64(s, OpINotEqual, page, spv_load(s, T(U64_), g->seen_page[write])));
-  const u32 found = MAKE(s, OpFunctionCall, T(U64_), where, va, spv_bool(s, write), gc_push(g, offsetof(struct gpu_push, table), U64_),
-                         gc_push(g, offsetof(struct gpu_push, regions), U32_));
-  const u32 none = spv_label(s), there = spv_label(s), after = spv_label(s);
-  spv_fork(s, compare64(s, OpIEqual, found, L(1)), none, there, after);
+#define ROOM() (write ? L(PAGE - bytes) : MAKE(s, OpISub, T(U64_), spv_load(s, T(U64_), g->seen_size), L(bytes)))
+#define ON(at) MAKE(s, OpISub, T(U64_), at, spv_load(s, T(U64_), g->seen_page[write]))
+  const u32 other = spv_if(s, compare64(s, OpUGreaterThan, ON(va), ROOM()));
+  // Once for its first byte, and if that page ends too soon, for the last one.
+  const u32 at = spv_local(s, T(U64_)), again = spv_local(s, T(BOOL_));
+  spv_store(s, at, va);
+  spv_store(s, again, spv_bool(s, false));
+  const u32 header = spv_label(s), body = spv_label(s), more = spv_label(s), merge = spv_label(s);
+  spv_goto(s, header);
+  spv_at(s, header);
+  DO(s, OpLoopMerge, merge, more, 2);
+  spv_goto(s, body);
+  spv_at(s, body);
+  const u32 now = spv_load(s, T(U64_), at), found = ask_where(g, now, write), none = spv_label(s), there = spv_label(s);
+  spv_fork(s, compare64(s, OpIEqual, found, L(NONE)), none, there, there);
   spv_at(s, none);
   spv_store(s, bad, N(GPU_PAGE));
-  spv_store(s, missing, va);
-  spv_goto(s, after);
+  spv_store(s, missing, now);
+  spv_goto(s, merge);
   spv_at(s, there);
-  spv_store(s, g->seen_page[write], page);
-  spv_store(s, g->seen_far[write], found);
-  spv_goto(s, after);
-  spv_at(s, after);
+  const u32 far_now = and64(s, found, ~4095ull);
+  if (!one) {
+    const u32 second = spv_label(s), first = spv_label(s), apart = spv_label(s), odd = spv_label(s);
+    spv_fork(s, spv_load(s, T(BOOL_), again), second, first, first);
+    spv_at(s, second);
+    spv_fork(s, compare64(s, OpINotEqual, far_now, spv_load(s, T(U64_), g->seen_far[write])), odd, apart, apart);
+    spv_at(s, odd);
+    spv_store(s, bad, N(GPU_ODD));
+    spv_goto(s, merge);
+    spv_at(s, apart);
+    spv_goto(s, merge);
+    spv_at(s, first);
+  }
+  const u32 whole = spv_compare(s, OpINotEqual, spv_and(s, shorter(s, found), N(WHOLE)), N(0));
+  spv_store(s, g->seen_far[write], far_now);
+  spv_store(s, g->seen_page[write], write ? and64(s, va, ~4095ull) : spv_select(s, T(U64_), whole, and64(s, va, ~0x1fffffull), and64(s, va, ~4095ull)));
+  if (!write) spv_store(s, g->seen_size, spv_select(s, T(U64_), whole, L(2 * MIB), L(PAGE)));
+  if (one) spv_goto(s, merge);
+  else {
+    spv_store(s, at, add64(s, va, L(bytes - 1)));
+    spv_store(s, again, spv_bool(s, true));
+    DO(s, OpBranchConditional, compare64(s, OpUGreaterThan, ON(va), ROOM()), more, merge);
+  }
+#undef ON
+#undef ROOM
+  spv_at(s, more);
+  spv_goto(s, header);
+  spv_at(s, merge);
   spv_fi(s, other);
   return spv_load(s, T(U64_), g->seen_far[write]);
 }
+/** Of one number. */
+static u32 far(struct gc *g, u32 va, bool write, u32 bad, u32 missing) { return distance(g, va, 1, true, write, bad, missing); }
 
 // ---------------------------------------------------------------- messages
 
@@ -241,79 +298,127 @@ struct sends {
   struct sending m;
   /** enum gpu_why, or ONES: nothing; and the address that isn't there. */
   u32 bad, missing;
+  /** A u32: 1 if what isn't there is to be written to. */
+  u32 more;
   /** Of a buffer: where it is and how large, both u64. 0: it's flat, or shared memory. */
   u32 base, size;
 };
 
 /** if (nothing's wrong so far) { ... } */
-static u32 if_good(struct sends *x) { return spv_if(x->s, spv_compare(x->s, OpIEqual, spv_load(x->s, spv_type(x->s, U32_), x->bad), spv_u32(x->s, ONES))); }
-/**
- * Where a buffer is that a state describes: read_place(). What was read last is kept, as most messages of a program go to a few of them.
- * If the state isn't there, or is of something else, x->bad says so, and the buffer's place is anything.
- */
-static void find_buffer(struct sends *x) {
-  struct gc *const g = x->g;
-  struct spirv *const s = x->s;
-  const struct inst *const i = x->i;
-  const u32 how = x->m.how, slot = how == SLOT ? i->extended >> 24 : 0;
-  // One that a0 names has a place of its own; others by what names them.
-  const u32 name = how << 28 | (i->extended_in_a0 ? 1u << 27 : how == SLOT ? slot : i->extended >> 6 & 0x3ffffff);
-  struct gc_buffer *v = NULL;
-  for (u32 n = 0; n < g->buffers_n; n++)
-    if (g->buffers[n].name == name) v = &g->buffers[n];
-  if (v == NULL) {
-    // (All that there's no room for any more share the last.)
-    if (g->buffers_n < COUNT(g->buffers)) g->buffers_n++;
-    v = &g->buffers[g->buffers_n - 1];
-    if (v->state == 0) {
-      v->state = spv_local_of(s, T(U64_), L(~0ull));
-      v->base = spv_local(s, T(U64_));
-      v->size = spv_local(s, T(U64_));
-    }
-    v->name = g->buffers_n < COUNT(g->buffers) ? name : ONES;
+static u32 if_good(struct spirv *s, u32 bad) { return spv_if(s, spv_compare(s, OpIEqual, spv_load(s, T(U32_), bad), N(ONES))); }
+/** What a0 has at a message, if an instruction not far before it says so. */
+static bool known_a0(const struct gc *g, const struct gc_step *step, u32 from, u32 *v) {
+  const struct gc_step *const first = gc_first_of_block(g, step);
+  for (const struct gc_step *p = step; p > first;) {
+    const struct inst *const i = &(--p)->i;
+    if (i->form == FORM_SEND || i->form == FORM_NOP || i->form == FORM_DPAS || i->op == OP_SYNC) continue;
+    if (i->dst.indirect) return false;
+    u16 at[256];
+    const u32 many = eu_bytes(g->who, i, &i->dst, false, ONES, at);
+    bool mine = false;
+    for (u32 n = 0; n < many; n++) mine |= at[n] >= ARF0 + ADDRESS + from && at[n] < ARF0 + ADDRESS + from + 4;
+    if (!mine) continue;
+    *v = (u32)i->src[0].imm;
+    return i->op == OP_MOV && i->lanes == 1 && i->no_mask && i->predicate == P_NONE && !i->saturate && i->src[0].file == IMM && (i->src[0].type == UD || i->src[0].type == D) &&
+           (i->dst.type == UD || i->dst.type == D) && i->dst.sub == from;
   }
-  // (Of one that's always the same it's enough to ask whether it was read; its place needn't be worked out.)
-  const bool changes = i->extended_in_a0 || v->name == ONES;
-  u32 state = 0;
-  if (changes) {
-    if (how == SLOT) {
-      gc_fail(g, "more buffers than there's room for");
-      return;
-    }
-    const u32 offset = i->extended_in_a0 ? spv_and(s, gc_get(g, (ARF0 + ADDRESS + i->extended_from) / 4), N(~63u)) : N(i->extended & ~63u);
-    state = add64(s, gc_push(g, how == STATE_AT ? offsetof(struct gpu_push, surfaces) : offsetof(struct gpu_push, bindless), U64_), longer(s, offset));
+  return false;
+}
+/** Whether a message goes to a buffer that a state describes, and by which number: of a slot, or how far on the state is. `known`: it's *v. */
+static bool names_buffer(const struct gc *g, const struct gc_step *step, const struct sending *m, bool *known, u32 *v) {
+  const struct inst *const i = &step->i;
+  if (m->shared || m->how == FLAT || (m->how == SLOT && i->extended >> 24 == STATELESS)) return false;
+  *known = true;
+  if (m->how == SLOT) *v = i->extended >> 24;
+  else if (!i->extended_in_a0) *v = i->extended & ~63u;
+  else *known = known_a0(g, step, i->extended_from, v), *v &= ~63u;
+  return true;
+}
+static struct gc_buffer *buffer_named(struct gc *g, u32 how, bool known, u32 which) {
+  for (u32 n = 0; n < g->buffers_n; n++) {
+    struct gc_buffer *const v = &g->buffers[n];
+    if (v->how == how && v->known == known && (!known || v->which == which)) return v;
   }
-  const u32 was = spv_load(s, T(U64_), v->state);
-  const u32 other = spv_if(s, compare64(s, changes ? OpINotEqual : OpIEqual, was, changes ? state : L(~0ull)));
-  if (!changes && how != SLOT)
-    state = add64(s, gc_push(g, how == STATE_AT ? offsetof(struct gpu_push, surfaces) : offsetof(struct gpu_push, bindless), U64_), L(i->extended & ~63u));
+  return NULL;
+}
+static struct gc_buffer *new_buffer(struct gc *g, u32 how, bool known, u32 which) {
+  struct spirv *const s = &g->s;
+  struct gc_buffer *const v = &g->buffers[g->buffers_n++];
+  *v = (struct gc_buffer){.how = how, .known = known, .which = which};
+  v->bad = spv_local_of(s, T(U32_), N(ONES));
+  v->base = spv_local_of(s, T(U64_), L(0));
+  v->size = spv_local_of(s, T(U64_), L(0));
+  // (No slot and no state has that number.)
+  if (!known) v->last = spv_local_of(s, T(U32_), N(ONES));
+  return v;
+}
+/** Where a buffer is that a state describes: read_place(). If there's something wrong `bad` says what, and `base` which address isn't there. */
+static void read_state(struct gc *g, const struct gc_buffer *v, u32 which) {
+  struct spirv *const s = &g->s;
   u32 slots = 0;
-  if (how == SLOT) {
-    const u32 at = add64(s, gc_push(g, offsetof(struct gpu_push, binding_table), U64_), L(4ull * slot));
-    const u32 here = add64(s, at, far(g, at, false, x->bad, x->missing));
-    slots = if_good(x);
-    state = add64(s, gc_push(g, offsetof(struct gpu_push, surfaces), U64_), longer(s, spv_and(s, spv_peek(s, T(U32_), here, 4), N(~63u))));
+  spv_store(s, v->bad, N(ONES));
+  if (v->how == SLOT) {
+    const u32 at = add64(s, gc_push(g, offsetof(struct gpu_push, binding_table), U64_), longer(s, spv_shl(s, which, N(2)))), here = add64(s, at, far(g, at, false, v->bad, v->base));
+    slots = if_good(s, v->bad);
+    which = spv_and(s, spv_peek(s, T(U32_), here, 4), N(~63u));
   }
-  const u32 here = add64(s, state, far(g, state, false, x->bad, x->missing)), good = if_good(x);
+  const u32 state = add64(s, gc_push(g, v->how == BINDLESS ? offsetof(struct gpu_push, bindless) : offsetof(struct gpu_push, surfaces), U64_), longer(s, which));
+  const u32 here = add64(s, state, far(g, state, false, v->bad, v->base)), good = if_good(s, v->bad);
   const u32 w0 = spv_peek(s, T(V4_), here, 16), w8 = spv_peek(s, T(V2_), add64(s, here, L(32)), 8);
   const u32 type = spv_shr(s, part(s, w0, 0), N(29)), w2 = part(s, w0, 2), w3 = part(s, w0, 3);
-  const u32 pitch = longer(s, spv_add(s, spv_and(s, w3, N(0x3ffff)), N(1)));
+  const u32 pitch = spv_add(s, spv_and(s, w3, N(0x3ffff)), N(1));
   const u32 base = and64(s, MAKE(s, OpBitcast, T(U64_), w8), 0xffffffffffffull);
-  const u32 elements = add64(s, longer(s, spv_or(s, spv_or(s, spv_and(s, w2, N(0x7f)), spv_shl(s, spv_and(s, spv_shr(s, w2, N(16)), N(0x3fff)), N(7))),
-                                               spv_shl(s, spv_shr(s, w3, N(21)), N(21)))), L(1));
+  const u32 last = spv_or(s, spv_or(s, spv_and(s, w2, N(0x7f)), spv_shl(s, spv_and(s, spv_shr(s, w2, N(16)), N(0x3fff)), N(7))), spv_shl(s, spv_shr(s, w3, N(21)), N(21)));
   const u32 scratch = spv_compare(s, OpIEqual, type, N(6)), buffer = spv_compare(s, OpIEqual, type, N(4));
-  const u32 mine = add64(s, base, MAKE(s, OpIMul, T(U64_), longer(s, spv_load(s, T(U32_), g->number)), pitch));
+  u32 before[2], all[2];
+  spv_mul_whole(s, spv_load(s, T(U32_), g->number), pitch, false, before);
+  spv_mul_whole(s, last, pitch, false, all);
+  const u32 mine = add64(s, base, pair(s, before[0], before[1])), room = longer(s, pitch), size = add64(s, pair(s, all[0], all[1]), room);
   spv_store(s, v->base, spv_select(s, T(U64_), scratch, mine, base));
-  spv_store(s, v->size, spv_select(s, T(U64_), scratch, pitch, spv_select(s, T(U64_), buffer, MAKE(s, OpIMul, T(U64_), elements, pitch), L(0))));
+  spv_store(s, v->size, spv_select(s, T(U64_), scratch, room, spv_select(s, T(U64_), buffer, size, L(0))));
   // (7 is none. Others aren't buffers, which is to be said.)
   const u32 known = spv_either(s, spv_either(s, scratch, buffer), spv_compare(s, OpIEqual, type, N(7)));
-  spv_store(s, v->state, spv_select(s, T(U64_), known, changes || how != SLOT ? state : L(0), L(~0ull)));
-  spv_store(s, x->bad, spv_select(s, T(U32_), known, N(ONES), N(GPU_ODD)));
+  spv_store(s, v->bad, spv_select(s, T(U32_), known, N(ONES), N(GPU_ODD)));
   spv_fi(s, good);
   if (slots != 0) spv_fi(s, slots);
-  spv_fi(s, other);
+}
+/** As a thread begins: all buffers the program has by a number that's known are looked for. If one isn't there only who needs it minds. */
+void gc_buffers(struct gc *g) {
+  for (u32 n = 0; n < g->blocks_n; n++) {
+    const struct gc_block *const b = &g->blocks[n];
+    for (u32 k = 0; k < b->done && b->reached; k++) {
+      const struct gc_step *const step = &g->steps[b->first + k];
+      struct sending m;
+      bool known;
+      u32 which;
+      if (step->stops != NULL || step->i.form != FORM_SEND || (step->i.descriptor & 63) == FENCE || take_apart(&step->i, &m) != NULL) continue;
+      if (!names_buffer(g, step, &m, &known, &which) || !known || buffer_named(g, m.how, true, which) != NULL) continue;
+      // (The last ones are for those with no place of their own.)
+      if (g->buffers_n >= COUNT(g->buffers) - 4) return;
+      read_state(g, new_buffer(g, m.how, true, which), spv_u32(&g->s, which));
+    }
+  }
+}
+/** A message's: x->base and x->size. If something's wrong with its state x->bad says so, and they're anything. */
+static void find_buffer(struct sends *x, const struct gc_step *step, bool known, u32 which) {
+  struct gc *const g = x->g;
+  struct spirv *const s = x->s;
+  struct gc_buffer *v = known ? buffer_named(g, x->m.how, true, which) : NULL;
+  if (v == NULL) {
+    v = buffer_named(g, x->m.how, false, 0);
+    if (v == NULL) v = new_buffer(g, x->m.how, false, 0);
+    const u32 now = known ? N(which) : spv_and(s, gc_get(g, (ARF0 + ADDRESS + step->i.extended_from) / 4), N(~63u));
+    const u32 other = spv_if(s, spv_compare(s, OpINotEqual, now, spv_load(s, T(U32_), v->last)));
+    read_state(g, v, now);
+    spv_store(s, v->last, now);
+    spv_fi(s, other);
+  }
+  const u32 bad = spv_load(s, T(U32_), v->bad);
+  spv_store(s, x->bad, bad);
   x->base = spv_load(s, T(U64_), v->base);
   x->size = spv_load(s, T(U64_), v->size);
+  spv_store(s, x->missing, x->base);
+  if (x->more != 0) x->more = spv_select(s, T(U32_), spv_compare(s, OpIEqual, bad, N(ONES)), x->more, N(0));
 }
 
 /** A lane's address, as eu_memory()'s `places`: a u64. */
@@ -513,8 +618,7 @@ static u32 atomic(struct sends *x, u32 where, u32 a, u32 b) {
 static void stop_if_bad(struct sends *x, const struct gc_block *b, u32 k) {
   struct spirv *const s = x->s;
   const u32 bad = spv_load(s, T(U32_), x->bad);
-  const bool changes = x->m.write || (x->m.atomic && x->m.op != A_LOAD);
-  gc_stop_if_told(x->g, spv_compare(s, OpINotEqual, bad, N(ONES)), b, k, bad, spv_load(s, T(U64_), x->missing), N(changes));
+  gc_stop_if_told(x->g, spv_compare(s, OpINotEqual, bad, N(ONES)), b, k, bad, spv_load(s, T(U64_), x->missing), x->more);
 }
 
 /** One of an array's: a variable's part. */
@@ -540,8 +644,9 @@ static void stop_if_any(struct sends *x, const struct gc_block *b, u32 k) {
   struct spirv *const s = x->s;
   if (g->trying) return;
   const u32 is = spv_compare(s, OpINotEqual, spv_load(s, T(U32_), x->bad), N(ONES)), any = spv_if(s, gl_any(g, is)), who = gl_who(g, is);
-  const u32 why = gl_of_lane(g, T(U32_), spv_load(s, T(U32_), x->bad), who), where = gl_of_lane(g, T(U64_), spv_load(s, T(U64_), x->missing), who);
-  gc_stop_if_told(g, spv_bool(s, true), b, k, why, where, N(x->m.write || (x->m.atomic && x->m.op != A_LOAD)));
+  const u32 why = gl_of_lane(g, T(U32_), spv_load(s, T(U32_), x->bad), who), two = MAKE(s, OpBitcast, T(V2_), spv_load(s, T(U64_), x->missing));
+  const u32 where = pair(s, gl_of_lane(g, T(U32_), part(s, two, 0), who), gl_of_lane(g, T(U32_), part(s, two, 1), who));
+  gc_stop_if_told(g, spv_bool(s, true), b, k, why, where, x->more);
   spv_fi(s, any);
 }
 /** Where lanes' numbers are in registers: `each` bytes on from one to the next. */
@@ -565,7 +670,9 @@ static void send_by_lane(struct sends *x, const struct gc_step *step, const stru
   const struct sending *const m = &x->m;
   const u32 U = T(U32_), all = g->a->lanes, each = m->room == 8 ? 2 : 1, room = m->room < 4 ? m->room : 4;
   const u32 given = m->atomic ? m->given : m->write ? m->many : 0, back = m->write || m->to == GC_NONE ? 0 : m->many;
-  const bool one = m->lanes == 1, row = one && m->turned && m->many * each > 1, buffer = !m->shared && m->how != FLAT && !(m->how == SLOT && i->extended >> 24 == STATELESS);
+  bool known = false;
+  u32 which = 0;
+  const bool one = m->lanes == 1, row = one && m->turned && m->many * each > 1, buffer = names_buffer(g, step, m, &known, &which);
   const u32 words = m->many * each, rows = row ? (words + all - 1) / all : 0;
   if (i->first + m->lanes > all) {
     gc_fail(g, "a message of more lanes than the thread has");
@@ -610,7 +717,8 @@ static void send_by_lane(struct sends *x, const struct gc_step *step, const stru
   spv_store(s, x->bad, N(ONES));
   if (g->missing == 0) g->missing = spv_local_of(s, T(U64_), L(0));
   x->missing = g->missing;
-  if (buffer) find_buffer(x);
+  x->more = N(m->write || (m->atomic && m->op != A_LOAD));
+  if (buffer) find_buffer(x, step, known, which);
 
   // What comes back: of whoever does nothing it's anything.
   const u32 results = row ? rows : back;
@@ -623,16 +731,14 @@ static void send_by_lane(struct sends *x, const struct gc_step *step, const stru
 
   // First all lanes' pages are looked for; what's read is read at once, the rest once everybody has theirs.
   const bool twice = m->write || m->atomic, vector = m->first != m->last;
-  const u32 kind = m->shared ? U : T(U64_), at_there = spv_local(s, kind);
-  const u32 offset_there = buffer && vector ? spv_local(s, T(U64_)) : 0, near_there = !m->shared ? spv_local(s, T(U64_)) : 0, end_there = !m->shared && vector ? spv_local(s, T(U64_)) : 0;
+  const u32 kind = m->shared ? U : T(U64_), at_there = twice ? spv_local(s, kind) : 0;
   const u32 goes = twice ? spv_local(s, T(BOOL_)) : 0;
   if (twice) spv_store(s, goes, spv_bool(s, false));
   for (u32 pass = 0; pass < (twice ? 2 : 1); pass++) {
     const u32 does = spv_if(s, pass == 0 ? mine : spv_load(s, T(BOOL_), goes));
-    struct found v = {0};
-    u32 place, offset = 0, fine = 0, inside = 0, good = 0;
+    u32 place, fine = 0, inside = 0, good = 0;
     if (pass == 0) {
-      if (buffer) good = if_good(x);
+      if (buffer) good = if_good(s, x->bad);
       place = address_of(x, raw);
       if (m->size > 1) {
         const u32 odd = spv_if(s, spv_compare(s, OpINotEqual, spv_and(s, m->shared ? place : shorter(s, place), N(m->size - 1)), N(0)));
@@ -644,51 +750,48 @@ static void send_by_lane(struct sends *x, const struct gc_step *step, const stru
         for (u32 q = 0; q < results && back != 0; q++)
           for (u32 h = 0; h < (row ? 1 : each); h++) spv_store(s, got[q][h], N(0));
         inside = spv_if(s, within(x, place, m->turned && m->write ? m->last : m->first));
-        offset = place;
+        if (vector && !(m->turned && m->write)) {
+          // (Some of it within and some not: that's rare, and the CPU's.)
+          const u32 part_of = spv_if(s, spv_never(s, within(x, place, m->last)));
+          spv_store(s, x->bad, N(GPU_ODD));
+          spv_fi(s, part_of);
+        }
         place = add64(s, place, x->base);
       }
-      v.at = place;
       if (m->shared) {
         const u32 last = spv_add(s, place, N((m->last + 1) * m->size)), beyond = spv_if(s, spv_compare(s, OpUGreaterThan, last, N(g->a->slm)));
         spv_store(s, x->bad, N(GPU_ODD));
         spv_fi(s, beyond);
-      } else v = look(x, place);
+      } else {
+        // From here on it's the GPU's address.
+        const u32 first = m->first == 0 ? place : add64(s, place, L(m->first * m->size));
+        const u32 away = distance(g, first, (m->last - m->first + 1) * m->size, !vector, m->write || (m->atomic && m->op != A_LOAD), x->bad, x->missing);
+        place = add64(s, place, away);
+      }
       if (twice) {
         spv_store(s, at_there, place);
         spv_store(s, goes, spv_bool(s, true));
-        if (offset_there != 0) spv_store(s, offset_there, offset);
-        if (near_there != 0) spv_store(s, near_there, v.near);
-        if (end_there != 0) spv_store(s, end_there, v.end);
-      } else fine = if_good(x);
-    } else {
-      place = v.at = spv_load(s, kind, at_there);
-      if (offset_there != 0) offset = spv_load(s, T(U64_), offset_there);
-      if (near_there != 0) v.near = spv_load(s, T(U64_), near_there);
-      if (end_there != 0) v.end = spv_load(s, T(U64_), end_there), v.crosses = 1;
-    }
+      } else fine = if_good(s, x->bad);
+    } else place = spv_load(s, kind, at_there);
     for (u32 r = 0; r < rows && (pass == 1 || !twice); r++) {
       // (Words of a row: numbers of 64 bits are two.)
       const u32 far_on = 4 * r * all, by = spv_add(s, spv_shl(s, gl_lane(g), N(2)), N(far_on));
       const u32 there = (r + 1) * all <= words ? 0 : spv_if(s, spv_compare(s, OpULessThan, by, N(4 * words)));
-      const u32 end = longer(s, spv_add(s, m->size == 8 ? spv_and(s, by, N(~7u)) : by, N(m->size)));
-      const u32 part_of = buffer && !m->write ? spv_if(s, compare64(s, OpULessThanEqual, add64(s, offset, end), x->size)) : 0;
       if (m->shared) {
         const u32 word = shared_word(g, spv_shr(s, spv_add(s, place, by), N(2)));
         if (m->write) spv_store(s, word, values[r][0]);
         else spv_store(s, got[r][0], spv_load(s, U, word));
       } else {
-        const u32 where = place_at(x, &v, add64(s, place, longer(s, by)));
+        const u32 where = add64(s, place, longer(s, by));
         if (m->write) spv_poke(s, U, where, values[r][0], 4);
         else spv_store(s, got[r][0], spv_peek(s, U, where, 4));
       }
-      if (part_of != 0) spv_fi(s, part_of);
       if (there != 0) spv_fi(s, there);
     }
     u32 q = 0;
     for (u32 n = m->first; n <= m->last && !row && (pass == 1 || !twice); n++) {
       if (m->some && !(m->mask >> n & 1)) continue;
-      const u32 part_of = buffer && n != m->first && !(m->turned && m->write) ? spv_if(s, within(x, offset, n)) : 0;
-      const u32 where = m->shared ? spv_add(s, place, N(n * m->size)) : place_of(x, &v, n);
+      const u32 where = m->shared ? spv_add(s, place, N(n * m->size)) : n == 0 ? place : add64(s, place, L(n * m->size));
       u32 value[2] = {0};
       for (u32 p = 0; p < (m->atomic ? m->given : m->write); p++) {
         const u32 *const w = values[m->atomic ? p : q];
@@ -700,7 +803,6 @@ static void send_by_lane(struct sends *x, const struct gc_step *step, const stru
         const u32 two = back != 0 && each == 2 ? MAKE(s, OpBitcast, T(V2_), r) : 0;
         for (u32 h = 0; h < each && back != 0; h++) spv_store(s, got[q][h], each == 2 ? part(s, two, h) : r);
       }
-      if (part_of != 0) spv_fi(s, part_of);
       q++;
     }
     if (fine != 0) spv_fi(s, fine);
@@ -759,9 +861,13 @@ void gc_send(struct gc *g, const struct gc_step *step, const struct gc_block *b,
   // (It may be in a loop: what was wrong the last time has stopped the thread.)
   if (g->missing == 0) g->missing = spv_local_of(s, T(U64_), L(0));
   x->missing = g->missing;
-  if (!m->shared && m->how != FLAT && !(m->how == SLOT && i->extended >> 24 == STATELESS)) {
-    find_buffer(x);
+  bool known;
+  u32 which;
+  x->more = N(m->write || (m->atomic && m->op != A_LOAD));
+  if (names_buffer(g, step, m, &known, &which)) {
+    find_buffer(x, step, known, which);
     stop_if_bad(x, b, k);
+    x->more = N(m->write || (m->atomic && m->op != A_LOAD));
   }
 
   // Addresses, and the numbers that are sent, where a loop finds them.
