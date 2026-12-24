@@ -123,7 +123,8 @@ static void make(struct plan *p, struct worker *w, const struct user *user, cons
   p->array = s->array;
   p->samples = s->samples;
   p->width = s->width;
-  p->stales = s->type != TYPE_BUFFER;
+  // (Who asks how large it is reads nothing of it.)
+  p->stales = s->type != TYPE_BUFFER && k->kind != ASK_SIZE && k->kind != ASK_MCS;
   p->noted = surface_noting(s->type == TYPE_3D ? 0 : s->first_layer, s->first_level);
 
   // What sampler.c has something to say of, and what isn't done here.

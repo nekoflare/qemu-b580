@@ -334,7 +334,7 @@ void surface_resolved(struct worker *w, const struct surface *s, u32 z, u32 leve
     if (p >= all && (u64)(p - all) < VRAM) vram_compressed(w->x->c, (u64)(p - all), PAGE, false);
   }
 }
-void written_to(struct context *x, const struct surface *s, u32 z, u32 level) {
+void written_to(struct context *x, const struct surface *s, u32 z, u32 level, bool by_port) {
   u64 from, to;
   if (!stretch(s, z, level, &from, &to)) return;
   pthread_mutex_lock(&caches);
@@ -342,6 +342,7 @@ void written_to(struct context *x, const struct surface *s, u32 z, u32 level) {
     if (x->written[i].from == from && x->written[i].to == to) {
       if (!x->written[i].unflushed) x->written[i].draw = x->draws;
       x->written[i].unflushed = true;
+      x->written[i].by_port = by_port;
       pthread_mutex_unlock(&caches);
       return;
     }
@@ -350,7 +351,7 @@ void written_to(struct context *x, const struct surface *s, u32 z, u32 level) {
     memmove(&x->written[0], &x->written[1], (WRITTEN - 1) * sizeof x->written[0]);
     x->written_n--;
   }
-  x->written[x->written_n++] = (struct written){from, to, true, x->draws};
+  x->written[x->written_n++] = (struct written){from, to, true, by_port, x->draws};
   pthread_mutex_unlock(&caches);
 }
 const char *written_stale(const struct context *x, const struct surface *s, u32 z, u32 level) {
@@ -359,20 +360,22 @@ const char *written_stale(const struct context *x, const struct surface *s, u32 
   pthread_mutex_lock(&caches);
   for (u32 i = 0; i < x->written_n && found == NULL; i++)
     if (at >= x->written[i].from && at < x->written[i].to && x->written[i].draw != x->draws) found = &x->written[i];
-  const bool unflushed = found != NULL && found->unflushed;
+  const bool unflushed = found != NULL && found->unflushed, by_port = found != NULL && found->by_port;
   pthread_mutex_unlock(&caches);
   if (found == NULL) return NULL;
+  if (unflushed && by_port)
+    return "is still in the data port's cache (PIPE_CONTROL's HDC Pipeline Flush, with a command streamer stall, has to come first)";
   return unflushed ? "is still in the render cache (PIPE_CONTROL's Render Target Cache Flush, with a command streamer stall and a write "
                           "after it, has to come first)"
                         : "was written back, but the sampler still has what was there before (PIPE_CONTROL's Texture Cache Invalidation has to "
                           "come first)";
 }
 /** Caches are written back (what's in memory only once the pipeline has come to its end, too), or forget. */
-static void caches_do(struct context *x, bool written_back, bool texture_forgets) {
+static void caches_do(struct context *x, bool written_back, bool ports, bool texture_forgets) {
   u32 n = 0;
   for (u32 i = 0; i < x->written_n; i++) {
     struct written *t = &x->written[i];
-    if (written_back) t->unflushed = false;
+    if (t->by_port ? ports : written_back) t->unflushed = false;
     if (texture_forgets && !t->unflushed) continue;
     x->written[n++] = *t;
   }
@@ -387,7 +390,9 @@ void render_flush(struct card *c, const struct job *j, u32 flags0, u32 flags1) {
   if (on(w, PC_StateCacheInvalidationEnable)) x->walked = false;
   const bool flushed = on(w, PC_RenderTargetCacheFlushEnable) || on(w, PC_DepthCacheFlushEnable);
   const bool stalls = on(w, PC_CommandStreamerStallEnable) || on(w, PC_DepthStallEnable) || get(w, PC_PostSyncOperation) != 0;
-  caches_do(x, flushed && stalls, on(w, PC_TextureCacheInvalidationEnable));
+  // (Bit 5 of the second word is the DC flush. Which of the three a write of an image needs isn't known for sure: any of them will do here.)
+  const bool ports = on(w, PC_HDCPipelineFlushEnable) || on(w, PC_UntypedDataPortCacheFlushEnable) || (flags1 & BIT(5));
+  caches_do(x, flushed && stalls, ports && stalls, on(w, PC_TextureCacheInvalidationEnable));
 }
 /** RESOURCE_BARRIER, Xe2's own: one stage waits for others, whose caches are written back or forget (anv: emit_resource_barrier()). */
 static void barrier(struct context *x, const u32 *w) {
@@ -400,7 +405,8 @@ static void barrier(struct context *x, const u32 *w) {
   if ((whose & BIT(27)) && !(FIELD(stages, 23, 12) & 16))
     say(x->c, NOTE, "%s: RESOURCE_BARRIER has the vertex fetcher's cache forget without waiting for the geometry stage: workaround 18037648410 wants that",
         x->job.who);
-  caches_do(x, whose & (BIT(22) | BIT(23)), whose & BIT(25));
+  // (Which bit is the data port's isn't known here.)
+  caches_do(x, whose & (BIT(22) | BIT(23)), true, whose & BIT(25));
 }
 
 // ---------------------------------------------------------------- commands

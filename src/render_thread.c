@@ -145,8 +145,8 @@ bool thread_run(struct worker *w, struct thread *t, bool *waits) {
 void surfaces_forget(struct worker *w) {
   for (u32 i = 0; i < COUNT(w->surfaces->seen); i++) w->surfaces->seen[i].at = 0;
 }
-void written_to_once(struct worker *w, const struct surface *s, u32 z, u32 level) {
-  if (read_once(w, s, z, level)) written_to(w->x, s, z, level);
+void written_to_once(struct worker *w, const struct surface *s, u32 z, u32 level, bool by_port) {
+  if (written_once(w, s, z, level)) written_to(w->x, s, z, level, by_port);
 }
 const struct surface *surface_by(struct worker *w, const struct shader *s, const struct message *m, u32 slot, const char *what) {
   struct card *c = w->x->c;
@@ -181,7 +181,7 @@ const struct surface *surface_in(struct worker *w, const struct shader *s, u64 a
       memcmp(w->surfaces->seen[i].state, state, sizeof state) == 0) {
     // (As an earlier draw had it.)
     w->surfaces->seen[i].at = at + 1;
-    w->surfaces->seen[i].noted = 0;
+    w->surfaces->seen[i].noted = w->surfaces->seen[i].written = 0;
     return &w->surfaces->seen[i].s;
   }
   char who[96];
@@ -189,7 +189,7 @@ const struct surface *surface_in(struct worker *w, const struct shader *s, u64 a
   bool nothing = true;
   for (int k = 0; k < 16; k++) nothing &= state[k] == 0;
   w->surfaces->seen[i].at = w->surfaces->seen[i].last = at + 1;
-  w->surfaces->seen[i].noted = 0;
+  w->surfaces->seen[i].noted = w->surfaces->seen[i].written = 0;
   w->surfaces->seen[i].good = false;
   memcpy(w->surfaces->seen[i].state, state, sizeof state);
   if (nothing) {

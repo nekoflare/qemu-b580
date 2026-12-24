@@ -134,6 +134,7 @@ int main(int n, char **args) {
   else if (strcmp(c->o.rom, "none") == 0) c->o.rom = NULL;
 
   card_new(c);
+  gpu_start(c);
   const int e = vfu_listen(c, c->o.socket);
   if (e != 0) {
     fprintf(stderr, "b580: %s: %s\n", c->o.socket, strerror(e));
@@ -192,5 +193,6 @@ int main(int n, char **args) {
   unlink(c->o.socket);
   say_summary(c, true);
   gpu_summary(c);
+  gpu_end(c);
   return 0;
 }

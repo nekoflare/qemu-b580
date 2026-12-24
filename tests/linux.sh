@@ -12,7 +12,8 @@
 #   test=frame   a frame as games have it, tests/mesa/frame.c, by iris; test=gl,frame,vulkan: one after the other;
 #   test=PROGRAM another of the root's; EXTRA=FOLDER puts all that's in there into it (tests/render_linux.sh).
 # What they leave in /tmp, pictures above all, is in tmp/NAME-files then.
-# CARD_OPTIONS are the card's ("--record tmp/FOLDER").
+# CARD_OPTIONS are the card's ("--record tmp/FOLDER"). VM_QUEUE and CARD_QUEUE, from the environment, are commands that are given the machine
+# and the card to run, and wait for their turn ("gpu.sh", where the host's GPU is for one at a time).
 # MODULES="mei-gsc mtd-intel-dg" loads more than xe. What came of it: tmp/NAME-serial.txt (the guest's log), tmp/NAME-card.txt
 # (what the card said), tmp/NAME-monitor.ppm (what's on the monitor in the end).
 cd "$(dirname "$0")/.." || exit 1
@@ -33,7 +34,7 @@ own() {
   done
 }
 case " ${*//,/ test=} " in
-*" test=store "*) cc -static -I/usr/include/libdrm -o "$R/store" tests/linux/store.c ;;
+*" test=store "*) cc -static -I/usr/include/libdrm -o "$R/store" tests/linux/store.c ;;&
 *" test=gl "* | *" test=zink "* | *" test=frame "*) cc -Wno-unused-result -o "$R/gl" tests/mesa/gl.c -lEGL -lOpenGL -lm
   cc -o "$R/frame" tests/mesa/frame.c -lEGL -lOpenGL -lm
   own "$R/gl" /usr/lib/libEGL_mesa.so.0 /usr/lib/gbm/dri_gbm.so /usr/share/glvnd/egl_vendor.d/50_mesa.json ;;&
@@ -54,9 +55,11 @@ while read -r m; do cp "$m" "$R/modules/"; echo "${m##*/}"; done < "tmp/$N-modul
 # (A disk for what comes back: an archive, from its first byte on.)
 truncate -s 0 "tmp/$N-files.img"; truncate -s 1G "tmp/$N-files.img"
 rm -f "tmp/$N-serial.txt" "tmp/$N-monitor.ppm" "tmp/$N.sock"
-NO_COLOR=1 ${B580:-./b580} --verbose --picture "tmp/$N-end.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$!
+NO_COLOR=1 $CARD_QUEUE ${B580:-./b580} --verbose --picture "tmp/$N-end.ppm" ${CARD_OPTIONS} "tmp/$N.sock" 2> "tmp/$N-card.txt" & CARD=$! JOB=$!
 trap 'kill $CARD $WATCH 2>/dev/null' EXIT
-for _ in $(seq 50); do [ -S "tmp/$N.sock" ] && break; sleep 0.05; done
+until [ -S "tmp/$N.sock" ]; do kill -0 $CARD 2>/dev/null || { cat "tmp/$N-card.txt"; exit 1; }; sleep 0.05; done
+# (What it was given to may still be there, and the card its child, whose signals aren't handed on.)
+[ ! "$CARD_QUEUE" ] || CARD=$(pgrep -P $CARD || echo $CARD)
 # Before it powers off, and the display with it, init asks for a picture.
 (until grep -qa 'init: a picture' "tmp/$N-serial.txt" 2>/dev/null; do sleep 0.1; done; kill -USR1 $CARD; sleep 0.5
  cp "tmp/$N-end.ppm" "tmp/$N-monitor.ppm") & WATCH=$!
@@ -68,7 +71,7 @@ $VM_QUEUE timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm 
   -drive "if=virtio,format=raw,file=tmp/$N-files.img" -kernel "$K/vmlinuz" -initrd "tmp/$N-initrd.img" \
   -append "console=tty0 console=ttyS0 loglevel=8 log_buf_len=8M drm.debug=0x6 panic=-1 $*"
 E=$?; kill $WATCH 2>/dev/null; [ $E != 124 ] || echo "it hadn't ended after $S s"
-kill $CARD 2>/dev/null; wait $CARD; trap - EXIT
+kill $CARD 2>/dev/null; wait $JOB; trap - EXIT
 (cd "tmp/$N-files" && [ "$(head -c 6 "../$N-files.img" | tr -d '\0')" ] && cpio -i --quiet --no-absolute-filenames < "../$N-files.img")
 rm -f "tmp/$N-files/compute.spv.h"
 rm -rf "$R" "tmp/$N-initrd.img" "tmp/$N-end.ppm" "tmp/$N-files.img"; rmdir "tmp/$N-files" 2>/dev/null

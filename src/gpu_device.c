@@ -8,12 +8,14 @@
 // at a low priority, so that the desktop's own drawing comes first.
 #define _GNU_SOURCE
 #include "gpu_device.h"
+#include "gpu_cache.h"
+#include "guc.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #if __has_include(<vulkan/vulkan_core.h>)
 #include <dlfcn.h>
-#include <pthread.h>
+#include <time.h>
 #include <vulkan/vulkan_core.h>
 
 /** How long something may take before it counts as lost. (The kernel's driver gives up earlier, and says so.) */
@@ -23,6 +25,7 @@ _Static_assert(sizeof(struct gpu_push) <= PUSH_MOST, "push constants don't fit")
   f(DestroyDevice) f(GetDeviceQueue) f(CreateBuffer) f(DestroyBuffer) f(GetBufferMemoryRequirements) f(AllocateMemory) f(FreeMemory) \
   f(BindBufferMemory) f(MapMemory) f(GetBufferDeviceAddress) f(CreateShaderModule) f(DestroyShaderModule) f(CreatePipelineLayout)    \
   f(DestroyPipelineLayout) f(CreateComputePipelines) f(DestroyPipeline) f(CreateCommandPool) f(DestroyCommandPool)                   \
+  f(CreatePipelineCache) f(DestroyPipelineCache) f(GetPipelineCacheData)                                                             \
   f(AllocateCommandBuffers) f(BeginCommandBuffer) f(EndCommandBuffer) f(ResetCommandBuffer) f(CmdPipelineBarrier) f(CmdCopyBuffer)   \
   f(CmdBindPipeline) f(CmdPushConstants) f(CmdDispatch) f(CreateSemaphore) f(DestroySemaphore) f(WaitSemaphores) f(QueueSubmit)      \
   f(CreateQueryPool) f(DestroyQueryPool) f(CmdResetQueryPool) f(CmdWriteTimestamp) f(GetQueryPoolResults) f(DeviceWaitIdle)          \
@@ -54,8 +57,21 @@ struct gpu_device {
   bool together, began;
   const char *_Atomic lost;
   _Atomic u32 mistakes;
+  /** What the driver is, for what's kept of it on disk. */
+  struct maker {
+    u32 vendor, device, version, push;
+    u8 uuid[VK_UUID_SIZE];
+  } maker;
+  /** Pipelines: how many were on disk, how many weren't, and how long those took, in ns. */
+  _Atomic u32 kept, compiled;
+  _Atomic u64 compiling;
 };
 
+static u64 clock_ns(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (u64)t.tv_sec * 1000000000 + (u64)t.tv_nsec;
+}
 static bool fine(struct gpu_device *d, VkResult r, const char *what) {
   if (r == VK_SUCCESS) return true;
   if (r == VK_ERROR_DEVICE_LOST || r == VK_TIMEOUT) d->lost = what;
@@ -285,6 +301,8 @@ static bool device(struct gpu_device *d, const char *name, char *why, size_t n) 
   snprintf(d->name, sizeof d->name, "%s", p.properties.deviceName);
   d->cpu = p.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU;
   d->tick = (double)p.properties.limits.timestampPeriod;
+  d->maker = (struct maker){p.properties.vendorID, p.properties.deviceID, p.properties.driverVersion, PUSH_MOST, {0}};
+  memcpy(d->maker.uuid, p.properties.pipelineCacheUUID, VK_UUID_SIZE);
   if (p.properties.apiVersion < VK_API_VERSION_1_3) {
     snprintf(why, n, "%s has no Vulkan 1.3", d->name);
     return false;
@@ -492,6 +510,43 @@ void gpu_buffer_free(struct gpu_device *d, struct gpu_buffer *b) {
 
 // ------------------------------------------------------------- pipelines
 
+/** What a pipeline is called on disk: by all that it comes from. */
+static void name_of(const struct gpu_device *d, const u32 *words, u32 count, u32 subgroup, const u32 *constants, u32 constants_n, u8 name[32]) {
+  struct {
+    struct maker maker;
+    u32 subgroup, count, constants_n, constants[8];
+    u8 words[32];
+  } all;
+  memset(&all, 0, sizeof all);
+  all.maker = d->maker;
+  all.subgroup = subgroup;
+  all.count = count;
+  all.constants_n = constants_n;
+  if (constants_n != 0) memcpy(all.constants, constants, constants_n * 4);
+  sha256(words, count * 4ull, all.words);
+  sha256(&all, sizeof all, name);
+}
+/** Whether that's of this driver, as Vulkan has it say at the beginning: a driver is to look, too, but some would rather crash. */
+static bool of_driver(const struct gpu_device *d, const void *data, u64 n) {
+  VkPipelineCacheHeaderVersionOne h;
+  if (n < sizeof h) return false;
+  memcpy(&h, data, sizeof h);
+  return h.headerSize == sizeof h && h.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE && h.vendorID == d->maker.vendor && h.deviceID == d->maker.device &&
+         memcmp(h.pipelineCacheUUID, d->maker.uuid, VK_UUID_SIZE) == 0;
+}
+static void keep(struct gpu_device *d, VkPipelineCache cache, const u8 name[32]) {
+  size_t n = 0;
+  if (d->GetPipelineCacheData(d->device, cache, &n, NULL) != VK_SUCCESS || n <= sizeof(VkPipelineCacheHeaderVersionOne) + 16) return;
+  void *const data = malloc(n);
+  // (Some keep nothing, llvmpipe for one.)
+  if (data != NULL && d->GetPipelineCacheData(d->device, cache, &n, data) == VK_SUCCESS && of_driver(d, data, n)) gpu_cache_put(name, data, n);
+  free(data);
+}
+void gpu_device_pipelines(const struct gpu_device *d, u32 *kept, u32 *compiled, u64 *ns) {
+  *kept = d->kept;
+  *compiled = d->compiled;
+  *ns = d->compiling;
+}
 struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u32 count, u32 subgroup, const u32 *constants, u32 constants_n) {
   if (d->lost != NULL) return NULL;
   const VkShaderModuleCreateInfo info = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = count * 4ull, .pCode = words};
@@ -503,16 +558,38 @@ struct gpu_pipeline *gpu_pipeline_new(struct gpu_device *d, const u32 *words, u3
   if (constants_n > COUNT(each)) bug("a shader has too many constants");
   for (u32 n = 0; n < constants_n; n++) each[n] = (VkSpecializationMapEntry){n, n * 4, 4};
   const VkSpecializationInfo special = {constants_n, each, constants_n * 4, constants};
+  // What it was compiled to an earlier time, if that's there.
+  u8 name[32];
+  u64 n = 0;
+  name_of(d, words, count, subgroup, constants, constants_n, name);
+  void *const data = gpu_cache_get(name, &n);
+  const bool old = data != NULL && of_driver(d, data, n);
+  const VkPipelineCacheCreateInfo from = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, .initialDataSize = old ? n : 0, .pInitialData = old ? data : NULL};
+  VkPipelineCache cache = VK_NULL_HANDLE;
+  if (d->CreatePipelineCache(d->device, &from, NULL, &cache) != VK_SUCCESS) cache = VK_NULL_HANDLE;
+  free(data);
+  VkPipelineCreationFeedback did = {0}, part = {0};
+  const VkPipelineCreationFeedbackCreateInfo feedback = {.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO, .pPipelineCreationFeedback = &did,
+                                                         .pipelineStageCreationFeedbackCount = 1, .pPipelineStageCreationFeedbacks = &part};
   const VkComputePipelineCreateInfo pipeline = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .pNext = &feedback,
       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = subgroup != 0 ? &size : NULL,
                 .flags = subgroup != 0 ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
                 .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module, .pName = "main",
                 .pSpecializationInfo = constants_n != 0 ? &special : NULL},
       .layout = d->layout};
   VkPipeline made = VK_NULL_HANDLE;
-  const bool good = fine(d, d->CreateComputePipelines(d->device, VK_NULL_HANDLE, 1, &pipeline, NULL, &made), "making a pipeline");
+  const u64 began = clock_ns();
+  const bool good = fine(d, d->CreateComputePipelines(d->device, cache, 1, &pipeline, NULL, &made), "making a pipeline");
   d->DestroyShaderModule(d->device, module, NULL);
+  if (good && old && (did.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0) d->kept++;
+  else if (good) {
+    d->compiled++;
+    d->compiling += clock_ns() - began;
+    if (cache != VK_NULL_HANDLE) keep(d, cache, name);
+  }
+  if (cache != VK_NULL_HANDLE) d->DestroyPipelineCache(d->device, cache, NULL);
   return good ? (struct gpu_pipeline *)made : NULL;
 }
 void gpu_pipeline_free(struct gpu_device *d, struct gpu_pipeline *p) {
@@ -608,6 +685,7 @@ const char *gpu_device_lost(const struct gpu_device *d) { return "there's none";
 void gpu_device_lose(struct gpu_device *d, const char *why) {}
 u32 gpu_device_mistakes(const struct gpu_device *d) { return 0; }
 bool gpu_device_is_cpu(const struct gpu_device *d) { return false; }
+void gpu_device_pipelines(const struct gpu_device *d, u32 *kept, u32 *compiled, u64 *ns) { *kept = *compiled = 0, *ns = 0; }
 bool gpu_buffer_new(struct gpu_device *d, struct gpu_buffer *b, u64 size, enum gpu_home home) { return false; }
 bool gpu_buffer_import(struct gpu_device *d, struct gpu_buffer *b, void *at, u64 size) { return false; }
 void gpu_buffer_free(struct gpu_device *d, struct gpu_buffer *b) {}
