@@ -170,6 +170,8 @@ struct thread {
   unit_fn *gateway;
   /** Bindless dispatch (7) and ray tracing (8). */
   unit_fn *rays;
+  /** Typed memory (13), atomics too: tiles and formats are render.c's. */
+  unit_fn *typed;
   u32 notified;
 
   // How far it is.
@@ -195,7 +197,10 @@ void eu_new(struct card *c);
 void eu_begin(struct thread *t);
 /** Puts n bytes where register `grf` begins, `at` bytes on. */
 void eu_give(struct thread *t, u32 grf, u32 at, const void *from, u32 n);
-/** Goes on with it, for at most so many instructions. */
+/**
+ * Goes on with it, for at most so many instructions. Several of the host's threads may be in here at once (the pixels of a draw), each
+ * with a thread of its own: whatever else is written to needs a lock. (say() has one.) eu_look() is only called by the main one.
+ */
 enum ran eu_run(struct card *c, struct thread *t, u64 most);
 /** To be called before each draw and each dispatch: instructions in memory may be others than the last time. */
 void eu_look(struct card *c);

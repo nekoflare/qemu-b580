@@ -1,6 +1,8 @@
 // What's said of a driver's mistakes. The same words are said once, and
 // counted: a driver that polls a register that sleeps would fill the screen.
+// (With a lock, as a draw's pixels are several threads' work.)
 #include "b580.h"
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,13 +23,7 @@ static const char *const KINDS[] = {
 static const char *const COLORS[] = {
     [WRONG] = "\033[31m", [DANGER] = "\033[1;37;41m", [UNKNOWN] = "\033[33m", [NOTE] = "\033[2m"};
 
-void say(struct card *c, enum kind kind, const char *fmt, ...) {
-  if (kind == NOTE && !c->o.verbose) return;
-  char words[WORDS];
-  va_list args;
-  va_start(args, fmt);
-  vsnprintf(words, sizeof words, fmt, args);
-  va_end(args);
+static void tell(struct card *c, enum kind kind, const char *words) {
   if (c->said == NULL) c->said = calloc(1, sizeof *c->said);
   struct said *s = c->said;
   for (int i = 0; i < s->n; i++)
@@ -44,6 +40,19 @@ void say(struct card *c, enum kind kind, const char *fmt, ...) {
     c->stopped = true;
     fprintf(stderr, "             the card stops here (--fatal)\n");
   }
+}
+
+void say(struct card *c, enum kind kind, const char *fmt, ...) {
+  if (kind == NOTE && !c->o.verbose) return;
+  char words[WORDS];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(words, sizeof words, fmt, args);
+  va_end(args);
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&lock);
+  tell(c, kind, words);
+  pthread_mutex_unlock(&lock);
 }
 
 void say_summary(struct card *c) {
