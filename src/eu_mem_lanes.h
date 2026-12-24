@@ -572,9 +572,10 @@ INLINE bool load_same(struct card *c, struct thread *t, struct sending *m, u32 m
   u32 in = first + (u32)m->more;
   if (where == BYTES && m->sfid == TO_SLM) in &= 0xffffff;
   if (where != MEMORY && UNLIKELY(to.size < span || in > to.size - span)) return false;
-  const u8 *p = (const u8 *)to.at + in;
+  // (Of the host's memory only if it's bytes that are here.)
+  const u64 va = to.at + (where == MEMORY ? far : in);
+  const u8 *p = (const u8 *)va;
   if (where != BYTES) {
-    const u64 va = to.at + (where == MEMORY ? far : in);
     const u8 *const page = page_there(c, t, va, false);
     if (UNLIKELY(page == NULL || va % PAGE + span > PAGE)) return false;
     p = page + va % PAGE;
