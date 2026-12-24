@@ -172,6 +172,8 @@ const char *eu_decode(const u32 *words, struct inst *i);
 bool eu_uncompact(const u32 *from, u32 *to);
 /** NULL, or why the hardware doesn't do it as it's written. */
 const char *eu_refuses(const struct inst *i, u32 grfs);
+/** NULL, or what of it nobody knows. */
+const char *eu_wonders(const struct inst *i);
 /** Two that lie one right after the other: NULL, or what goes wrong between them. */
 const char *eu_quarrel(const struct inst *a, const struct inst *b);
 /** As text, as Mesa's gentool writes them. */

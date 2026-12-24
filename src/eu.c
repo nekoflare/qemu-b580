@@ -187,6 +187,8 @@ static struct step *make_step(struct card *c, struct thread *t, struct code_page
     i->dst.sub = i->src[0].sub = i->src[1].sub = i->src[2].sub = 0;
   const char *const refused = eu_refuses(i, t->grfs);
   if (refused != NULL) eu_say(c, t, s, WRONG, "%s", refused);
+  const char *const wonder = eu_wonders(i);
+  if (wonder != NULL) eu_say(c, t, s, UNKNOWN, "%s", wonder);
 
   s->special = i->form == FORM_SEND || i->form == FORM_BRANCH || i->form == FORM_NOP || i->form == FORM_DPAS || i->op == OP_SYNC;
   for (u32 k = 0; k < i->sources && !s->special; k++) {
@@ -243,7 +245,7 @@ static void mark(struct thread *t, u32 at, u32 n) {
 void eu_give(struct thread *t, u32 grf, u32 at, const void *from, u32 n) {
   if (grf >= GRFS || at > GRFS * GRF_BYTES || n > GRFS * GRF_BYTES || grf * GRF_BYTES + at + n > GRFS * GRF_BYTES)
     bug("%u bytes for register %u, from byte %u on", n, grf, at);
-  memcpy(t->grf[grf] + at, from, n);
+  memcpy(registers(t) + grf * GRF_BYTES + at, from, n);
   mark(t, grf * GRF_BYTES + at, n);
 }
 static bool written(const struct thread *t, u32 at) { return t->written[at / 64] >> (at % 64) & 1; }
@@ -308,16 +310,17 @@ static u32 predicated(const struct thread *t, const struct step *s) {
 
 // ---------------------------------------------------------------- looking closely
 
+static void look_at_flag(struct run *r, struct step *s) {
+  const struct inst *const i = &s->i;
+  if (i->predicate != P_NONE && r->active != 0 && !written(r->t, ARF0 + FLAGS + i->flag * 2 + i->first / 8))
+    eu_say(r->c, r->t, s, WRONG, "its predicate is a flag that nothing was written to");
+}
 /** Whether what's read was ever written. */
 static void look_at_sources(struct run *r, struct step *s, u32 mask) {
   struct thread *const t = r->t;
   const struct inst *const i = &s->i;
   u16 at[256];
   if (mask == 0) return;
-  if (i->predicate != P_NONE) {
-    const u32 f = ARF0 + FLAGS + i->flag * 2 + i->first / 8;
-    if (!written(t, f)) eu_say(r->c, t, s, WRONG, "its predicate is a flag that nothing was written to");
-  }
   for (u32 k = 0; k < i->sources; k++) {
     // (Something xor itself is 0, whatever it was.)
     if (i->op == OP_XOR && k == 0 && i->src[0].file == GRF && memcmp(&i->src[0], &i->src[1], sizeof i->src[0]) == 0) return;
@@ -372,9 +375,9 @@ static bool flow(struct run *r, struct step *s, u32 mask) {
   bool jumps = false;
   switch (i->op) {
   case OP_JMPI:
-    // (All go, or none; and from what's next on.)
+    // (All go, or none. Until Gfx12 it was from what's next on, now from itself: as Intel's assembler, iga64, has it for either.)
     if (mask & 1) {
-      to = i->src[0].file == IMM ? next + (u32)i->jip : next + jip - ip;
+      to = jip;
       jumps = true;
     }
     for (u32 m = r->active; m != 0; m &= m - 1) t->at[__builtin_ctz(m)] = to;
@@ -536,7 +539,7 @@ static bool send(struct run *r, struct step *s, u32 mask) {
       sent.used[1] = 0;
     }
     const char *const early = eu_board_step(mine->board, t, i, mask, &sent);
-    if (early != NULL) eu_say(r->c, t, s, WRONG, "%s: it may get what was there before", early);
+    if (early != NULL) eu_say(r->c, t, s, WRONG, "%s", early);
     // Of a payload only what lanes that run have is looked at, where that's known: of memory's.
     if (memory && !fence && mask != 0)
       for (u32 k = 0; k < 2; k++) {
@@ -727,9 +730,10 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most) {
         if (why != NULL) eu_say(c, t, s, WRONG, "%s", why);
       }
       r.before = i->form == FORM_NOP || i->op != OP_SYNC ? s : r.before;
+      look_at_flag(&r, s);
       if (i->form != FORM_SEND && i->form != FORM_BRANCH && i->form != FORM_NOP && i->form != FORM_DPAS && i->op != OP_SYNC) {
         const char *const early = eu_board_step(mine->board, t, i, mask, NULL);
-        if (early != NULL) eu_say(c, t, s, WRONG, "%s: it may get what was there before", early);
+        if (early != NULL) eu_say(c, t, s, WRONG, "%s", early);
         look_at_sources(&r, s, mask);
       }
       if (t->ran > LONG_ENOUGH && c->o.shaders != SHADERS_ALL) t->close = r.close = false;

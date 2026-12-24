@@ -75,37 +75,37 @@ static bool read_early(struct board *b, u32 at, u32 pipe, const char *who, u32 n
   char what[40];
   what[0] = 0;
   for (u32 k = 0; k < TOKENS && what[0] == 0; k++)
-    if (within(b->tokens[k].to, at)) snprintf(what, sizeof what, "what $%u gives", k);
+    if (within(b->tokens[k].to, at)) snprintf(what, sizeof what, "{$%u.dst}", k);
   if (what[0] == 0) {
     const u32 w = b->writer[at];
     if (!pending(b, at) || (w == pipe && known(at))) return false;
-    snprintf(what, sizeof what, "%c@%u", NAMES[w], b->begun[w] + 1 - b->wrote[at]);
+    snprintf(what, sizeof what, "{%c@%u}", NAMES[w], b->begun[w] + 1 - b->wrote[at]);
   }
   snprintf(b->words, sizeof b->words, who, n);
   const size_t used = strlen(b->words);
-  snprintf(b->words + used, sizeof b->words - used, " has to wait for %s", what);
+  snprintf(b->words + used, sizeof b->words - used, " has to wait (%s): it may get what was there before", what);
   return true;
 }
 static bool written_early(struct board *b, u32 at, u32 pipe) {
   for (u32 k = 0; k < TOKENS; k++) {
     if (within(b->tokens[k].to, at)) {
-      snprintf(b->words, sizeof b->words, "what it writes has to wait for $%u, which writes there too", k);
+      snprintf(b->words, sizeof b->words, "what it writes has to wait for what writes there too ({$%u.dst}): that may come after it", k);
       return true;
     }
     if (within(b->tokens[k].from[0], at) || within(b->tokens[k].from[1], at)) {
-      snprintf(b->words, sizeof b->words, "what it writes has to wait until $%u has read what was there", k);
+      snprintf(b->words, sizeof b->words, "what it writes has to wait until what was there has been read ({$%u.src}): that may get the new", k);
       return true;
     }
   }
   const u32 w = b->writer[at];
   if (w != pipe && pending(b, at)) {
-    snprintf(b->words, sizeof b->words, "what it writes has to wait for %c@%u, which writes there too", NAMES[w],
+    snprintf(b->words, sizeof b->words, "what it writes has to wait for what writes there too ({%c@%u}): that may come after it", NAMES[w],
              b->begun[w] + 1 - b->wrote[at]);
     return true;
   }
   for (u32 p = FLOATS; p < PIPES; p++)
     if (p != pipe && b->read[p][at] > b->done[p] && b->read[p][at] + SURE[p] > b->begun[p]) {
-      snprintf(b->words, sizeof b->words, "what it writes has to wait until %c@%u has read what was there", NAMES[p],
+      snprintf(b->words, sizeof b->words, "what it writes has to wait until what was there has been read ({%c@%u}): that may get the new", NAMES[p],
                b->begun[p] + 1 - b->read[p][at]);
       return true;
     }

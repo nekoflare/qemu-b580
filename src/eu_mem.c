@@ -339,11 +339,17 @@ bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct me
     eu_say(c, t, s, WRONG, "a vector for each lane has 4 numbers at most, 8 for the URB");
     return true;
   }
-  // Registers that a number for each lane takes: as for 16 lanes, or for 32.
-  const u32 slots = lanes > 16 ? 32 : 16;
-  const u32 step = turned ? 0 : (slots * room + 63) / 64 * 64, addresses = turned ? 1 : (slots * address + 63) / 64;
-  const u32 total = turned ? (many * room + 63) / 64 : many * step / 64;
-  const u32 given = atomics ? (op == A_SWAP_IF || op == A_FSWAP_IF ? 2 : op == ADD_ONE || op == SUB_ONE || op == A_LOAD ? 0 : 1) * step / 64 : write ? total : 0;
+  // Registers that a number for each lane takes: as for 16 lanes, or for 32. Mesa counts by the lanes there are if they're
+  // fewer (lsc_msg_addr_len()), so that 8 of 64 bits are one register: that's so here, too, if the message is no longer than that.
+  u32 slots = lanes > 16 ? 32 : 16, step, addresses, total, given;
+  for (;; slots = 8) {
+    step = turned ? 0 : (slots * room + 63) / 64 * 64;
+    addresses = turned ? 1 : (slots * address + 63) / 64;
+    total = turned ? (many * room + 63) / 64 : many * step / 64;
+    given = atomics ? (op == A_SWAP_IF || op == A_FSWAP_IF ? 2 : op == ADD_ONE || op == SUB_ONE || op == A_LOAD ? 0 : 1) * step / 64 : write ? total : 0;
+    if (lanes > 8 || turned || slots == 8) break;
+    if (m->from_grfs[0] >= addresses && m->from_grfs[1] >= given && (write || m->to == NULL || m->to_grfs >= total)) break;
+  }
   if (m->from_grfs[0] < addresses) {
     eu_say(c, t, s, WRONG, "%u registers of addresses, where %u are needed", m->from_grfs[0], addresses);
     return false;

@@ -2,8 +2,9 @@
 // lane after the other, on instructions made at random; and shaders of a few
 // instructions each (eu_code.txt), with what has to come of them.
 //
-//   eu            all of it
-//   eu speed      how many instructions a second
+//   eu                all of it
+//   eu N              with N instructions at random
+//   eu N NAME         only shaders whose name has that in it
 #include "../src/eu.h"
 #include <math.h>
 #include <stdio.h>
@@ -12,14 +13,24 @@
 
 static int failures, checks;
 static char last[400];
-static int said[4];
+/** Of the shader that runs: what it's to say, and which of that was said. */
+static char expected[4][100];
+static u32 expected_n, matched;
+static bool listening;
+static void check(bool good, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 /** (The card's own say() would need the card.) */
 void say(struct card *c, enum kind kind, const char *fmt, ...) {
   va_list args;
   va_start(args, fmt);
   vsnprintf(last, sizeof last, fmt, args);
   va_end(args);
-  said[kind]++;
+  if (!listening) return;
+  for (u32 n = 0; n < expected_n; n++) {
+    if (strstr(last, expected[n]) == NULL) continue;
+    matched |= BIT(n);
+    return;
+  }
+  check(false, "it says: %s", last);
 }
 _Noreturn void bug(const char *fmt, ...) {
   va_list args;
@@ -31,7 +42,6 @@ _Noreturn void bug(const char *fmt, ...) {
 }
 u64 now_ns(struct card *c) { return 1000; }
 
-static void check(bool good, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static void check(bool good, const char *fmt, ...) {
   checks++;
   if (good || failures++ > 20) return;
@@ -240,13 +250,189 @@ static void both_ways(u32 many) {
   check(fast > many / 40, "only %u of %u instructions were done sixteen lanes at once", fast, many);
   static const u8 WANTED[] = {OP_ADD, OP_MUL, OP_MAD, OP_MOV, OP_SEL, OP_CMP, OP_AND, OP_SHL, OP_SHR, OP_ASR, OP_FRC, OP_MATH, OP_BFE, OP_BFN, OP_CSEL, OP_LZD};
   for (u32 n = 0; n < COUNT(WANTED); n++) check(of[WANTED[n]] > 0, "%s was never done sixteen lanes at once", eu_opcode_name(WANTED[n]));
-  (void)region;
+}
+
+// ------------------------------------------------------------ whole shaders
+
+/** What eu_code.txt says of one; the text itself says how it's written. */
+struct shader {
+  char name[80];
+  u32 lanes, grfs;
+  u32 code[1024], code_n;
+  struct {
+    enum { GIVE, PUT, WANT, FINDS } what;
+    /** Of registers: bytes among all of them. */
+    u64 at;
+    u32 words[256], n;
+    /** Not these. */
+    bool whatever[256];
+  } data[40];
+  u32 data_n;
+  char says[4][100];
+  u32 says_n;
+  enum ran ends;
+};
+enum { CODE = 0x100000, MEMORY = 0x200000, MEMORY_BYTES = 0x10000, SURFACES = 0x300000, SCRATCH = 0x400000 };
+static u8 *code_there, *memory_there, *surfaces_there, *scratch_there;
+
+/** A buffer, or a scratch space (6), as RENDER_SURFACE_STATE has it. */
+static void surface(u32 n, u32 type, u64 at, u32 bytes) {
+  const u32 last_one = bytes - 1;
+  u32 w[16] = {type << 29};
+  if (type == 4) {
+    w[2] = (last_one & 127) | (last_one >> 7 & 0x3fff) << 16;
+    w[3] = last_one >> 21 << 21;
+  } else w[3] = last_one;
+  w[8] = (u32)at;
+  memcpy(surfaces_there + n * 64, w, 64);
+  // (The binding table is behind them.)
+  ((u32 *)(surfaces_there + 0x800))[n] = n * 64;
+}
+static u32 place(const char *name) {
+  const u32 n = (u32)strtoul(name + (strncmp(name, "acc", 3) == 0 ? 3 : 1), NULL, 10);
+  return name[0] == 'r' ? n * 64 : ARF0 + (name[0] == 'f' ? FLAGS + n * 4 : strncmp(name, "acc", 3) == 0 ? ACC + n * 64 : ADDRESS + n * 4);
+}
+static struct {
+  char where[32];
+  u32 lanes;
+} asked;
+/** A unit that isn't memory: it gives back what it was sent, the first registers of it. */
+static bool echo(struct card *c, struct thread *t, const struct message *m) {
+  snprintf(asked.where, sizeof asked.where, "%x %x %x", m->sfid, m->descriptor, m->extended);
+  asked.lanes = m->lanes;
+  u32 to = 0;
+  for (u32 k = 0; k < 2; k++)
+    for (u32 n = 0; n < m->from_grfs[k] && to < m->to_grfs; n++) memcpy(m->to + 64 * to++, m->from[k] + 64 * n, 64);
+  return true;
+}
+static void run_one(struct card *c, const struct shader *s, u64 most, bool closely) {
+  static struct thread t;
+  static const struct job job = {.who = "rcs0", .space = {.root = 1}};
+  static u8 slm[4096];
+  char what[120];
+  snprintf(what, sizeof what, "%s (%s%s)", s->name, most == 1 ? "an instruction at a time" : "at once", closely ? "" : ", not looked at");
+  memset(memory_there, 0, MEMORY_BYTES);
+  memset(surfaces_there, 0, PAGE);
+  memset(scratch_there, 0, MEMORY_BYTES);
+  memset(slm, 0, sizeof slm);
+  memset(code_there, 0, 2 * PAGE);
+  memcpy(code_there, s->code, s->code_n * 4);
+  // (Each time it's other code, so that all that's said when it's first read is said again.)
+  static u32 runs;
+  runs++;
+  memcpy(code_there + PAGE - 4, &runs, 4);
+  eu_look(c);
+  eu_invalidate(c);
+  c->o.shaders = closely ? SHADERS_ALL : SHADERS_NONE;
+  memset(&t, 0, sizeof t);
+  // (What one before it left behind.)
+  memset(t.grf, 0x5a, sizeof t.grf);
+  eu_begin(&t);
+  t.job = &job;
+  t.kind = "shader";
+  t.instructions = CODE;
+  t.grfs = s->grfs;
+  t.lanes = s->lanes;
+  t.surfaces = t.bindless = SURFACES;
+  t.binding_table = SURFACES + 0x800;
+  t.slm = slm;
+  t.slm_bytes = sizeof slm;
+  t.number = 3;
+  t.sampler = t.pixel = t.typed = t.urb = echo;
+  surface(1, 6, SCRATCH, 1024);
+  for (u32 n = 0; n < s->data_n; n++) {
+    const u32 bytes = s->data[n].n * 4;
+    if (s->data[n].what == GIVE) eu_give(&t, 0, (u32)s->data[n].at, s->data[n].words, bytes);
+    if (s->data[n].what == PUT && s->data[n].at < MEMORY) memcpy(code_there + s->data[n].at - CODE, s->data[n].words, bytes);
+    else if (s->data[n].what == PUT && s->data[n].at >= SURFACES) surface(s->data[n].words[0], 4, s->data[n].words[1], s->data[n].words[2]);
+    else if (s->data[n].what == PUT) memcpy(memory_there + s->data[n].at - MEMORY, s->data[n].words, bytes);
+  }
+  matched = 0;
+  memcpy(expected, s->says, sizeof expected);
+  expected_n = s->says_n;
+  listening = closely;
+  enum ran ran = RUNS;
+  while (ran == RUNS && t.ran < 20000) ran = eu_run(c, &t, most);
+  listening = false;
+  static const char *const HOW[] = {"ended", "runs for ever", "waits", "is stuck"};
+  check(ran == s->ends, "%s: it %s, at byte 0x%x: %s", what, HOW[ran], t.ip, last);
+  if (closely)
+    for (u32 n = 0; n < s->says_n; n++) check(matched >> n & 1, "%s: nobody says \"%s\"", what, s->says[n]);
+  for (u32 n = 0; n < s->data_n; n++) {
+    if (s->data[n].what != WANT && s->data[n].what != FINDS) continue;
+    const u8 *const at = s->data[n].what == WANT ? registers(&t) + s->data[n].at : memory_there + s->data[n].at - MEMORY;
+    for (u32 k = 0; k < s->data[n].n; k++) {
+      u32 v;
+      memcpy(&v, at + k * 4, 4);
+      if (s->data[n].whatever[k] || v == s->data[n].words[k]) continue;
+      check(false, "%s: %s 0x%llx, word %u is %x, not %x", what, s->data[n].what == WANT ? "registers, byte" : "memory",
+            (unsigned long long)s->data[n].at, k, v, s->data[n].words[k]);
+      break;
+    }
+  }
+  check(true, " ");
+}
+static void run_shader(struct card *c, const struct shader *s) {
+  if (s->name[0] == 0) return;
+  if (s->code_n == 0) bug("%s has no code: eu_code.py makes it", s->name);
+  run_one(c, s, 10000, true);
+  run_one(c, s, 1, true);
+  run_one(c, s, 10000, false);
+}
+static void shaders(struct card *c, const char *only) {
+  static struct shader s;
+  code_there = region(CODE, 2 * PAGE);
+  memory_there = region(MEMORY, MEMORY_BYTES);
+  surfaces_there = region(SURFACES, PAGE);
+  scratch_there = region(SCRATCH, MEMORY_BYTES);
+  FILE *const f = fopen("tests/eu_code.txt", "r");
+  if (f == NULL) bug("tests/eu_code.txt isn't there: tests run where the Makefile is");
+  char line[4096];
+  while (fgets(line, sizeof line, f) != NULL) {
+    line[strcspn(line, "\n")] = 0;
+    char *more = line, *const word = strsep(&more, " ");
+    if (strcmp(word, "==") == 0) {
+      if (only == NULL || strstr(s.name, only) != NULL) run_shader(c, &s);
+      s = (struct shader){.lanes = 0xff, .grfs = 128, .ends = ENDED};
+      snprintf(s.name, sizeof s.name, "%s", more);
+    } else if (strcmp(word, ".lanes") == 0) s.lanes = (u32)strtoul(more, NULL, 16);
+    else if (strcmp(word, ".grfs") == 0) s.grfs = (u32)atol(more);
+    else if (strcmp(word, ".ends") == 0) s.ends = strcmp(more, "stuck") == 0 ? STUCK : strcmp(more, "waits") == 0 ? WAITS : ENDED;
+    else if (strcmp(word, ".says") == 0) snprintf(s.says[s.says_n++], sizeof s.says[0], "%s", more);
+    else if (strcmp(word, ".code") == 0)
+      while (more != NULL) s.code[s.code_n++] = (u32)strtoul(strsep(&more, " "), NULL, 16);
+    else if (strcmp(word, ".poke") == 0) {
+      const char *const at = strsep(&more, " ");
+      // (It's before the code.)
+      s.data[s.data_n].what = PUT;
+      s.data[s.data_n].at = CODE + strtoul(at, NULL, 16);
+      s.data[s.data_n].n = 1;
+      s.data[s.data_n++].words[0] = (u32)strtoul(more, NULL, 16);
+    } else if (word[0] == '.' && strcmp(word, ".iga") != 0) {
+      const char *const at = strsep(&more, " ");
+      const u32 n = s.data_n++;
+      s.data[n].what = strcmp(word, ".give") == 0 ? GIVE : strcmp(word, ".want") == 0 ? WANT : strcmp(word, ".finds") == 0 ? FINDS : PUT;
+      s.data[n].at = s.data[n].what == GIVE || s.data[n].what == WANT ? place(at) : strtoul(at, NULL, 16);
+      if (strcmp(word, ".surface") == 0) {
+        s.data[n].words[s.data[n].n++] = (u32)s.data[n].at;
+        s.data[n].at = SURFACES;
+      }
+      while (more != NULL) {
+        const char *const w = strsep(&more, " ");
+        s.data[n].whatever[s.data[n].n] = w[0] == '-';
+        s.data[n].words[s.data[n].n++] = (u32)strtoul(w, NULL, 16);
+      }
+    }
+  }
+  fclose(f);
+  if (only == NULL || strstr(s.name, only) != NULL) run_shader(c, &s);
 }
 
 int main(int n, char **args) {
   static struct card card;
   eu_new(&card);
-  both_ways(n > 1 ? (u32)atol(args[1]) : 200000);
+  if (n > 2) shaders(&card, args[2]);
+  else shaders(&card, NULL), both_ways(n > 1 ? (u32)atol(args[1]) : 200000);
   printf("eu: %d checks, %d failed\n", checks, failures);
   return failures != 0;
 }

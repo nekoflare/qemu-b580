@@ -368,6 +368,14 @@ const char *eu_refuses(const struct inst *i, u32 grfs) {
     for (u32 k = 0; k < 3; k++)
       if (type_float(i->dst.type) != type_float(i->src[k].type) && i->src[k].type != BAD_TYPE) return "three sources have to be all floats, or none";
   }
+  // (Of these what'd be a byte within the register is something else.)
+  const bool special = i->op == OP_MADM || (i->op == OP_MATH && (i->function == M_INVM || i->function == M_RSQRTM));
+  for (u32 k = 0; k <= i->sources && !special && i->form != FORM_DPAS; k++) {
+    const struct operand *const o = k == 0 ? &i->dst : &i->src[k - 1];
+    // (Of flags: eu_wonders().)
+    if (o->file == IMM || o->indirect || null(o) || type_size(o->type) == 0 || (o->file == ARF && o->nr >> 4 == A_FLAG)) continue;
+    if (o->sub % type_size(o->type) != 0) return "it's of a register from the middle of a number on: a number has to begin at a multiple of its size";
+  }
   if ((why = own(i, grfs)) != NULL) return why;
   if (i->form == FORM_DPAS || i->op == OP_MOVI || i->op == OP_SMOV) return NULL;
   if ((why = types(i)) != NULL) return why;
@@ -396,5 +404,16 @@ const char *eu_quarrel(const struct inst *a, const struct inst *b) {
   if (p->file != GRF || q->file != GRF || p->indirect || q->indirect || p->nr != q->nr || !flat(b, q)) return NULL;
   if (factor(a) == factor(b) ? !flat(a, p) : factor(a) == 0 && factor(b) == 2)
     return "the multiplier takes the last instruction's source 1 for this one's (Wa_18035690555): put a mov between";
+  return NULL;
+}
+
+const char *eu_wonders(const struct inst *i) {
+  if (i->form != FORM_ONE && i->form != FORM_TWO && i->form != FORM_THREE) return NULL;
+  for (u32 k = 0; k <= i->sources; k++) {
+    const struct operand *const o = k == 0 ? &i->dst : &i->src[k - 1];
+    // Mesa's jay does this, with f1.1 as a ud, and wants what's in f1.1 in the lower half.
+    if (o->file == ARF && !o->indirect && o->nr >> 4 == A_FLAG && type_size(o->type) == 4 && o->sub % 4 != 0)
+      return "32 bits from the middle of a flag register on: whether that's what the card takes, or all of the register, isn't known";
+  }
   return NULL;
 }
