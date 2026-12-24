@@ -84,8 +84,10 @@ struct gpu_program {
   /** And all in all, against one worker of the CPU's, by which it's found out who's faster. */
   float whole;
   _Atomic float cpu;
-  /** Batches so far; and as the CPU was faster, how often it's still left to that before it's tried again, and how often the next time. */
-  u32 batches, rests, resting;
+  /** Draws (or parts of dispatches) that say something of that, so far; and as the CPU was faster, how long it has still to spend on it before it's
+   *  tried again, in ns of one worker's. */
+  u32 draws;
+  double lent;
   /**
    * Scratch memory, of which each thread has a part by its number: a thread of a batch has none of the guest's, which has only as many parts as
    * the card runs threads at a time, but one in memory of the runtime's (struct gpu_room). `scratch` is how large they are (0: it has none),

@@ -332,29 +332,38 @@ struct gpu_program *gpu_program_of(struct gpu *g, struct worker *w, const struct
 
 // -------------------------------------------------------- is it worth it?
 
-/** Batches whose times say nothing yet, as pages come one by one; and how long it's left alone if the CPU was faster. */
-enum { WARMING = 4, REST_LEAST = 16, REST_MOST = 4096 };
+/**
+ * Whoever was slower pays: what the GPU lost against the CPU in a draw is lent, and until the CPU has spent so many times as long on that program
+ * it has it for itself. So trying costs a twentieth at the most, however slow the GPU is, and it's tried again all the same, as it may change
+ * (others' threads take other ways).
+ */
+enum {
+  TIMES_LENT = 20,
+  /** Draws whose times say little yet, as pages come one by one: unless they're so many times as long, and so long in all, in ns. */
+  WARMING = 4,
+  FAR_TOO_LONG = 4,
+  TOO_LONG = 100000000,
+};
 bool gpu_program_worth(struct gpu *g, struct gpu_program *p, u64 threads, u32 workers) {
   if (g->always) return true;
-  if (p->rests > 0) {
-    p->rests--;
+  const double by_cpu = (double)threads * (double)atomic_load(&p->cpu);
+  if (p->lent > 0) {
+    p->lent -= by_cpu > 0 ? by_cpu : GPU_TRIP;
     return false;
   }
-  const float cpu = atomic_load(&p->cpu);
-  return cpu == 0 || (double)threads * (double)cpu / workers > GPU_TRIP;
+  return by_cpu == 0 || by_cpu / workers > GPU_TRIP;
 }
 bool gpu_program_was(struct gpu *g, struct gpu_program *p, u64 threads, u64 ns) {
   const float now = (float)ns / (float)threads, cpu = atomic_load(&p->cpu);
-  if (++p->batches <= WARMING) return true;
+  const double by_cpu = (double)threads * (double)cpu, lost = (double)ns - by_cpu;
+  p->draws++;
+  if (g->always || cpu == 0) return true;
+  if (p->draws <= WARMING && (lost < FAR_TOO_LONG * by_cpu || lost < TOO_LONG)) return true;
   p->whole = p->whole == 0 ? now : p->whole + (now - p->whole) / 4;
-  if (g->always || cpu == 0 || p->whole < cpu) {
-    p->resting = 0;
-    return true;
-  }
-  // Worker 0 gets more done by itself. That may change (others' threads take other ways), so it's tried again some time.
-  p->resting = p->resting == 0 ? REST_LEAST : p->resting < REST_MOST ? p->resting * 2 : REST_MOST;
-  p->rests = p->resting;
-  p->batches = 0;
+  if (p->whole < cpu) return true;
+  p->lent = TIMES_LENT * (lost > GPU_TRIP ? lost : GPU_TRIP);
+  // (Its pages are known the next time, but for a few.)
+  p->draws = WARMING - 1;
   p->whole = 0;
   return false;
 }
