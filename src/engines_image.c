@@ -448,7 +448,8 @@ static u32 part_reg(const struct part *p, const u32 *w, u32 i) {
 static u32 part_there(struct card *c, struct engine_state *e, const struct part *p, const u32 *w, bool say_so) {
   const u32 first = w[p->at], want = command_of(p), n = ((first & 0xff) + 1) / 2;
   // (Whether writes are posted makes no difference.)
-  if (((first ^ want) & ~((u32)POSTED | 0xff)) != 0 || (first & 1) == 0 || n > p->n) {
+  // (Nor does it whether the offsets are from the engine's base or from 0: part_reg() finds either.)
+  if (((first ^ want) & ~((u32)POSTED | (p->flags & OF_ENGINE) | 0xff)) != 0 || (first & 1) == 0 || n > p->n) {
     if (say_so)
       say(c, WRONG,
           "%s: the context at %08x has %08x at word %x of its registers, and the card reads MI_LOAD_REGISTER_IMM of %u "
