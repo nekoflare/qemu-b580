@@ -101,6 +101,17 @@ void whole_new(struct card *c) {
   reg(c, 0x101018, "GU_DEBUG", 0, ONES)->write = cleared_write;
   // How the card's boot went: 3:1 are 4 or 7 if it failed.
   reg(c, 0x138320, "PCODE_SCRATCH(0)", 0x2001ae06, 0);
+  // What Intel's driver for Windows reads as it starts, and Linux doesn't. Values are a real card's, but for the two words that look
+  // like a number of its own: these say "B580" and "QEMU".
+  reg(c, 0x101800, "XEHP_MTCFG_ADDR", 0, 0);
+  reg(c, 0x102008, "the card's own number", 0x42353830, 0);
+  reg(c, 0x10200c, "the card's own number (upper)", 0x51454d55, 0);
+  reg(c, 0x10201c, "a state of the SoC's (10201c)", 0, 0);
+  reg(c, 0x116108, "a state of the SoC's (116108)", 0, 0);
+  reg(c, 0x11ca28, "GSCI_TIMER_STATUS", 0, 0);
+  reg(c, 0x120010, "a state of the SoC's (120010)", 0, 0);
+  reg(c, 0x138144, "a state of the SoC's (138144)", 0, 0);
+  reg(c, 0x16fe00, "a version of the SoC's (16fe00)", 0x00010000, 0);
   // (The firmware leaves one, of the SoC's, each time: bit 16.)
   reg(c, 0x100174, "DEV_ERR_STAT_FATAL", 0, ONES)->write = error_write;
   reg(c, 0x100178, "DEV_ERR_STAT_NONFATAL", 0x00010000, ONES)->write = error_write;
@@ -130,7 +141,7 @@ void whole_new(struct card *c) {
   reg(c, 0x1381a8, "GT0_PERF_LIMIT_REASONS", 0, 0);
   reg(c, 0x138030, "MTL_MEDIA_PERF_LIMIT_REASONS", 0, 0);
   // The media GT's: 400 to 2000 MHz. (A guess.)
-  reg(c, 0x138020, "MTL_MEDIAP_STATE_CAP", 24 << 16 | 120, 0);
+  reg(c, 0x138020, "MTL_MEDIAP_STATE_CAP", 24 << 16 | 90, 0);
   reg(c, 0x138028, "MTL_MPA_FREQUENCY", 120, 0);
   reg(c, 0x13802c, "MTL_MPE_FREQUENCY", 24, 0);
   // How long the GTs have slept, in 1.28 us.
