@@ -42,7 +42,12 @@ static const struct {
     [GSC] = {"media, GSC", MEDIA_GT + 0xa618, MEDIA_GT + 0xdf8},
 };
 const char *domain_name(enum domain d) { return d == ALWAYS ? "always on" : WAKE[d].name; }
-bool gt_held(struct card *c, enum domain d) { return d == ALWAYS || c->gt->held[d]; }
+/**
+ * Intel's driver for Windows writes 00010001 here before it does anything with the GTs, 00010000 when it's done with that, and takes no
+ * domain in between: so bit 0 is taken to hold them all, with a mask above it as forcewake's have. Linux doesn't know it.
+ */
+enum { HOLD_ALL = 0x11a050 };
+bool gt_held(struct card *c, enum domain d) { return d == ALWAYS || c->gt->held[d] || (peek(c, HOLD_ALL) & 1) != 0; }
 bool gt_guc_runs(struct card *c, int gt) {
   const struct reg *r = reg_find(c, (gt == 1 ? MEDIA_GT : 0) + 0xc000);
   return r != NULL && FIELD(r->value, 15, 8) == 0xf0;
@@ -317,6 +322,8 @@ void gt_new(struct card *c) {
     r->arg = (void *)(uintptr_t)d;
     reg(c, WAKE[d].ack, names[d][1], 0, 0)->domain = ALWAYS;
   }
+  reg(c, HOLD_ALL, "a hold of all forcewake domains (11a050)", 0, 0xffff)->masked = true;
+  reg(c, HOLD_ALL + 4, "a hold's parameter (11a054)", 0, ONES);
   // Graphics 20.01 A0. (Writing it has the card finish the GGTT entries written before: Wa_22019338487.)
   r = reg(c, 0xd8c, "GMD_ID", 20u << 22 | 1 << 14, ONES);
   r->keeps = true;
