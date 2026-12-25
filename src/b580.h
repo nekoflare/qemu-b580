@@ -273,7 +273,7 @@ struct options {
   /** Each write of an entry of the GGTT is looked at, instead of QEMU mapping the table. */
   bool watch_ggtt;
   /** GuC's own code is run, instead of what's done here in its place. */
-  bool ucode;
+  bool ucode, ucode_any;
   /** Shaders may run on the host's GPU: the first real one, or the one whose name has that in it. */
   bool gpu;
   const char *gpu_name;

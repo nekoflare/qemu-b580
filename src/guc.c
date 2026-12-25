@@ -126,13 +126,20 @@ static int signed_right(struct uc *u, const char *what, const u32 *header, u32 b
     }
     return 1;
   }
-  if (after != NULL && memcmp(after, sig, KEY_BYTES) != 0) {
+  // In a file it follows the code. Whoever has the file moved as it is, and tells of another, tells of the wrong one; but Intel's driver
+  // for Windows has the two apart, which is the same to the boot ROM: what follows is no signature then.
+  int others = 0;
+  memset(seen, 0, sizeof seen);
+  if (after != NULL)
+    for (int i = 0; i < KEY_BYTES; i++) others += !seen[after[i]]++;
+  if (others >= 128 && memcmp(after, sig, KEY_BYTES) != 0) {
     say(u->c, WRONG, "%s's signature (at the address it's given) isn't what follows its code where it was moved from: "
         "it's refused (0x50)", what);
     return 0;
   }
-  say(u->c, NOTE, "%s %u.%u.%u isn't a file whose code is known here: its signature is taken on trust", what,
-      header[CSS_VERSION] >> 16, header[CSS_VERSION] >> 8 & 0xff, header[CSS_VERSION] & 0xff);
+  say(u->c, NOTE, "%s %u.%u.%u isn't a file whose code is known here: its signature is taken on trust%s", what,
+      header[CSS_VERSION] >> 16, header[CSS_VERSION] >> 8 & 0xff, header[CSS_VERSION] & 0xff,
+      after != NULL && memcmp(after, sig, KEY_BYTES) != 0 ? " (it isn't what follows the code where that was moved from, as in the file)" : "");
   return -1;
 }
 /** What follows the code where it came from (the key, if it was moved as the file has it); false if that isn't mapped. */
@@ -254,10 +261,10 @@ static void guc_moved(struct uc *u) {
     if (!good) rom = ROM_RSA_FAILED;
   }
   // Only a file that's known is run: what's not known isn't let near the translator, and its code may begin elsewhere.
-  u->own = rom == 0 && u->ucode != NULL && good == 1;
+  u->own = rom == 0 && u->ucode != NULL && (good == 1 || (good == -1 && c->o.ucode_any));
   if (u->own) ucode_loaded(u, image, size);
   else if (rom == 0 && u->ucode != NULL)
-    say(c, UNKNOWN, "%s isn't the one --ucode can run (70.72.1): what it does is done here in its place", what);
+    say(c, UNKNOWN, "%s isn't the one --ucode runs (70.72.1; --ucode=any runs others): what it does is done here in its place", what);
   free(image);
   memcpy(u->header, header, sizeof header);
   u->loaded_from = from;

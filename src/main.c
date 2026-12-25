@@ -53,6 +53,7 @@ static _Noreturn void usage(int e) {
           "  --guc-log           says what the driver tells GuC and what it answers; with --ucode, what it writes to its log\n"
           "  --guc-accesses FILE writes every access of GuC's own code (--ucode) to registers and memory into a file\n"
           "  --ucode             runs GuC's own code, the file the driver loads, instead of what's done here in its place\n"
+          "  --ucode=any         the same with a GuC that isn't known here, as other drivers bring: code of the guest's choosing\n"
           "  --record FOLDER     as long as there's such a folder, batches that draw or compute are written into it, with their memory\n"
           "  --verbose           says more\n");
   exit(e);
@@ -77,7 +78,7 @@ int main(int n, char **args) {
       {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
       {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
       {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
-      {"shaders", required_argument, NULL, 's'}, {"ucode", no_argument, NULL, 'u'},
+      {"shaders", required_argument, NULL, 's'}, {"ucode", optional_argument, NULL, 'u'},
       {"guc-accesses", required_argument, NULL, 'a'}, {"gpu", optional_argument, NULL, 'G'},
       {"guc-log", no_argument, NULL, 'l'},       {"record", required_argument, NULL, 'R'},
       {NULL, 0, NULL, 0},
@@ -102,7 +103,14 @@ int main(int n, char **args) {
       else if (strcmp(optarg, "none") == 0) c->o.monitor = MONITOR_NONE;
       else usage(2);
       break;
-    case 'u': c->o.ucode = true; break;
+    case 'u':
+      if (optarg != NULL && strcmp(optarg, "any") != 0) {
+        fprintf(stderr, "--ucode takes nothing, or =any\n");
+        return 2;
+      }
+      c->o.ucode = true;
+      c->o.ucode_any = optarg != NULL;
+      break;
     case 'a': c->o.guc_accesses = optarg; break;
     case 'e': c->o.explain = true; break;
     case 'M': explain_all(); return 0;
