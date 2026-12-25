@@ -33,7 +33,7 @@ card is another `b580`, with another socket.
 | `--verbose` | notes, too: what's unusual, but not wrong |
 | `--bar2 256M` | a computer without "resizable BAR": the CPU sees only the first 256 MiB of video memory |
 | `--vram 2G` | less memory, for a driver to run out of |
-| `--rom FILE`, `--rom none` | another option ROM, or none |
+| `--rom FILE`, `--rom none` | another option ROM, or none. A file that has the card's data and no driver for UEFI, as Intel's package for Windows has one, gets the driver of `rom/b580.rom` behind it: see [windows.md](windows.md) |
 
 What it says goes to standard error. Colors are left out if `NO_COLOR` is set.
 

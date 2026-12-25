@@ -251,6 +251,8 @@ struct options {
   const char *socket;
   /** The file with the option ROM; NULL: none. */
   const char *rom;
+  /** The one of our own, whose UEFI driver comes after --rom's images if they have none; NULL: it wasn't made. */
+  const char *own_rom;
   bool verbose;
   /** Kinds after which the card stops: bits of enum kind. */
   u32 fatal;

@@ -312,19 +312,47 @@ static void driver(void) {
   check(b->stop(b, on, 1, &child) == EFI_SUCCESS && b->stop(b, on, 0, NULL) == EFI_SUCCESS && opened == 0, "it doesn't stop: %d", opened);
 }
 
+/** All of it, as QEMU reads it. */
+static void read_rom(void) {
+  static struct {
+    u64 offset;
+    u32 region, count;
+    u8 data[ROM_SIZE];
+  } a;
+  a.offset = 0, a.region = 6, a.count = ROM_SIZE;
+  check(client_ask(k, 9, &a, 16, &a, sizeof a) == (int)sizeof a, "the ROM can't be read by one message");
+  memcpy(rom, a.data, ROM_SIZE);
+}
+/** A file with the card's data and no driver, as Intel's package for Windows has them (two images of 64 KiB together), gets ours. */
+static void only_data(void) {
+  enum { DATA = 0x10000 };
+  static u8 data[DATA];
+  const u32 at[] = {0, 0x800, DATA};
+  for (u32 i = 0; i < DATA; i++) data[i] = (u8)(i * 7 + (i >> 8));
+  for (u32 i = 0; i < 2; i++) {
+    u8 *const b = data + at[i];
+    memcpy(b, (const u8[]){0x55, 0xaa}, 2);
+    memcpy(b + 0x18, (const u8[]){0x40, 0}, 2);
+    memcpy(b + 0x40, "PCIR\x86\x80\x0b\xe2\0\0\x18\0\0\0\x80\3", 16);
+    const u32 size = (at[i + 1] - at[i]) / 512;
+    memcpy(b + 0x50, (const u8[]){(u8)size, (u8)(size >> 8), 0, 0, i == 0 ? 0xf0 : 0xff, 0, 0, 0}, 8);
+  }
+  FILE *f = fopen("tmp/data.rom", "w");
+  if (f == NULL || fwrite(data, 1, DATA, f) != DATA || fclose(f) != 0) bug("tmp/data.rom can't be written");
+  k = client_start((const char *const[]){"--rom", "tmp/data.rom", NULL});
+  read_rom();
+  check(memcmp(rom, data, DATA) == 0, "the file isn't the ROM's beginning");
+  const u32 end = images();
+  check(end > DATA && rom[end] == 0xff, "after the file there's no driver, or something after that");
+}
+
 int main(void) {
   k = client_start((const char *const[]){"--rom", "rom/b580.rom", "--picture", PICTURE, NULL});
   // Its size, as firmwares find it; and all of it, as QEMU reads it.
   cfg_write(k, 0x30, ~0x7ffu, 4);
   check(cfg32(k, 0x30) == 0xffe00000, "the ROM's BAR is %08x", cfg32(k, 0x30));
   cfg_write(k, 0x30, 0, 4);
-  static struct {
-    u64 offset;
-    u32 region, count;
-    u8 data[ROM_SIZE];
-  } a = {0, 6, ROM_SIZE, {0}};
-  check(client_ask(k, 9, &a, 16, &a, sizeof a) == (int)sizeof a, "the ROM can't be read by one message");
-  memcpy(rom, a.data, ROM_SIZE);
+  read_rom();
   const u32 end = images();
   check(end < ROM_SIZE && rom[end] == 0xff, "after the images there's %02x", rom[end]);
   vbt(end);
@@ -357,5 +385,7 @@ int main(void) {
   wr32(k, 0x102040, 0);
   rd32(k, 0xd8c);
   check(client_said(k, "DANGER"), "the flash is written, and nothing is said");
-  return client_end(k);
+  const int first = client_end(k);
+  only_data();
+  return client_end(k) | first;
 }

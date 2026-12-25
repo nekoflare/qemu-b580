@@ -83,6 +83,50 @@ struct vfu {
 
 int mem_fd(struct card *c);
 
+static u8 *file_of(const char *path, u64 *size) {
+  const int f = open(path, O_RDONLY | O_CLOEXEC);
+  struct stat s;
+  if (f < 0) return NULL;
+  void *at = MAP_FAILED;
+  if (fstat(f, &s) == 0) at = mmap(NULL, *size = (u64)s.st_size, PROT_READ, MAP_PRIVATE, f, 0);
+  close(f);
+  return at != MAP_FAILED ? at : NULL;
+}
+/** The image of an option ROM at that place: how long it is, and its PCI data structure; 0: there's none. */
+static u32 image_at(const u8 *rom, u64 size, u64 at, u64 *pcir) {
+  if (size < 0x1a || at > size - 0x1a || rom[at] != 0x55 || rom[at + 1] != 0xaa) return 0;
+  *pcir = at + (rom[at + 0x18] | (u32)rom[at + 0x19] << 8);
+  if (*pcir + 0x18 > size || memcmp(rom + *pcir, "PCIR", 4) != 0) return 0;
+  const u32 n = (rom[*pcir + 0x10] | (u32)rom[*pcir + 0x11] << 8) * 512u;
+  return n <= size - at ? n : 0;
+}
+/**
+ * Intel keeps the card's data (its OpRegion with the VBT, and a manifest) in 64 KiB of their own, and the drivers for a PC's firmware after
+ * that. The driver for Windows takes only data that Intel has sealed, and its package has them as a file, so that's what may be given: our driver
+ * for UEFI goes after it, as the last image.
+ */
+static void with_driver(struct card *c, struct vfu *v) {
+  enum { FOR_UEFI = 3, LAST_ONE = 0x80, BAR_BYTES = 2 << 20 };
+  u64 end = 0, pcir;
+  for (u32 n; (n = image_at(v->rom, v->rom_size, end, &pcir)) != 0; end += n)
+    if (v->rom[pcir + 0x14] == FOR_UEFI || v->rom[pcir + 0x15] & LAST_ONE) return;
+  if (end == 0 || end != v->rom_size || c->o.own_rom == NULL) return;
+  u64 own_size, at = 0;
+  u8 *const ours = file_of(c->o.own_rom, &own_size);
+  if (ours == NULL) return;
+  for (u32 n; (n = image_at(ours, own_size, at, &pcir)) != 0; at += n) {
+    if (ours[pcir + 0x14] != FOR_UEFI || end + n > BAR_BYTES) continue;
+    u8 *const both = malloc(end + n);
+    if (both == NULL) break;
+    memcpy(both, v->rom, end);
+    memcpy(both + end, ours + at, n);
+    both[end + (pcir - at) + 0x15] |= LAST_ONE;
+    munmap(v->rom, v->rom_size);
+    v->rom = both, v->rom_size = end + n;
+    break;
+  }
+  munmap(ours, own_size);
+}
 int vfu_listen(struct card *c, const char *path) {
   struct vfu *v = c->vfu = calloc(1, sizeof *v);
   v->client = v->msi = v->with = -1;
@@ -105,13 +149,9 @@ int vfu_listen(struct card *c, const char *path) {
   umask(mask);
   if (bound != 0 || listen(v->listening, 4) != 0) return errno;
   if (c->o.rom != NULL) {
-    const int f = open(c->o.rom, O_RDONLY | O_CLOEXEC);
-    struct stat s;
-    if (f < 0 || fstat(f, &s) != 0) return errno;
-    v->rom_size = (u64)s.st_size;
-    v->rom = mmap(NULL, v->rom_size, PROT_READ, MAP_PRIVATE, f, 0);
-    close(f);
-    if (v->rom == MAP_FAILED) return errno;
+    v->rom = file_of(c->o.rom, &v->rom_size);
+    if (v->rom == NULL) return errno;
+    with_driver(c, v);
   }
   return 0;
 }

@@ -38,6 +38,7 @@ static _Noreturn void usage(int e) {
           "  -object memory-backend-memfd,id=ram,size=4G,share=on -machine q35,memory-backend=ram\n"
           "  -device '{\"driver\":\"vfio-user-pci\",\"socket\":{\"type\":\"unix\",\"path\":\"SOCKET\"}}'\n\n"
           "  --rom FILE          the option ROM (rom/b580.rom beside this program, if make rom has made it; none: without one)\n"
+          "                      A file without a driver for UEFI gets that one's: Intel's data for the card, which Windows' driver wants\n"
           "  --window            shows the monitor in a window\n"
           "  --input SOCKET      what's typed and clicked in the window goes to the guest, by QEMU's -qmp unix:SOCKET,server=on,wait=off\n"
           "  --monitor KIND      what's plugged in: hdmi (as it is unless said), dp, none; SIGUSR2 pulls its cable, or puts it in again\n"
@@ -138,7 +139,8 @@ int main(int n, char **args) {
     }
   if (optind != n - 1 || (c->o.input != NULL && !c->o.window)) usage(2);
   c->o.socket = args[optind];
-  if (c->o.rom == NULL) c->o.rom = own_rom();
+  c->o.own_rom = own_rom();
+  if (c->o.rom == NULL) c->o.rom = c->o.own_rom;
   else if (strcmp(c->o.rom, "none") == 0) c->o.rom = NULL;
 
   card_new(c);
