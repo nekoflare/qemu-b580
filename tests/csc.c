@@ -31,15 +31,24 @@ int main(void) {
   struct client *k = client_start(NULL);
   client_enable(k);
   u32 w[64];
+  // (The error from before the driver would hold the interrupt up.)
+  wr32(k, 0x100178, rd32(k, 0x100178));
   wr32(k, 0x190008, BIT(31));
   wr32(k, HOST, 0x10 | 4 | 2 | 1);
   check((rd32(k, HOST) & 0x18) == 0x10 && !(rd32(k, ITS) & 8), "in reset the CSRs are %08x, %08x", rd32(k, HOST), rd32(k, ITS));
   check(wait32(k, 0x190010, BIT(10), BIT(10), 200), "GFX_MSTR_IRQ is %08x", rd32(k, 0x190010));
   check(client_msi(k, 200), "there's no interrupt when it's ready");
+  // Acknowledged, it's quiet, though its cause is still there: Windows has another driver look after that, later.
+  wr32(k, 0x190008, 0);
+  wr32(k, 0x190010, rd32(k, 0x190010));
+  check(rd32(k, 0x190010) == 0 && (rd32(k, HOST) & 2), "it's acknowledged, and GFX_MSTR_IRQ is %08x, the CSR %08x", rd32(k, 0x190010), rd32(k, HOST));
+  wr32(k, 0x190008, BIT(31));
+  check(!client_msi(k, 20), "it interrupts again for the same");
   check(caused(k) && (rd32(k, ITS) & 8), "it isn't ready after a reset");
   wr32(k, HOST, 4 | 8 | 1);
 
   tell(k, 0, 0, (const u8[4]){1, 0, 2, 2}, 4);
+  check(client_msi(k, 200) && rd32(k, 0x190010) == BIT(10), "its answer doesn't interrupt");
   check(hear(k, w) == (4 << 16 | BIT(31)) && w[0] == 0x02000081, "the greeting's answer is %08x", w[0]);
   tell(k, 0, 0, (const u8[4]){4, 3}, 4);
   check(FIELD(hear(k, w), 24, 16) == 36 && w[1] == 0x100 && w[2] == 0, "who's there: %08x %08x %08x", w[1], w[2], w[3]);

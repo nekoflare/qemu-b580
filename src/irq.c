@@ -54,7 +54,10 @@ struct irq {
   /** What INTR_IDENTITY_REG says, and what was asked for. */
   u32 identity[2];
   int asked[2];
-  bool display, csc;
+  bool display;
+  /** The security controller's line, and its bit in GFX_MSTR_IRQ: set when the line goes up, and gone when it's written back. If the line held it
+   * up, a driver that leaves the controller to another one (Windows', by a DPC) would be interrupted for ever, and that one never have its turn. */
+  bool csc_line, csc;
   /** Whether the master had something and was on, when last looked at. */
   bool high;
 };
@@ -96,7 +99,9 @@ void irq_display(struct card *c, bool pending) {
   signal_now(c);
 }
 void irq_csc(struct card *c, bool high) {
-  c->irq->csc = high;
+  struct irq *q = c->irq;
+  q->csc = high && (q->csc || !q->csc_line);
+  q->csc_line = high;
   signal_now(c);
 }
 void irq_errors(struct card *c) { signal_now(c); }
@@ -111,6 +116,11 @@ static u32 tile_write(struct card *c, struct reg *r, u32 now, u32 old) {
 }
 static u32 master_read(struct card *c, struct reg *r) { return master(c); }
 static u32 nothing_kept(struct card *c, struct reg *r, u32 now, u32 old) { return 0; }
+static u32 master_write(struct card *c, struct reg *r, u32 now, u32 old) {
+  if (now & BIT(10)) c->irq->csc = false;
+  signal_now(c);
+  return 0;
+}
 
 static u32 bank_read(struct card *c, struct reg *r) { return c->irq->set[(uintptr_t)r->arg]; }
 static u32 bank_write(struct card *c, struct reg *r, u32 now, u32 old) {
@@ -170,7 +180,7 @@ void irq_new(struct card *c) {
   r->write = tile_write;
   r = reg(c, 0x190010, "GFX_MSTR_IRQ", 0, ONES);
   r->read = master_read;
-  r->write = nothing_kept;
+  r->write = master_write;
   static const char *const names[2][3] = {{"GT_INTR_DW(0)", "IIR_REG_SELECTOR(0)", "INTR_IDENTITY_REG(0)"},
                                           {"GT_INTR_DW(1)", "IIR_REG_SELECTOR(1)", "INTR_IDENTITY_REG(1)"}};
   for (uintptr_t bank = 0; bank < 2; bank++) {

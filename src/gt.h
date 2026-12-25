@@ -54,5 +54,5 @@ bool soc_command(struct card *c, u32 command, u32 sub, u32 what, u32 *data, u32 
 
 void csc_new(struct card *c);
 void csc_reset(struct card *c);
-/** irq.c's: the security controller's line (GFX_MSTR_IRQ's bit 10) is high or not. */
+/** irq.c's: the security controller's line (GFX_MSTR_IRQ's bit 10, set when it goes up) is high or not. */
 void irq_csc(struct card *c, bool high);

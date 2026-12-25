@@ -351,7 +351,7 @@ When one comes, in this order (`dg1_irq_handler`):
 
 1. `DG1_MSTR_TILE_INTR` = 0; it's read, and written back.
 2. `GFX_MSTR_IRQ` (`190010`) is read and written back: bits 0 and 1 the engines',
-   16 the display's, 26 to 28 errors.
+   10 the security controller's, 16 the display's, 26 to 28 errors.
 3. For each bit of `GT_INTR_DW` (`190018`, `19001c`): it's written to
    `IIR_REG_SELECTOR` (`190070`, `190074`), and `INTR_IDENTITY_REG` (`190060`,
    `190064`) says who it was, once its bit 31 is set. That's written back.
