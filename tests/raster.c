@@ -2,7 +2,9 @@
 // this process are given the same draws, of random triangles, lines and points
 // with random states, and what's in memory afterwards, what was counted and
 // what was said has to be the same: of one that does everything a pixel at a
-// time by one of the host's threads (B580_DRAW=slow), and others.
+// time by one of the host's threads (B580_DRAW=slow), and others. And that one
+// is held against what Intel's manual says of lines, outlines, layers and
+// alpha's masks, each worked out here in another way.
 //
 //   raster [MILLISECONDS [SEED]]   RASTER_MS, RASTER_SEED do the same; ROUND=N does only that round,
 //                                  and with HOLES every one has pages that aren't there
@@ -160,7 +162,7 @@ struct scene {
   bool both;
   u32 raster1, clip1, clip2, clip3, wm1, psx1, topology, sample_mask;
   float line, point, bias, slope, bias_clamp;
-  bool transforms, scissors, bounds, indexed, statistics;
+  bool last, transforms, scissors, bounds, indexed, statistics;
   float bounds_low, bounds_high;
   u32 rectangle[4];
   u32 dbt;
@@ -291,7 +293,8 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
   SEND(OP_RAS, w[1] = s->raster1; w[2] = as_bits(s->bias); w[3] = as_bits(s->slope); w[4] = as_bits(s->bias_clamp));
   SEND(OP_SF, put(w, SF_ViewportTransformEnable, s->transforms), put(w, SF_LineWidth, (u64)(s->line * 128)),
        put(w, SF_PointWidth, (u64)(s->point * 8)), put(w, SF_PointWidthSource, 1), put(w, SF_TriangleFanProvokingVertexSelect, 2),
-       put(w, SF_TriangleStripListProvokingVertexSelect, 2), put(w, SF_LineStripListProvokingVertexSelect, 1));
+       put(w, SF_TriangleStripListProvokingVertexSelect, 2), put(w, SF_LineStripListProvokingVertexSelect, 1),
+       put(w, SF_LastPixelEnable, s->last));
   SEND(OP_WM, w[1] = s->wm1);
   SEND(OP_SBE, put(w, SBE_NumberOfSFOutputAttributes, 2), put(w, SBE_VertexURBEntryReadOffset, 1), put(w, SBE_VertexURBEntryReadLength, 1),
        put(w, SBE_ForceVertexURBEntryReadOffset, 1), put(w, SBE_ForceVertexURBEntryReadLength, 1),
@@ -425,6 +428,7 @@ static bool random_scene(struct scene *s) {
   // Blending.
   put(&s->blend[0], BLEND_IndependentAlphaBlendEnable, one_in(2));
   put(&s->blend[0], BLEND_AlphaToCoverageEnable, one_in(8));
+  put(&s->blend[0], BLEND_AlphaToCoverageDitherEnable, one_in(2));
   put(&s->blend[0], BLEND_AlphaToOneEnable, one_in(8));
   put(&s->blend[0], BLEND_AlphaTestEnable, one_in(8));
   put(&s->blend[0], BLEND_AlphaTestFunction, below(8));
@@ -470,7 +474,7 @@ static bool random_scene(struct scene *s) {
   s->clear_to = between(0, 1);
 
   // Primitives.
-  s->topology = one_in(2) ? 4 : ONE_OF(1, 2, 3, 5, 6, 7, 8, 15, 5, 5);
+  s->topology = one_in(2) ? 4 : ONE_OF(1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 5, 5);
   s->transforms = !one_in(4);
   const bool clips = s->transforms && !one_in(4);
   u32 clip[4] = {0};
@@ -492,19 +496,24 @@ static bool random_scene(struct scene *s) {
   put(raster, RAS_FrontWinding, below(2));
   put(raster, RAS_FrontFaceFillMode, one_in(8) ? below(3) : 0);
   put(raster, RAS_BackFaceFillMode, one_in(8) ? below(3) : 0);
-  put(raster, RAS_DXMultisampleRasterizationEnable, samples > 1 && !one_in(4));
+  put(raster, RAS_DXMultisampleRasterizationEnable, samples > 1 ? !one_in(4) : one_in(4));
+  put(raster, RAS_APIMode, below(3));
   put(raster, RAS_ViewportZNearClipTestEnable, below(2));
   put(raster, RAS_ViewportZFarClipTestEnable, below(2));
   put(raster, RAS_ScissorRectangleEnable, one_in(2));
   put(raster, RAS_GlobalDepthOffsetEnableSolid, one_in(4));
+  put(raster, RAS_GlobalDepthOffsetEnableWireframe, one_in(2));
+  put(raster, RAS_GlobalDepthOffsetEnablePoint, one_in(2));
   s->raster1 = raster[1];
   s->bias = between(-4, 4), s->slope = between(-2, 2), s->bias_clamp = one_in(2) ? 0 : between(-0.1f, 0.1f);
-  s->line = one_in(2) ? 1 : between(0, 7);
+  s->line = one_in(3) ? 0 : one_in(2) ? 1 : between(0, 7);
+  s->last = one_in(4);
   s->point = one_in(2) ? 1 : between(0.2f, 40);
   s->indexed = one_in(4);
   u32 wm[2] = {0};
   put(wm, WM_BarycentricInterpolationMode, 1u << (samples > 1 ? below(3) : 0) << (one_in(4) ? 3 : 0));
   put(wm, WM_StatisticsEnable, 1);
+  put(wm, WM_PointRasterizationRule, one_in(2));
   put(wm, WM_EarlyDepthStencilControl, one_in(6) ? 2 : 0);
   s->wm1 = wm[1];
   u32 psx[2] = {0};
@@ -961,6 +970,236 @@ static int speed(const char *name) {
   return 0;
 }
 
+// ------------------------------------------------------------------ rules
+
+static void raster_put(struct scene *s, u32 field, u32 v) {
+  u32 w[2] = {0, s->raster1};
+  put(w, field, v);
+  s->raster1 = w[1];
+}
+/** A picture of 256x256 pixels, by rows, whose vertices are in pixels. */
+enum { SIDE = 256, CELL = 16 };
+static void rules_scene(struct scene *s) {
+  plain_scene(s, SIDE, SIDE);
+  s->target[0] = s->target[1] = (struct target){.format = 192, .tile = LINEAR, .pitch = SIDE * 4, .bytes = 4, .align = 1};
+  s->layer = SIDE;
+  s->depth_format = 0;
+  s->transforms = false;
+  s->clip1 = s->clip2 = s->clip3 = 0;
+  s->shader = PLAIN16;
+  put(s->dst, DST_DepthTestEnable, 0);
+}
+static struct corner *add_corner(struct scene *s, i32 x, i32 y) {
+  struct corner *v = &corners[s->vertices++];
+  *v = (struct corner){.at = {(float)x / 256, (float)y / 256, 0.5f, 1}, .color = {{1, 1, 1, 1}, {1, 1, 1, 1}}};
+  return v;
+}
+/** Draws it by the plain way, or the fast one, onto nothing. */
+static const u32 *drawn(const struct scene *s, u32 by) {
+  struct one_card *const o = cards[by];
+  memset(o->memory + BUFFERS, 0, SIDE * SIDE * 4 * 16);
+  draw_scene(o, s);
+  return (const u32 *)(const void *)(o->memory + BUFFERS);
+}
+/** Some place in a cell: often in the middle of a pixel, at its edge, or straight or at 45 degrees from another. */
+static i32 in_cell(i32 near) {
+  const i32 at = 128 + (i32)below((CELL - 1) * 256);
+  return one_in(2) ? at : one_in(2) ? at & ~127 : near >= 0 && one_in(2) ? near : at & ~63;
+}
+static void some_line(i32 at[2][2]) {
+  at[0][0] = in_cell(-1), at[0][1] = in_cell(-1);
+  at[1][0] = in_cell(at[0][0]), at[1][1] = in_cell(at[0][1]);
+  if (one_in(4)) {
+    const i32 on = (i32)below(9) * 64 - 256, x = at[0][0] + on, y = at[0][1] + (one_in(2) ? on : -on);
+    if (x >= 128 && x < CELL * 256 - 128 && y >= 128 && y < CELL * 256 - 128) at[1][0] = x, at[1][1] = y;
+  }
+}
+/**
+ * Whether the thinnest line lights a pixel: if it's in its diamond at some place, and isn't at its end. A diamond is a square in x + y and x - y, half
+ * open, with the right corner for steep lines (PRM, "GIQ (Diamond) Sampling Rules - DX10 Mode").
+ */
+static bool lights(const i32 (*at)[2], i32 px, i32 py) {
+  const i64 x = at[0][0] - (px * 256 + 128), y = at[0][1] - (py * 256 + 128), dx = at[1][0] - at[0][0], dy = at[1][1] - at[0][1];
+  const bool steep = llabs(dy) > llabs(dx);
+  // Each is where p + q t is over 0, or 0 if that's enough, for t from 0 to 1.
+  const struct {
+    i64 p, q;
+    bool even;
+  } in[] = {{x + y + 128, dx + dy, false}, {128 - x - y, -dx - dy, true}, {x - y + 128, dx - dy, true}, {128 - x + y, dy - dx, false}, {0, 1, true}, {1, -1, true}};
+  bool ends_in = true, there = true;
+  for (u32 i = 0; i < COUNT(in); i++) {
+    ends_in &= in[i].p + in[i].q > 0 || (in[i].even && in[i].p + in[i].q == 0);
+    there &= in[i].q != 0 || in[i].p > 0 || (in[i].even && in[i].p == 0);
+    // (Each two that bound it from both sides have something between them.)
+    for (u32 k = 0; k < COUNT(in); k++) {
+      if (in[i].q <= 0 || in[k].q >= 0) continue;
+      const i64 gap = in[k].p * in[i].q - -in[i].p * -in[k].q;
+      there &= gap > 0 || (gap == 0 && in[i].even && in[k].even);
+    }
+  }
+  const bool corner = steep && (128 - x) * dy == -y * dx && -y * (dy > 0 ? 1 : -1) >= 0 && llabs(y) <= llabs(dy), corner_ends = steep && x + dx == 128 && y + dy == 0;
+  return (there || corner) && !ends_in && !corner_ends;
+}
+static u32 wrong_rules;
+static void ruled(bool good, const char *what, u32 by, const i32 (*at)[2]) {
+  if (good || wrong_rules++ > 8) return;
+  printf("%s, by %s: from %d, %d to %d, %d (in 1/256)\n", what, cards[by]->name, at[0][0], at[0][1], at[1][0], at[1][1]);
+}
+/** Pixels of a cell that were drawn, a bit each. */
+static bool lit(const u32 *px, u32 cell, u32 x, u32 y) { return px[(cell / CELL * CELL + y) * SIDE + cell % CELL * CELL + x] != 0; }
+static void lines_hold(struct scene *s) {
+  enum { CELLS = CELL * CELL };
+  static i32 at[CELLS][3][2];
+  for (u32 round = 0; round < 40; round++) {
+    // The thinnest: each is where it should be; the last pixel, too, if it's asked for.
+    rules_scene(s);
+    s->topology = 2;
+    s->line = 0;
+    for (u32 c = 0; c < CELLS; c++) {
+      some_line(at[c]);
+      for (u32 k = 0; k < 2; k++) add_corner(s, at[c][k][0] + (i32)(c % CELL * CELL * 256), at[c][k][1] + (i32)(c / CELL * CELL * 256));
+    }
+    add_draw(s);
+    for (u32 by = 0; by < 2; by++) {
+      const u32 *const px = drawn(s, by);
+      for (u32 c = 0; c < CELLS; c++) {
+        bool good = true;
+        for (u32 i = 0; i < CELL * CELL; i++) good &= lit(px, c, i % CELL, i / CELL) == lights(at[c], (i32)(i % CELL), (i32)(i / CELL));
+        ruled(good, "a line has other pixels than those whose diamonds it leaves", by, at[c]);
+      }
+    }
+    // A triangle's outline is three such lines, whether it has an inside or not; its corners are three points.
+    static u32 outline[SIDE * SIDE];
+    for (u32 corners_ = 0; corners_ < 2; corners_++) {
+      for (u32 as_lines = 0; as_lines < 2; as_lines++) {
+        rules_scene(s);
+        s->topology = as_lines ? corners_ ? 1 : 2 : 4;
+        s->line = 0;
+        s->point = 3;
+        raster_put(s, RAS_FrontFaceFillMode, 1 + corners_);
+        raster_put(s, RAS_BackFaceFillMode, 1 + corners_);
+        for (u32 c = 0; c < CELLS; c++) {
+          if (as_lines == 0) {
+            some_line(at[c]);
+            at[c][2][0] = c % 3 == 0 ? 2 * at[c][1][0] - at[c][0][0] : in_cell(-1), at[c][2][1] = c % 3 == 0 ? 2 * at[c][1][1] - at[c][0][1] : in_cell(-1);
+            for (u32 k = 0; k < 2; k++)
+              if (at[c][2][k] < 128 || at[c][2][k] >= CELL * 256 - 128) at[c][2][k] = at[c][0][k];
+          }
+          for (u32 k = 0; k < (as_lines && !corners_ ? 6 : 3); k++) {
+            const i32 *const one = at[c][as_lines && !corners_ ? (k + 1) / 2 % 3 : k];
+            add_corner(s, one[0] + (i32)(c % CELL * CELL * 256), one[1] + (i32)(c / CELL * CELL * 256));
+          }
+        }
+        add_draw(s);
+        for (u32 by = 0; by < 2; by++) {
+          const u32 *const px = drawn(s, by);
+          if (as_lines == 0 && by == 0) memcpy(outline, px, sizeof outline);
+          for (u32 c = 0; c < CELLS; c++) {
+            bool good = true;
+            for (u32 i = 0; i < CELL * CELL; i++) good &= lit(px, c, i % CELL, i / CELL) == lit(outline, c, i % CELL, i / CELL);
+            ruled(good, corners_ ? "a triangle's corners aren't as three points" : "a triangle's outline isn't as three lines", by, at[c]);
+          }
+        }
+      }
+    }
+  }
+}
+/** Pixels in the middle of a point's edges are the left one's, or by OpenGL's rule the right one's; always the upper one's. */
+static void points_hold(struct scene *s) {
+  for (u32 rule = 0; rule < 2; rule++) {
+    rules_scene(s);
+    s->topology = 1;
+    s->point = 1;
+    u32 wm[2] = {0, s->wm1};
+    put(wm, WM_PointRasterizationRule, rule);
+    s->wm1 = wm[1];
+    add_corner(s, 10 * 256, 20 * 256);
+    add_draw(s);
+    for (u32 by = 0; by < 2; by++) {
+      const u32 *const px = drawn(s, by);
+      for (u32 i = 0; i < SIDE * SIDE; i++)
+        if ((px[i] != 0) != (i == 19 * SIDE + 9 + rule) && wrong_rules++ < 9)
+          printf("a point at 10, 20 by rule %u, by %s: pixel %u, %u is %s\n", rule, cards[by]->name, i % SIDE, i / SIDE, px[i] != 0 ? "drawn" : "left out");
+    }
+  }
+}
+/** A layer that isn't there is the first; which it is says the first vertex. */
+static void layers_hold(struct scene *s) {
+  for (u32 want = 0; want < 5; want++) {
+    rules_scene(s);
+    s->layers = 3;
+    s->shader = PLAIN16;
+    for (u32 k = 0; k < 3; k++) add_corner(s, (i32)(k == 1) * SIDE * 256, (i32)(k == 2) * SIDE * 256)->header[1] = k == 0 ? want : 1;
+    add_draw(s);
+    for (u32 by = 0; by < 2; by++) {
+      const u32 *const px = drawn(s, by);
+      for (u32 l = 0; l < 3; l++)
+        if ((px[l * SIDE * SIDE] != 0) != (l == (want < 3 ? want : 0)) && wrong_rules++ < 9)
+          printf("layer %u of three, by %s: layer %u is %s\n", want, cards[by]->name, l, px[l * SIDE * SIDE] != 0 ? "drawn to" : "left out");
+    }
+  }
+}
+/** Alpha takes no sample away at 1, all at 0, and never more for more; and a mask of the shader's is the only one. */
+static void alphas_hold(struct scene *s) {
+  for (u32 log2 = 1; log2 <= 4; log2++)
+    for (u32 how = 0; how < 3; how++) {
+      const u32 samples = 1u << log2;
+      rules_scene(s);
+      s->samples_log2 = log2;
+      s->target[0].tile = TILE64;
+      s->shader = how == 2 ? MASK16 : PLAIN16;
+      raster_put(s, RAS_DXMultisampleRasterizationEnable, 1);
+      put(&s->blend[0], BLEND_AlphaToCoverageEnable, how != 2);
+      put(&s->blend[0], BLEND_AlphaToCoverageDitherEnable, how == 1);
+      // (Two colors that are the same, but for alpha: 0 on the left, 1 on the right.)
+      for (u32 k = 0; k < 3; k++) {
+        struct corner *const v = add_corner(s, (i32)(k == 1) * SIDE * 512, (i32)(k == 2) * SIDE * 512);
+        v->color[0][3] = k == 1 ? 2 : 0;
+      }
+      add_draw(s);
+      u32 count[SIDE][2] = {{0}};
+      for (u32 by = 0; by < 2; by++) {
+        struct one_card *const o = cards[by];
+        static u32 with[SIDE * 8 * 16];
+        for (u32 again = 0; again < (how == 2 ? 2 : 1); again++) {
+          // The shader's mask, with alpha's asked for, or not: it's the same.
+          put(&s->blend[0], BLEND_AlphaToCoverageEnable, how != 2 || again);
+          memset(o->memory + BUFFERS, 0, BUFFER);
+          draw_scene(o, s);
+          struct surface t;
+          u32 words[16];
+          surface_put(words, s, &s->target[0], 0);
+          surface_of(&o->c, &t, words, "the test");
+          for (u32 i = 0; i < SIDE * 8 * samples; i++) {
+            u32 px;
+            memcpy(&px, o->memory + BUFFERS + surface_at(&t, i / 8 / samples, i / samples % 8, 0, 0, i % samples, 0), 4);
+            if (how != 2) count[i / 8 / samples][by] += px != 0;
+            else if (again == 0) with[i] = px;
+            else if (with[i] != px && wrong_rules++ < 9) printf("a shader's own mask, by %s: alpha has a say in it, too, with %u samples\n", cards[by]->name, samples);
+          }
+        }
+      }
+      for (u32 x = 0; how != 2 && x < SIDE; x++) {
+        // (Of each column's eight pixels: so many samples on the average, not more than one of a pixel's away. Every other column dithers alike.)
+        const u32 before = how == 1 ? 2 : 1;
+        const float alpha = ((float)x + 0.5f) / SIDE, off = (float)count[x][0] / 8 - alpha * (float)samples;
+        if ((count[x][0] != count[x][1] || off > (how == 1 ? 0.6f : 0.01f) || off < (how == 1 ? -0.6f : -1.01f) || (x >= before && count[x][0] < count[x - before][0])) && wrong_rules++ < 9)
+          printf("alpha %g of %u samples%s: %u and %u of 8 pixels' samples are there\n", (double)alpha, samples, how == 1 ? ", dithered" : "", count[x][0], count[x][1]);
+      }
+    }
+}
+/** What the manual says, of the plain way and the fast one. */
+static bool rules_hold(void) {
+  static struct scene s;
+  seed = 4711;
+  lines_hold(&s);
+  points_hold(&s);
+  layers_hold(&s);
+  alphas_hold(&s);
+  printf("lines, points, outlines, layers and alpha's masks are %s\n", wrong_rules == 0 ? "as the manual has them" : "wrong");
+  return wrong_rules == 0;
+}
+
 int main(int n, char **args) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   if (n > 1 && strcmp(args[1], "speed") == 0) return speed(n > 2 ? args[2] : NULL);
@@ -978,7 +1217,7 @@ int main(int n, char **args) {
   if (said == NULL || dup2(fileno(said), 2) < 0) return printf("no file for what's said\n"), 1;
   static struct scene s;
   u64 pixels = 0, round = only != NULL ? strtoull(only, NULL, 0) : 1;
-  u32 bad = 0;
+  u32 bad = only == NULL && !rules_hold();
   const u64 from = round;
   for (const double until = seconds() + ms / 1000; seconds() < until && bad < 5; round++) {
     // (Each round's chances are its own, so that it can be had again.)

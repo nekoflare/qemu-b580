@@ -40,6 +40,8 @@ struct prim {
     i64 a, b, c;
   } edge[EDGES];
 };
+/** The layer it's for of a buffer that has so many: the first, if there's none of its number (PRM, "Bounds Checking" of render targets). */
+static inline u32 layer_of(const struct prim *p, u32 layers) { return p->layer < layers ? p->layer : 0; }
 /** Which of the primitives that are ready each tile of the screen may have something of: a bit each, in their order. */
 struct bins {
   /** Tiles from there on, so many across; they're 1 << `size` pixels wide and high: 32, or 16 if there are few. */
@@ -136,8 +138,8 @@ struct draw {
   u32 polygons[2];
   const u32 *extra;
   u32 samples, samples_log2, sample_mask;
-  /** Whether each sample is tested where it is, or all of them in the middle. */
-  bool several;
+  /** Whether each sample is tested where it is, or all of them in the middle; and lines are rectangles, or only as wide along an axis. */
+  bool several, lines_wide;
   /** Where they are, in 1/16 of a pixel from its upper left. */
   u8 spots[SAMPLES][2];
   /** Barycentric coordinates threads get: bits as the state has them. */
@@ -157,7 +159,7 @@ struct draw {
   } stencil;
   bool bounds;
   float bounds_low, bounds_high;
-  bool independent_alpha, alpha_to_coverage, alpha_to_one, alpha_test;
+  bool independent_alpha, alpha_to_coverage, alpha_dithers, alpha_to_one, alpha_test;
   u32 alpha_function;
   float alpha_reference, constant[4];
   struct blend blend[8];
@@ -181,6 +183,10 @@ struct draw {
       u16 v[3];
       u8 corners, provoking;
       bool rectangle, odd;
+      /** Edges, from each corner to the next, that are between it and others of its polygon: they've no outline. */
+      u8 inner;
+      /** The last line of a strip, or one of a list. */
+      bool last;
       u32 id;
     } one[PRIMS];
     u32 n;

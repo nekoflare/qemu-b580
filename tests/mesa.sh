@@ -10,7 +10,7 @@ O = obj/mesa
 CFLAGS = -O2 -g -pipe -fPIC -fvisibility=hidden -std=gnu17 -Wno-unused-parameter
 OBJ = $(patsubst src/%.c,$(O)/%.o,$(filter-out src/main.c src/window.c,$(wildcard src/*.c)))
 $(O)/xe.so: $(OBJ) $(O)/xe.o
-	clang -shared -Wl,-Bsymbolic -Wl,--wrap=memfd_create -Wl,--wrap=guc_fault -Wl,--wrap=guc_idle -Wl,--wrap=guc_off -o $@ $^ -lm -lpthread
+	clang -shared -Wl,-Bsymbolic -Wl,--wrap=memfd_create -Wl,--wrap=guc_fault -Wl,--wrap=guc_page_fault -Wl,--wrap=guc_idle -Wl,--wrap=guc_off -o $@ $^ -lm -lpthread
 $(O)/%.o: src/%.c
 	clang $(CFLAGS) -MMD -MP -c -o $@ $<
 $(O)/xe.o: tests/mesa/xe.c

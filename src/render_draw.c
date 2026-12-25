@@ -317,29 +317,46 @@ static const u32 *corner(const struct draw *d, u32 v) { return (const u32 *)(voi
 
 // ---------------------------------------------------------------- stream output
 
+/** Where the next vertex goes in each buffer is in registers; a buffer's command can have them loaded before, and kept in memory after. */
+static void stream_from(struct worker *w, struct draw *d) {
+  for (u32 b = 0; b < 4; b++) {
+    u32 *const sob = (u32 *)packet(&d->x->state, OP_SOB + b) + 1;
+    if (!on(sob, SOBB_StreamOffsetWriteEnable)) continue;
+    u32 from = (u32)get(sob, SOBB_StreamOffset);
+    if (from == ~0u && !reach_read(&w->reach, get(sob, SOBB_StreamOutputBufferOffsetAddress), &from, 4)) return;
+    poke(d->x->c, 0x5280 + b * 4, from);
+    // (Once for each such command.)
+    sob[0] &= ~BIT(SOBB_StreamOffsetWriteEnable);
+  }
+}
 static void stream_out(struct worker *w, struct draw *d) {
   const struct state *s = d->state;
   const u32 *so = packet(s, OP_SO);
   if (!on(so, SO_SOFunctionEnable)) return;
+  stream_from(w, d);
   // Without a geometry shader there's stream 0 only.
   const u32 entries = least(s->decls[1] & 255, 128), chosen = s->decls[0] & 15;
   const u32 pitches[4] = {(u32)get(so, SO_Buffer0SurfacePitch), (u32)get(so, SO_Buffer1SurfacePitch), (u32)get(so, SO_Buffer2SurfacePitch),
                           (u32)get(so, SO_Buffer3SurfacePitch)};
   u32 offsets[4];
   for (u32 b = 0; b < 4; b++) offsets[b] = peek(d->x->c, 0x5280 + b * 4);
+  // Of a strip every other triangle is turned around, by its first two vertices or its last ones.
+  static const u8 orders[3][3] = {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}};
+  const u32 turned = 1 + on(so, SO_ReorderMode);
   for (u32 i = 0; i < d->batch.n; i++) {
     const u32 corners = d->batch.one[i].corners;
+    const u8 *const order = orders[d->batch.one[i].odd ? turned : 0];
     d->wanted[0]++;
     bool room = true;
     for (u32 b = 0; b < 4; b++) {
       if (!(chosen >> b & 1)) continue;
       const u32 *sob = packet(s, OP_SOB + b) + 1;
-      if (on(sob, SOBB_SOBufferEnable) && (u64)offsets[b] + corners * pitches[b] > (get(sob, SOBB_SurfaceSize) + 1) * 4) room = false;
+      if (!on(sob, SOBB_SOBufferEnable) || (u64)offsets[b] + corners * pitches[b] > (get(sob, SOBB_SurfaceSize) + 1) * 4) room = false;
     }
     if (!room) continue;
     d->streamed[0]++;
     for (u32 v = 0; v < corners; v++) {
-      const u32 *from = corner(d, d->batch.one[i].v[v]);
+      const u32 *from = corner(d, d->batch.one[i].v[order[v]]);
       u32 at[4] = {0};
       for (u32 e = 0; e < entries; e++) {
         const u32 decl = s->decls[2 + e * 2] & 0xffff;
@@ -356,7 +373,11 @@ static void stream_out(struct worker *w, struct draw *d) {
     for (u32 b = 0; b < 4; b++)
       if (chosen >> b & 1) offsets[b] += corners * pitches[b];
   }
-  for (u32 b = 0; b < 4; b++) poke(d->x->c, 0x5280 + b * 4, offsets[b]);
+  for (u32 b = 0; b < 4; b++) {
+    const u32 *sob = packet(s, OP_SOB + b) + 1;
+    poke(d->x->c, 0x5280 + b * 4, offsets[b]);
+    if (on(sob, SOBB_StreamOutputBufferOffsetAddressEnable)) reach_write(&w->reach, get(sob, SOBB_StreamOutputBufferOffsetAddress), &offsets[b], 4);
+  }
 }
 
 // ---------------------------------------------------------------- primitives
@@ -429,6 +450,13 @@ static bool add(struct worker *w, struct draw *d, const u32 *v, u32 corners, u32
   d->batch.one[n].odd = odd;
   d->batch.one[n].rectangle = d->topology == RECTANGLES;
   d->batch.one[n].id = id;
+  d->batch.one[n].inner = 0;
+  d->batch.one[n].last = d->topology == LINES || d->topology == LINES_ADJACENT;
+  return true;
+}
+/** The one that was added last has such edges in its polygon's inside. */
+static bool inner(struct draw *d, u8 edges) {
+  d->batch.one[d->batch.n - 1].inner = edges;
   return true;
 }
 /** One instance's vertices, in their order, as primitives. */
@@ -442,6 +470,8 @@ static bool assemble(struct worker *w, struct draw *d, u32 instance) {
     const bool ends = i == d->count;
     const u32 x = ends ? 0 : index_at(w, d, i);
     if (ends || (d->cut && d->indexed && x == d->cut_index)) {
+      if ((t == LINE_STRIP && n > 1) || (t == LINE_STRIP_ADJACENT && n > 3)) d->batch.one[d->batch.n - 1].last = true;
+      if (t == POLYGON && n > 2) d->batch.one[d->batch.n - 1].inner &= 3;
       if (t == LINE_LOOP && n > 1 && !add(w, d, (u32[]){v[(n - 1) % 4], first}, 2, line, false, id++, instance)) return false;
       n = 0;
       continue;
@@ -491,22 +521,24 @@ static bool assemble(struct worker *w, struct draw *d, u32 instance) {
       }
       break;
     case FAN:
-    case POLYGON:
     case 22:
-      if (n >= 3) good = add(w, d, (u32[]){first, b, c}, 3, t == POLYGON ? 0 : fan, false, id++, instance);
+      if (n >= 3) good = add(w, d, (u32[]){first, b, c}, 3, fan, false, id++, instance);
+      break;
+    case POLYGON:
+      if (n >= 3) good = add(w, d, (u32[]){first, b, c}, 3, 0, false, id++, instance) && inner(d, n == 3 ? 4 : 5);
       break;
     case QUADS:
       if (n % 4 == 0) {
-        // (Its color is its last vertex's, or its first one's.)
-        good = add(w, d, tri == 0 ? (u32[]){z, a, b} : (u32[]){z, a, c}, 3, tri == 0 ? 0 : 2, false, id, instance) &&
-               add(w, d, tri == 0 ? (u32[]){z, b, c} : (u32[]){a, b, c}, 3, tri == 0 ? 0 : 2, false, id, instance);
+        // (A polygon from its last vertex on, whose color is the whole one's whatever the state says: iris has it so that quads don't follow that.)
+        good = add(w, d, (u32[]){c, z, a}, 3, 0, false, id, instance) && inner(d, 4) && add(w, d, (u32[]){c, a, b}, 3, 0, false, id, instance) &&
+               inner(d, 1);
         id++;
       }
       break;
     case QUAD_STRIP:
       if (n >= 4 && n % 2 == 0) {
-        good = add(w, d, (u32[]){z, a, c}, 3, tri == 0 ? 0 : 2, false, id, instance) &&
-               add(w, d, (u32[]){z, c, b}, 3, tri == 0 ? 0 : 1, false, id, instance);
+        good = add(w, d, (u32[]){c, b, z}, 3, 0, false, id, instance) && inner(d, 4) && add(w, d, (u32[]){c, z, a}, 3, 0, false, id, instance) &&
+               inner(d, 1);
         id++;
       }
       break;

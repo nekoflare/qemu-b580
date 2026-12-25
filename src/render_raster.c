@@ -80,6 +80,21 @@ static void attributes(struct draw *d, const u32 *const *v, u32 corners, u32 pro
   }
 }
 
+/** The same for a point at a triangle's corner, of which it has these parts: its attributes don't change over it, but for a sprite's. */
+static void attributes_at(const struct draw *d, const double *part, float (*setup)[16]) {
+  const u32 sprites = (u32)get(d->sbe, SBE_PointSpriteTextureCoordinateEnable);
+  float *three = setup[0];
+  for (u32 i = 0, in_register = 0; i < d->attributes * 4; i++, three += 3) {
+    if (!(sprites >> i / 4 & 1) && (three[1] != 0 || three[2] != 0)) {
+      three[0] = (float)(three[0] + three[1] * part[1] + three[2] * part[2]);
+      three[1] = three[2] = 0;
+    }
+    if (++in_register < 5) continue;
+    in_register = 0;
+    three++;
+  }
+}
+
 /** Makes edges of a polygon's corners, which go either way round. false: it has no inside. */
 static bool polygon(struct prim *p, const i64 (*at)[2], u32 n) {
   i64 area = 0;
@@ -158,11 +173,12 @@ static bool shares(struct prim *p, const struct place *v) {
   }
   return true;
 }
-static i64 fixed(double x) { return (i64)llrint((x > 1e7 ? 1e7 : x < -1e7 ? -1e7 : x) * SUB); }
+/** In 1/256 of a pixel; the rasterizer has room for that much (PRM, "Vertex XY Clamping and Quantization"). */
+static i64 fixed(double x) { return (i64)llrint((x < 32767 ? x >= -32768 ? x : -32768 : 32767) * SUB); }
 
-/** What depth is moved by (Direct3D's depth bias, by 3DSTATE_RASTER). */
-static void depth_offset(const struct draw *d, struct prim *p, bool enabled, const struct place *v, u32 corners) {
-  if (!enabled) return;
+/** What a triangle's depth is moved by (Direct3D's depth bias, by 3DSTATE_RASTER). */
+static double depth_offset(const struct draw *d, const struct prim *p, bool enabled, const struct place *v) {
+  if (!enabled) return 0;
   const float constant = real(d->raster, RAS_GlobalDepthOffsetConstant), scale = real(d->raster, RAS_GlobalDepthOffsetScale),
               clamp = real(d->raster, RAS_GlobalDepthOffsetClamp);
   const double slope = fmax(fabs(p->z.a), fabs(p->z.b));
@@ -171,31 +187,81 @@ static void depth_offset(const struct draw *d, struct prim *p, bool enabled, con
   else if (!d->depth.there || d->depth.s.format->number == 216) {
     // Floats' smallest step where the depth is largest.
     double most_z = 0;
-    for (u32 i = 0; i < corners; i++) most_z = fmax(most_z, fabs(v[i].z / v[i].w));
+    for (u32 i = 0; i < 3; i++) most_z = fmax(most_z, fabs(v[i].z / v[i].w));
     int e;
     frexp(most_z, &e);
     unit = ldexp(1, e - 24);
   }
-  double by = constant * unit + scale * slope;
-  if (clamp > 0 && by > clamp) by = clamp;
-  if (clamp < 0 && by < clamp) by = clamp;
-  p->z.c += by;
+  const double by = constant * unit + scale * slope;
+  return (clamp > 0 && by > clamp) || (clamp < 0 && by < clamp) ? clamp : by;
 }
 
-static bool line(struct draw *d, struct prim *p, const struct place *v) {
+/** Whether a place, in 1/256, is in some pixel's diamond, which is what's nearer to its middle than half a pixel, across and down together. */
+static bool in_diamond(const i64 *at, u32 along, i64 *middle) {
+  // (The two lower edges belong to it, with the lowest corner, and for steep lines the right one: that one's in the next pixel's square.)
+  for (u32 k = 0; k < 3; k++) {
+    const i64 x = ((at[0] >> 8) - (k == 1)) * SUB + SUB / 2, y = ((at[1] >> 8) - (k == 2)) * SUB + SUB / 2;
+    const i64 right = at[0] - x, down = at[1] - y, far = llabs(right) + llabs(down);
+    if (far > SUB / 2 || (far == SUB / 2 && down <= 0 && !(down == 0 && right > 0 && along == 1))) continue;
+    *middle = along == 0 ? x : y;
+    return true;
+  }
+  return false;
+}
+/**
+ * Edges of the thinnest line there is: of pixels whose diamonds it leaves (PRM, "Zero-Width (Cosmetic) Line Rasterization"). In each column of
+ * pixels, or row if it's steep, that's the one whose middle is nearest to it. Only where it begins and ends the diamonds matter: a pixel is drawn
+ * if the line begins in its diamond, though past its middle, and isn't if it ends in there, but for the last one of all, if that's asked for.
+ */
+static bool thin(struct prim *p, const i64 (*at)[2], bool last) {
+  const i64 across = at[1][0] - at[0][0], down = at[1][1] - at[0][1];
+  const u32 m = llabs(across) >= llabs(down) ? 0 : 1;
+  const bool up = at[1][m] > at[0][m];
+  i64 from = at[0][m], to = at[1][m], middle;
+  if (in_diamond(at[0], m, &middle) && (from < middle) != up) from = middle;
+  if (in_diamond(at[1], m, &middle)) {
+    if (last) middle += up ? 1 : -1;
+    if (last ? (to < middle) == up : (to > middle) == up) to = middle;
+  }
+  // (Middles from `low` up to but without `high`.)
+  const i64 low = up ? from : to + 1, high = up ? to : from + 1;
+  if (low >= high) return false;
+  const i64 whole = llabs(m == 0 ? across : down), turn = m == 0 ? down : across, by = up ? turn : -turn;
+  const i64 c = by * at[0][m] - whole * at[0][1 - m];
+  // Its ends, and what's half a pixel beside it: the upper or left one of two pixels it's between.
+  const i64 edge[4][3] = {{1, 0, -low}, {-1, 0, high - 1}, {-by, whole, whole * (SUB / 2) + c}, {by, -whole, whole * (SUB / 2) - c - 1}};
+  for (u32 i = 0; i < 4; i++) p->edge[i].a = edge[i][m], p->edge[i].b = edge[i][1 - m], p->edge[i].c = edge[i][2];
+  p->edges = 4;
+  // (Moved by half a pixel at most to a middle, and as wide.)
+  i32 box[2][2];
+  box[0][m] = (i32)(low >> 8), box[1][m] = (i32)((high - 1) >> 8) + 1;
+  const i64 a = at[0][1 - m], b = at[1][1 - m];
+  box[0][1 - m] = (i32)(((a < b ? a : b) - SUB) >> 8), box[1][1 - m] = (i32)(((a > b ? a : b) + SUB) >> 8) + 1;
+  p->x0 = box[0][0], p->y0 = box[0][1], p->x1 = box[1][0], p->y1 = box[1][1];
+  return true;
+}
+static bool line(struct draw *d, struct prim *p, const struct place *v, bool last) {
   double x0 = v[0].x / v[0].w, y0 = v[0].y / v[0].w, x1 = v[1].x / v[1].w, y1 = v[1].y / v[1].w;
   double width = real(d->sf, SF_LineWidth);
-  if (width < 1) width = 1;
   const double dx = x1 - x0, dy = y1 - y0, length = hypot(dx, dy);
-  if (length == 0) return false;
-  // With several samples a line is a rectangle; else it's as wide as that along the axis it's nearer to being across.
-  double sx, sy;
-  if (d->several) sx = -dy / length * width / 2, sy = dx / length * width / 2;
-  else if (fabs(dx) >= fabs(dy)) sx = 0, sy = rint(width) / 2;
-  else sx = rint(width) / 2, sy = 0;
-  const i64 at[4][2] = {{fixed(x0 + sx), fixed(y0 + sy)}, {fixed(x1 + sx), fixed(y1 + sy)}, {fixed(x1 - sx), fixed(y1 - sy)},
-                        {fixed(x0 - sx), fixed(y0 - sy)}};
-  if (!polygon(p, at, 4)) return false;
+  if (!(length > 0)) return false;
+  if (d->lines_wide && width == 0) {
+    say(d->x->c, WRONG, "%s: a line of width 0, which there isn't with multisample rasterization (3DSTATE_SF): it's drawn as one of width 1",
+        d->x->job.who);
+    width = 1;
+  }
+  if (width == 0) {
+    if (!thin(p, (const i64[2][2]){{fixed(x0), fixed(y0)}, {fixed(x1), fixed(y1)}}, last && on(d->sf, SF_LastPixelEnable))) return false;
+  } else {
+    // By multisampling's rules it's a rectangle; else it's as wide as that along the axis it's nearer to being across.
+    double sx, sy;
+    if (d->lines_wide) sx = -dy / length * width / 2, sy = dx / length * width / 2;
+    else if (fabs(dx) >= fabs(dy)) sx = 0, sy = width / 2;
+    else sx = width / 2, sy = 0;
+    const i64 at[4][2] = {{fixed(x0 + sx), fixed(y0 + sy)}, {fixed(x1 + sx), fixed(y1 + sy)}, {fixed(x1 - sx), fixed(y1 - sy)},
+                          {fixed(x0 - sx), fixed(y0 - sy)}};
+    if (!polygon(p, at, 4)) return false;
+  }
   // How far along it a place is.
   const struct plane t = {dx / (length * length), dy / (length * length), -(x0 * dx + y0 * dy) / (length * length)};
   p->share[1] = (struct plane){t.a / v[1].w, t.b / v[1].w, t.c / v[1].w};
@@ -208,16 +274,26 @@ static bool line(struct draw *d, struct prim *p, const struct place *v) {
   p->z = (struct plane){t.a * (z1 - z0), t.b * (z1 - z0), t.c * (z1 - z0) + z0};
   return true;
 }
-static bool point(struct draw *d, struct prim *p, const struct place *v, const u32 *words) {
-  double size = on(d->sf, SF_PointWidthSource) ? real(d->sf, SF_PointWidth) : as_float(words[HEADER_SIZE]);
-  if (!on(d->sf, SF_PointWidthSource)) {
+/** Makes the shares of a line's two ends those of the corners that each end is so much of. */
+static void shares_of_ends(struct prim *p, const double *first, const double *second, const struct place *v, u32 corners) {
+  const struct plane a = p->share[0], b = p->share[1];
+  for (u32 c = 0; c < corners; c++) {
+    p->share[c] = (struct plane){a.a * first[c] + b.a * second[c], a.b * first[c] + b.b * second[c], a.c * first[c] + b.c * second[c]};
+    p->w[c] = v[c].w;
+  }
+}
+static bool point(struct draw *d, struct prim *p, const struct place *v, double size) {
+  if (on(d->sf, SF_PointWidthSource)) size = real(d->sf, SF_PointWidth);
+  else {
     const double low = real(d->clip, CLIP_MinimumPointWidth), high = real(d->clip, CLIP_MaximumPointWidth);
     if (!(size >= low)) size = low;
     if (size > high) size = high;
   }
   if (!(size > 0)) return false;
   const double x = v[0].x / v[0].w, y = v[0].y / v[0].w, h = size / 2, w = v[0].w;
-  const i64 at[4][2] = {{fixed(x - h), fixed(y - h)}, {fixed(x + h), fixed(y - h)}, {fixed(x + h), fixed(y + h)}, {fixed(x - h), fixed(y + h)}};
+  // (By OpenGL's rule the right edge's own places are in it, and not the left one's: as if both were a little further.)
+  const i64 on_by = on(d->wm, WM_PointRasterizationRule), left = fixed(x - h) + on_by, right = fixed(x + h) + on_by, top = fixed(y - h), bottom = fixed(y + h);
+  const i64 at[4][2] = {{left, top}, {right, top}, {right, bottom}, {left, bottom}};
   if (!polygon(p, at, 4)) return false;
   // (The second and third corner's shares are how far across and down it a place is.)
   p->share[1] = (struct plane){1 / size / w, 0, (h - x) / size / w};
@@ -244,8 +320,9 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
   p->back = false;
   p->setup = d->batch.setup[slot];
   p->id = d->batch.one[which].id;
-  p->layer = on(d->clip, CLIP_ForceZeroRTAIndexEnable) ? 0 : v[provoking][HEADER_LAYER] & 0x7ff;
-  p->viewport = v[provoking][HEADER_VIEWPORT];
+  // (By the first vertex, whichever has what's flat: PRM, "VPIndex/RTAIndex Selection".)
+  p->layer = on(d->clip, CLIP_ForceZeroRTAIndexEnable) ? 0 : v[0][HEADER_LAYER] & 0x7ff;
+  p->viewport = v[0][HEADER_VIEWPORT];
   if (p->viewport > get(d->clip, CLIP_MaximumVPIndex)) p->viewport = 0;
   const float *vp = d->viewports[p->viewport];
   p->z_low = d->depths[p->viewport][0];
@@ -317,7 +394,7 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
     if (far == 0 && !clips) return 0;
   }
   if (corners == 1) {
-    if (!point(d, p, place, v[0])) return 0;
+    if (!point(d, p, place, as_float(v[0][HEADER_SIZE]))) return 0;
   } else if (corners == 2) {
     // (Its ends are moved in to where it's cut.)
     double t0 = 0, t1 = 1;
@@ -335,20 +412,15 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
       place[i] = (struct place){ends[0].x + (ends[1].x - ends[0].x) * t, ends[0].y + (ends[1].y - ends[0].y) * t,
                                 ends[0].z + (ends[1].z - ends[0].z) * t, ends[0].w + (ends[1].w - ends[0].w) * t};
     }
-    if (!line(d, p, place)) return 0;
-    if (t0 > 0 || t1 < 1) {
-      // (Attributes are the whole one's: its shares, of these two's.)
-      const struct plane a = p->share[0], b = p->share[1];
-      p->share[0] = (struct plane){a.a * (1 - t0) + b.a * (1 - t1), a.b * (1 - t0) + b.b * (1 - t1), a.c * (1 - t0) + b.c * (1 - t1)};
-      p->share[1] = (struct plane){a.a * t0 + b.a * t1, a.b * t0 + b.b * t1, a.c * t0 + b.c * t1};
-      p->w[0] = ends[0].w;
-      p->w[1] = ends[1].w;
-    }
+    if (!line(d, p, place, d->batch.one[which].last)) return 0;
+    // (Attributes are the whole one's.)
+    if (t0 > 0 || t1 < 1) shares_of_ends(p, (const double[2]){1 - t0, t0}, (const double[2]){1 - t1, t1}, ends, 2);
   } else {
     // One that isn't cut, whose corners are somewhere: whether it's seen is known before anything is made of it.
     const u32 cull = (u32)get(d->raster, RAS_CullMode);
+    const u32 fills[2] = {(u32)get(d->raster, RAS_FrontFaceFillMode), (u32)get(d->raster, RAS_BackFaceFillMode)};
     i64 grid[EDGES + 2][2];
-    bool somewhere = d->fast && needed == 0 && !rectangle;
+    bool somewhere = d->fast && needed == 0 && !rectangle && (fills[0] | fills[1]) == 0;
     if (somewhere) {
       double x[3], y[3];
       for (u32 i = 0; i < 3; i++) {
@@ -360,30 +432,43 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
       const bool back = ((area > 0) != d->batch.one[which].odd) == on(d->raster, RAS_FrontWinding);
       if (somewhere && (area == 0 || cull == 0 || (cull == 2 && !back) || (cull == 3 && back))) return 0;
     }
-    if (!shares(p, place)) return 0;
-    // Its corners, by the shares they have of the three it's of.
+    // (One without an inside has an outline all the same.)
+    const bool has_plane = shares(p, place);
+    if (!has_plane) {
+      if (rectangle || fills[1] == 0) return 0;
+      p->z = (struct plane){0, 0, 0};
+    }
+    // Its corners, by the shares they have of the three it's of; and which edges from there on are only between it and others of its polygon.
     u32 n = rectangle ? 4 : 3;
     double shape[EDGES + 2][3];
+    bool inner[EDGES + 2];
+    for (u32 i = 0; i < 4; i++) inner[i] = d->batch.one[which].inner >> i & 1;
     if (!somewhere) memcpy(shape, (const double[4][3]){{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, -1, 1}}, 12 * sizeof(double));
     for (u32 k = 0; k < planes && n > 0; k++) {
       if (!(needed >> k & 1)) continue;
       double next[EDGES + 2][3];
+      bool next_inner[EDGES + 2];
       u32 m = 0;
       for (u32 i = 0; i < n && m + 2 <= EDGES; i++) {
         const double *a = shape[i], *b = shape[(i + 1) % n];
         const double fa = a[0] * inside[k][0] + a[1] * inside[k][1] + a[2] * inside[k][2];
         const double fb = b[0] * inside[k][0] + b[1] * inside[k][1] + b[2] * inside[k][2];
-        if (fa >= 0) memcpy(next[m++], a, sizeof next[0]);
+        if (fa >= 0) {
+          next_inner[m] = inner[i];
+          memcpy(next[m++], a, sizeof next[0]);
+        }
         if ((fa >= 0) != (fb >= 0)) {
           // (From the inner one on, so that the triangle on the other side has the same.)
           const double *in = fa >= 0 ? a : b, *out = fa >= 0 ? b : a;
           const double fi = fa >= 0 ? fa : fb, fo = fa >= 0 ? fb : fa, t = fi / (fi - fo);
           for (int c = 0; c < 3; c++) next[m][c] = in[c] + (out[c] - in[c]) * t;
-          m++;
+          // (From where it's cut on it's an edge as others are.)
+          next_inner[m++] = fa < 0 && inner[i];
         }
       }
       n = m;
       memcpy(shape, next, n * sizeof shape[0]);
+      memcpy(inner, next_inner, n * sizeof inner[0]);
     }
     if (n < 3) return 0;
     for (u32 i = 0; i < n && !somewhere; i++) {
@@ -405,30 +490,44 @@ u32 raster_set_up(struct worker *w, struct draw *d, u32 which, u32 slot) {
       const u32 k = (i + 1) % n;
       area += (double)(grid[i][0] - grid[0][0]) * (double)(grid[k][1] - grid[0][1]) - (double)(grid[k][0] - grid[0][0]) * (double)(grid[i][1] - grid[0][1]);
     }
-    if (area == 0) return 0;
+    // (Without an inside it's seen from behind.)
+    if (area == 0 && (rectangle || fills[1] == 0)) return 0;
     const bool clockwise = (area > 0) != d->batch.one[which].odd;
-    p->back = !rectangle && clockwise == on(d->raster, RAS_FrontWinding);
+    p->back = !rectangle && (area == 0 || clockwise == on(d->raster, RAS_FrontWinding));
     if (!rectangle && (cull == 0 || (cull == 2 && !p->back) || (cull == 3 && p->back))) return 0;
-    const u32 fill = rectangle ? 0 : (u32)get(d->raster, p->back ? RAS_BackFaceFillMode : RAS_FrontFaceFillMode);
+    const u32 fill = rectangle ? 0 : fills[p->back];
     if (fill == 0) {
-      if (!polygon(p, (const i64(*)[2])grid, n)) return 0;
-      depth_offset(d, p, on(d->raster, RAS_GlobalDepthOffsetEnableSolid), place, 3);
+      if (!has_plane || !polygon(p, (const i64(*)[2])grid, n)) return 0;
+      p->z.c += depth_offset(d, p, on(d->raster, RAS_GlobalDepthOffsetEnableSolid), place);
     } else {
-      // Its outline or its corners only, each as a thin rectangle of the same plane.
-      depth_offset(d, p, on(d->raster, fill == 1 ? RAS_GlobalDepthOffsetEnableWireframe : RAS_GlobalDepthOffsetEnablePoint), place, 3);
+      // Its outline or its corners: lines and points as any others, but that what's flat, its number and its side are the triangle's.
+      const double by = depth_offset(d, p, on(d->raster, fill == 1 ? RAS_GlobalDepthOffsetEnableWireframe : RAS_GlobalDepthOffsetEnablePoint), place);
       const struct prim whole_one = *p;
-      attributes(d, v, corners, provoking, p, false, p->setup);
+      float setup[SETUP][16];
+      attributes(d, v, corners, provoking, p, fill == 2, setup);
       u32 out = 0;
       for (u32 i = 0; i < n; i++) {
-        struct prim *q = &d->batch.prims[slot + out];
+        if (inner[i]) continue;
+        const double *const parts[2] = {shape[i], shape[(i + 1) % n]};
+        struct place ends[2] = {{0}};
+        double size = 0;
+        for (u32 c = 0; c < 3; c++) {
+          for (u32 e = 0; e < 2; e++) {
+            ends[e].x += parts[e][c] * place[c].x, ends[e].y += parts[e][c] * place[c].y;
+            ends[e].z += parts[e][c] * place[c].z, ends[e].w += parts[e][c] * place[c].w;
+          }
+          size += parts[0][c] * as_float(v[c][HEADER_SIZE]);
+        }
+        struct prim *const q = &d->batch.prims[slot + out];
         *q = whole_one;
         q->setup = d->batch.setup[slot + out];
-        if (q->setup != p->setup) memcpy(q->setup, p->setup, sizeof d->batch.setup[0]);
-        const i64 *a = grid[i], *b = grid[fill == 1 ? (i + 1) % n : i];
-        const bool flat = llabs(b[0] - a[0]) >= llabs(b[1] - a[1]);
-        const i64 h = SUB / 2, hx = fill == 2 || !flat ? h : 0, hy = fill == 2 || flat ? h : 0;
-        const i64 four[4][2] = {{a[0] - hx, a[1] - hy}, {b[0] + (fill == 2 ? hx : -hx), b[1] - hy}, {b[0] + hx, b[1] + hy}, {a[0] + (fill == 2 ? -hx : hx), a[1] + hy}};
-        if (polygon(q, four, 4) && cut(d, q)) out++;
+        if (fill == 1 ? !line(d, q, ends, false) : !point(d, q, ends, size)) continue;
+        q->z.c += by;
+        if (!cut(d, q)) continue;
+        memcpy(q->setup, setup, sizeof setup);
+        if (fill == 1) shares_of_ends(q, parts[0], parts[1], place, 3);
+        else attributes_at(d, parts[0], q->setup);
+        out++;
       }
       w->count.clipped_out++;
       return out;

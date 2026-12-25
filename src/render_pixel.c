@@ -110,6 +110,8 @@ bool pixel_state(struct worker *w, struct draw *d) {
   d->samples = 1u << d->samples_log2;
   d->sample_mask = (u32)get(packet(s, OP_SM), SM_SampleMask) & ((1u << d->samples) - 1);
   d->several = d->samples > 1 && on(d->raster, RAS_DXMultisampleRasterizationEnable);
+  // (With one sample it's by the API that's said: PRM, "Multisample Modes/State", table 1.)
+  d->lines_wide = d->several || (on(d->raster, RAS_DXMultisampleRasterizationEnable) && get(d->raster, RAS_APIMode) != 0);
   if (get(d->raster, RAS_ForcedSampleCount) > 1)
     say(c, UNKNOWN, "%s: 3DSTATE_RASTER forces %u samples: they're drawn as the target has them", who,
         1u << (get(d->raster, RAS_ForcedSampleCount) - 1));
@@ -164,6 +166,7 @@ bool pixel_state(struct worker *w, struct draw *d) {
   if (!reach_read(&w->reach, dynamic + get(bsp, BSP_BlendStatePointer), words, sizeof words)) return false;
   d->independent_alpha = on(words, BLEND_IndependentAlphaBlendEnable);
   d->alpha_to_coverage = on(words, BLEND_AlphaToCoverageEnable) && d->samples > 1 && !on(extra, PSX_PixelShaderDisablesAlphaToCoverage);
+  d->alpha_dithers = on(words, BLEND_AlphaToCoverageDitherEnable);
   d->alpha_to_one = on(words, BLEND_AlphaToOneEnable);
   d->alpha_test = on(words, BLEND_AlphaTestEnable);
   d->alpha_function = (u32)get(words, BLEND_AlphaTestFunction);
@@ -212,6 +215,8 @@ bool pixel_state(struct worker *w, struct draw *d) {
     d->shades = false;
   if (on(packet(s, OP_WMC), WMC_ChromaKeyKillEnable)) say(c, UNKNOWN, "%s: a chroma key isn't looked for", who);
   if (on(d->wm, WM_PolygonStippleEnable) || on(d->wm, WM_LineStippleEnable)) say(c, UNKNOWN, "%s: stippling isn't there: all of it is drawn", who);
+  if (on(d->raster, RAS_AntialiasingEnable) || on(d->raster, RAS_SmoothPointEnable))
+    say(c, UNKNOWN, "%s: smooth lines and points aren't there: alpha isn't less at their edges (3DSTATE_RASTER)", who);
   return true;
 }
 
@@ -251,9 +256,8 @@ u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i3
   if (cover == 0 || (!d->depth.test && !d->depth.write && !d->stencil.test && !d->bounds)) return cover;
   const struct surface *ds = &d->depth.s, *ss = &d->stencil.s;
   const bool has_depth = d->depth.there && (d->depth.test || d->depth.write || d->bounds) && (u32)x < minified(ds->width, ds->first_level) &&
-                         (u32)y < minified(ds->height, ds->first_level) && p->layer < d->depth.layers;
-  const bool has_stencil = d->stencil.test && (u32)x < minified(ss->width, ss->first_level) && (u32)y < minified(ss->height, ss->first_level) &&
-                           p->layer < d->stencil.layers;
+                         (u32)y < minified(ds->height, ds->first_level);
+  const bool has_stencil = d->stencil.test && (u32)x < minified(ss->width, ss->first_level) && (u32)y < minified(ss->height, ss->first_level);
   u32 left = 0;
   for (u32 s = 0; s < d->samples; s++) {
     if (!(cover >> s & 1)) continue;
@@ -266,7 +270,7 @@ u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i3
       const u8 *spot = d->spots[d->several ? s : 0];
       is.f[0] = z != NULL ? (*z > p->z_low ? (*z < p->z_high ? *z : p->z_high) : p->z_low)
                           : held_depth(p, at_plane(&p->z, x + spot[0] / 16.0, y + spot[1] / 16.0));
-      if (!surface_read(&w->reach, ds, (u32)x, (u32)y, ds->first_layer + p->layer, ds->first_level, s, now)) return 0;
+      if (!surface_read(&w->reach, ds, (u32)x, (u32)y, ds->first_layer + layer_of(p, d->depth.layers), ds->first_level, s, now)) return 0;
       memcpy(bytes, now, 4);
       if (ds->format->number == 216) memcpy(&was.f[0], now, 4);
       else {
@@ -280,24 +284,38 @@ u32 pixel_test(struct worker *w, struct draw *d, const struct prim *p, i32 x, i3
     if (has_stencil) {
       const struct stencil *side = &d->stencil.side[p->back];
       u8 v;
-      if (!surface_read(&w->reach, ss, (u32)x, (u32)y, ss->first_layer + p->layer, ss->first_level, s, &v)) return 0;
+      if (!surface_read(&w->reach, ss, (u32)x, (u32)y, ss->first_layer + layer_of(p, d->stencil.layers), ss->first_level, s, &v)) return 0;
       const u32 r = reference != NULL ? *reference : side->reference;
       const bool passes = compare(side->function, r & side->test_mask, v & side->test_mask);
       const u32 op = !passes ? side->fails : !passes_z ? side->passes_not_z : side->passes;
       const u8 next = (u8)((v & ~side->write_mask) | (stencil_op(op, v, r) & side->write_mask));
       if (writes && d->stencil.write && next != v &&
-          !surface_write(&w->reach, ss, (u32)x, (u32)y, ss->first_layer + p->layer, ss->first_level, s, &next))
+          !surface_write(&w->reach, ss, (u32)x, (u32)y, ss->first_layer + layer_of(p, d->stencil.layers), ss->first_level, s, &next))
         return 0;
       if (!passes) continue;
     }
     if (!passes_z) continue;
     if (writes && has_depth && d->depth.write) {
       if (ds->format->number == 216) memcpy(bytes, &is.f[0], 4);
-      if (!surface_write(&w->reach, ds, (u32)x, (u32)y, ds->first_layer + p->layer, ds->first_level, s, bytes)) return 0;
+      if (!surface_write(&w->reach, ds, (u32)x, (u32)y, ds->first_layer + layer_of(p, d->depth.layers), ds->first_level, s, bytes)) return 0;
     }
     left |= 1u << s;
   }
   return left;
+}
+
+/**
+ * Samples a pixel keeps by its alpha: none at 0, all at 1, and never fewer for more. Which go first is as Mesa has it in the shaders it does this in
+ * by itself (brw_nir_lower_alpha_to_coverage()), of sixteen steps. By the PRM it may change from pixel to pixel ("Dither"), but not how: here it's by
+ * the four thresholds of every ordered dithering.
+ */
+static u32 alpha_covers(const struct draw *d, float alpha, i32 x, i32 y) {
+  static const u16 covers[17] = {0,      0x0100, 0x1010, 0x1110, 0x8888, 0x8988, 0x9898, 0x9998, 0xaaaa,
+                                 0xabaa, 0xbaba, 0xbbba, 0xeeee, 0xefee, 0xfefe, 0xfffe, 0xffff};
+  static const u8 more[2][2] = {{14, 6}, {2, 10}};
+  // (What isn't a number is nothing.)
+  const float held = alpha > 0 ? (alpha < 1 ? alpha : 1) : 0;
+  return covers[least((u32)(held * 16 + (d->alpha_dithers ? (float)more[y & 1][x & 1] / (float)d->samples : 0)), 16)];
 }
 
 // ---------------------------------------------------------------- blending
@@ -554,10 +572,8 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
       if (has_mask) mask &= ((const u16 *)(const void *)payload_at(m, mask_at))[lane % 32];
       const float alpha = as_float(has_alpha ? WORD(alpha_at, i) : WORD(color_at + 3 * grfs, i));
       if (d->alpha_test && !compare(d->alpha_function, alpha, d->alpha_reference)) mask = 0;
-      if (d->alpha_to_coverage) {
-        const i32 n = (i32)lrintf((alpha > 0 ? (alpha < 1 ? alpha : 1) : 0) * (float)d->samples);
-        mask &= (1u << n) - 1;
-      }
+      // (Not if the shader has a mask of its own: PRM, "Alpha Coverage".)
+      if (d->alpha_to_coverage && !has_mask) mask &= alpha_covers(d, alpha, q->x + (i32)(lane & 1), q->y + (i32)(lane >> 1 & 1));
       if (!d->tests_first) {
         const float z = has_z ? as_float(WORD(z_at, i)) : 0;
         const u8 *reference = has_stencil ? payload_at(m, stencil_at) + lane % 32 : NULL;
@@ -587,8 +603,7 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
   }
   const struct blend *b = &d->blend[target];
   const u32 level = surface->levels - 1, width = minified(surface->width, level), height = minified(surface->height, level),
-            z = surface->first_layer + s->p->layer;
-  if (s->p->layer >= (surface->type == TYPE_3D ? minified(surface->depth, level) : surface->layers)) return true;
+            z = surface->first_layer + layer_of(s->p, surface->type == TYPE_3D ? minified(surface->depth, level) : surface->layers);
   if (!d->fast_clear && b->mask == 0) return true;
   if (d->resolves) {
     if (read_once(w, surface, z, level)) surface_resolved(w, surface, z, level);
