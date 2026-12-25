@@ -324,6 +324,11 @@ static const char *odd_leaf(struct card *c, const struct way *w) {
 static u8 pat_index(u64 e, int level) {
   return (u8)(FIELD(e, 4, 3) + (level == 0 ? FIELD(e, 7, 7) : FIELD(e, 12, 12)) * 4 + FIELD(e, 62, 62) * 8 + FIELD(e, 61, 61) * 16);
 }
+/**
+ * In an entry of level 1: its table is a small one, of 32 entries, each for 64 KiB (XE_PDE_64K; xe_pt.c's xe_compact_pt_shifts). Linux has
+ * them where it can; Intel's driver for Windows has them for all its video memory.
+ */
+enum { COMPACT = 0x40 };
 /** By the tables, as they are now. */
 static bool walk(struct card *c, u64 root, u64 page, struct way *w, who_t who) {
   u64 table = root & 0xffffffffff000ull;
@@ -341,6 +346,18 @@ static bool walk(struct card *c, u64 root, u64 page, struct way *w, who_t who) {
     if (!(e & 1)) return false;
     if (level > 0 && !(e & 0x80)) {
       // (Tables are always in video memory on a card that has some.)
+      if (level == 1 && (e & COMPACT)) {
+        const u64 small = (e & 0xfffffffffff00ull) + (page >> 16) % 32 * 8;
+        if (small + 8 > VRAM_CCS || (w->at[0] = (const u64 *)vram(c, small, 8, who)) == NULL) return false;
+        const u64 of = w->was[0] = __atomic_load_n(w->at[0], __ATOMIC_RELAXED);
+        if (!(of & 1)) return false;
+        // From here on it's as if there were an entry for each 4 KiB of it.
+        w->level = 0;
+        w->entry = (of & ~0xf000ull) | (page & 0xf000);
+        w->pat = pat_index(of, 0);
+        w->pat_value = pat_entry(c, w->pat);
+        return w->there = true;
+      }
       table = e & 0xffffffffff000ull;
       continue;
     }
@@ -372,6 +389,8 @@ void space_look(struct card *c, const struct space *s, u64 va, struct region_loo
       if (level == 1) l->large = e;
       return;
     }
+    // (Those tables aren't told: whoever asks goes the long way.)
+    if (level == 1 && (e & COMPACT)) return;
     table = e & 0xffffffffff000ull;
   }
   if (table + PAGE <= VRAM_CCS) l->pages = (const u64 *)(const void *)vram(c, table, PAGE, "a look");
