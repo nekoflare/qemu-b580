@@ -161,14 +161,14 @@ struct pages {
 };
 /** Zeros, for what isn't asked for. */
 static const u8 nothing[2 * GRF_BYTES + 32];
-/** Where a page is, by its number from the surface's first on; NULL: nowhere, and k->missing. */
-static inline const u8 *page_at(struct pages *k, u32 page) {
-  const u64 va = k->in->base + (u64)page * PAGE, number = (va & 0xffffffffffffull) / PAGE;
+/** The beginning of the page of a byte, by how far that is from the surface's first page; NULL: nowhere, and k->missing. */
+static inline const u8 *page_at(struct pages *k, u32 at) {
+  const u64 va = k->in->base + at, number = (va & 0xffffffffffffull) / PAGE;
   const u32 i = (u32)(number ^ number >> 8) % REACH;
   if (k->r->seen[false][i].page == number + 1) return k->r->seen[false][i].at;
   const u8 *p = reach_look(k->r, va, false);
-  if (p == NULL) k->missing = true;
-  return p;
+  if (p == NULL) return k->missing = true, NULL;
+  return p - va % PAGE;
 }
 /** The texels of a corner of eight lanes: how far from the surface's base they are, and which lanes want one. */
 struct corner {
@@ -187,7 +187,7 @@ static inline bool find(struct pages *k, const struct corner *c, u32 n, const u8
       const u32 l = (u32)__builtin_ctz(m);
       if (at[l] / PAGE != last) {
         last = at[l] / PAGE;
-        page = page_at(k, last);
+        page = page_at(k, at[l]);
         if (page == NULL) return false;
       }
       to[i][l] = page + at[l] % PAGE;
@@ -305,14 +305,14 @@ static inline __attribute__((noinline)) const u8 *other_pages(struct pages *k, c
     if (left == 0) return base;
     const u32 next = (u32)__builtin_ctz(left);
     last = of[next / 8][next % 8];
-    const u8 *p = page_at(k, last);
+    const u8 *p = page_at(k, at[next / 8][next % 8]);
     if (p == NULL || p != base + (u64)last * PAGE) return NULL;
   }
 }
 INLINE const u8 *in_one(struct pages *k, const uints *at, u32 n, u32 lanes) {
   const uints first = (uints)_mm256_permutevar8x32_epi32((__m256i)at[0], (__m256i)whole_all(__builtin_ctz(lanes)));
-  const u32 page = (u32)_mm256_extract_epi32((__m256i)first, 0) / PAGE;
-  const u8 *p = page_at(k, page);
+  const u32 one = (u32)_mm256_extract_epi32((__m256i)first, 0), page = one / PAGE;
+  const u8 *p = page_at(k, one);
   if (p == NULL) return NULL;
   p -= (u64)page * PAGE;
   uints differ = at[0] ^ first;

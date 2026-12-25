@@ -87,7 +87,7 @@ INLINE bool any_bit(ulongs v) {
 INLINE u8 *page_there(struct card *c, struct thread *t, u64 va, bool write) {
   const u64 page = (va & ADDRESS_BITS) / PAGE;
   const struct page_seen *const p = page_seen(page, write);
-  return UNLIKELY(p->page != page + eu_seen.key) ? eu_memory_page(c, t, page, write) : p->at;
+  return UNLIKELY(p->page != page + eu_seen.key) ? eu_memory_page(c, t, va & ADDRESS_BITS, write) : p->at;
 }
 /** What's read is put together if it's on two pages. (What's written so is eu_mem.c's.) */
 static __attribute__((noinline)) u8 *on_two_pages(struct card *c, struct thread *t, u64 va, const u8 *first, u32 span, bool write, u8 *over) {
@@ -122,7 +122,7 @@ static __attribute__((noinline)) bool in_many_pages(struct card *c, struct threa
     const u32 n = (u32)__builtin_ctz(left);
     const struct page_seen *const p = (const struct page_seen *)(const void *)(seen + entry[n]);
     there[n] = (u64)p->at;
-    if (UNLIKELY(p->page != says[n]) && (there[n] = (u64)eu_memory_page(c, t, says[n] - eu_seen.key, write)) == 0) return false;
+    if (UNLIKELY(p->page != says[n]) && (there[n] = (u64)eu_memory_page(c, t, va[n] & ADDRESS_BITS, write)) == 0) return false;
   }
   const ulongs on = lanes64(lanes), pages = *(const ulongs *)(const void *)there;
   *(ulongs *)(void *)at = pages + (in & on);

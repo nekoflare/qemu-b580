@@ -119,11 +119,12 @@ bool typed_lanes(const struct typed *t) {
       const u32 l = (u32)__builtin_ctz(m);
       if (o[l] / PAGE != last) {
         last = o[l] / PAGE;
-        const u64 va = in->base + (u64)last * PAGE;
+        const u64 va = in->base + o[l];
         if (reads) page = reach_look_at(&t->w->reach, va, false);
         if (reads && page == NULL) return false;
         if (t->store) page = reach_look_at(&t->w->reach, va, true);
         if (page == NULL) return false;
+        page -= va % PAGE;
       }
       to[n * 8 + l] = page + o[l] % PAGE;
     }

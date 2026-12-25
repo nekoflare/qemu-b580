@@ -115,14 +115,12 @@ static bool face_of(struct face *f, const struct place_of *p, u64 width, u32 row
   // (Past its pitch a row goes on in the next row of tiles.)
   return !write || ((column + width - 1) >> t->u) - (column >> t->u) < s->pitch >> t->u;
 }
-/** The address of a page of tiles. */
-static u64 tile_page(const struct face *f, u32 column, u64 row) {
+/** The address of a byte of a picture in tiles. */
+static u64 tile_at(const struct face *f, u32 column, u64 row) {
   const struct tiling *t = f->tiling;
   const u32 bits = t->u + t->v + t->r + t->s;
-  column &= ~((1u << f->across_bits) - 1);
-  row &= ~(u64)((1u << f->down_bits) - 1);
   return f->at + (row >> t->v) * f->stride + ((u64)(column >> t->u) << bits) +
-         ((f->slice | t->across[column & ((1u << t->u) - 1)] | t->down[row & ((1u << t->v) - 1)]) & ~(PAGE - 1));
+         (f->slice | t->across[column & ((1u << t->u) - 1)] | t->down[row & ((1u << t->v) - 1)]);
 }
 static u64 row_at(const struct face *f, u32 row) { return f->at + row * f->stride; }
 /** Rows from this one on that are in the same pages, if it's in tiles. */
@@ -134,10 +132,11 @@ static u32 rows_together(const struct face *f, u32 row, u32 most) {
 
 // ------------------------------------------------------------- 1. the pages
 
+/** The page of a byte. (It's asked for by that one, which copy.c comes to first: of what else is in the page nothing is noted, or said.) */
 static u8 *find(struct go *g, u64 at, bool write) {
   struct copying *k = g->k;
-  u8 *p = reach_at(&k->reach, at & ~(u64)(PAGE - 1), write);
-  if (p != NULL) return p;
+  u8 *p = reach_at(&k->reach, at, write);
+  if (p != NULL) return p - at % PAGE;
   // It's a fault once copy.c has come to it.
   k->lost = true;
   k->writing = write;
@@ -163,11 +162,11 @@ static bool find_for(struct go *g, const struct face *f, u32 list, u32 row, u32 
     // (All the band's rows are in the first one's pages.)
     if (in_band > 0) return *next = ~0ull, true;
     const u32 column = f->column + (u32)x, wide = 1u << f->across_bits;
-    page = tile_page(f, column, f->row + row);
-    if ((p = find(g, page, write)) == NULL) return false;
+    const u64 at = tile_at(f, column, f->row + row);
+    if ((p = find(g, at, write)) == NULL) return false;
     list += (column >> f->across_bits) - (f->column >> f->across_bits);
     *next = x + (wide - column % wide);
-    page = page / PAGE + 1;
+    page = at / PAGE + 1;
   }
   g->pages[list] = p;
   if (!is_new) return true;

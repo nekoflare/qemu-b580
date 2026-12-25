@@ -32,6 +32,7 @@ enum {
   LONGEST = 96,
   JUMPS = 6 * PLACES,
 };
+_Static_assert(COUNT(((struct jit *)NULL)->hash) >= 2 * CONSTANTS, "a table of constants that may be full");
 
 /** A place where lanes may go on, or wait. */
 struct place {
@@ -94,9 +95,9 @@ struct rm constant(struct jit *j, const void *bytes) {
   u64 w[4];
   memcpy(w, bytes, 32);
   u64 h = (w[0] ^ w[1] * 3 ^ w[2] * 5 ^ w[3] * 7) * 0x9e3779b97f4a7c15ull;
-  for (u32 n = (u32)(h >> 51);; n = (n + 1) % COUNT(j->hash)) {
+  for (u32 n = (u32)(h >> 48);; n = (n + 1) % COUNT(j->hash)) {
     if (j->hash[n] == 0) {
-      // (Full: eu_jit_new_program() sees to it that this doesn't happen.)
+      // (Full: eu_jit_build() sees to it that this doesn't happen.)
       if (j->constants == CONSTANTS) bug("no room for constants");
       memcpy(j->buffer + j->constants * 32, w, 32);
       j->hash[n] = (u16)++j->constants;
@@ -321,6 +322,7 @@ static void wait_at(struct jit *j, u32 r, const struct place *p, bool left) { gr
 static void passes_by(struct going *g, struct thread *t, struct step *s, u32 from, u32 past) {
   u32 all = 0;
   for (u32 n = from; n < past; n++) all |= g->waits[n] | g->gone[n];
+  if (all == 0) return;
   const u32 lane = (u32)__builtin_ctz(all);
   for (u32 n = from; n < past; n++)
     if ((g->waits[n] | g->gone[n]) >> lane & 1) eu_passes_by(g->card, t, s, g->program->places[n].ip, lane);
@@ -328,16 +330,23 @@ static void passes_by(struct going *g, struct thread *t, struct step *s, u32 fro
 /** The thread goes on at `far`. Who waits before that, from a place on, never runs again, which is a mistake that's told. */
 static void go_over(struct jit *j, struct step *s, u32 ip, const struct place *from, const struct place *far) {
   struct building *const b = j->building;
-  bool any = false;
-  for (const struct place *p = from; p < far; p++)
-    for (u32 left = 0; left < 2; left++)
-      if (left ? p->left : p->joins) {
-        gr(j, any ? OR : MOV, RAX, going_at((u32)waits_at(b, p, left)));
-        any = true;
-      }
-  if (any) {
-    gr(j, TEST, RAX, host(RAX));
-    u8 *const none = jcc(j, EQUAL);
+  // (Only a few are looked at here: a program may have thousands, and as many jumps over all of them.)
+  enum { FEW_PLACES = 16 };
+  u32 many = 0;
+  for (const struct place *p = from; p < far && many <= FEW_PLACES; p++) many += p->left + p->joins;
+  if (many != 0) {
+    u8 *none = NULL;
+    if (many <= FEW_PLACES) {
+      bool any = false;
+      for (const struct place *p = from; p < far; p++)
+        for (u32 left = 0; left < 2; left++)
+          if (left ? p->left : p->joins) {
+            gr(j, any ? OR : MOV, RAX, going_at((u32)waits_at(b, p, left)));
+            any = true;
+          }
+      gr(j, TEST, RAX, host(RAX));
+      none = jcc(j, EQUAL);
+    }
     store_constant(j, T(ip), ip);
     gm(j, 1, MOV, RDI, host(R14), 0);
     gm(j, 1, MOV, RSI, host(RBX), 0);
@@ -345,7 +354,7 @@ static void go_over(struct jit *j, struct step *s, u32 ip, const struct place *f
     set(j, RCX, (u32)(from - b->places));
     set(j, R8, (u32)(far - b->places));
     call_c(j, (const void *)passes_by);
-    aim(none, j->at);
+    if (none != NULL) aim(none, j->at);
   }
   to(j, jmp(j), far, true);
 }
@@ -704,7 +713,8 @@ enum built eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 roo
   if (many == 0 || many <= *known || ran / 32 < many) return NOT_YET;
   *known = many;
   if (!look_for_places(b, &found)) return NEVER;
-  if (j->at + (u64)many * EACH > j->buffer + BUFFER || j->constants + many * 8 > CONSTANTS) return j->at == j->first ? NEVER : NO_ROOM;
+  // (And some for what all of its instructions have in common.)
+  if (j->at + (u64)(many + LONGEST) * EACH > j->buffer + BUFFER || j->constants + many * 8 + 256 > CONSTANTS) return j->at == j->first ? NEVER : NO_ROOM;
 
   j->cr0 = t->cr0;
   j->need = found.need;
@@ -712,7 +722,7 @@ enum built eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 roo
   for (u32 some = 0; some < 2; some++) {
     bool on = false;
     for (u32 n = 0; n < b->places_n; n++) {
-      if (b->jumps_n + 64 > JUMPS || b->seldoms + 2 * LONGEST > JUMPS) return NEVER;
+      if (b->jumps_n + 64 > JUMPS || b->seldoms + 2 * LONGEST > JUMPS || j->at + LONGEST * EACH / 2 > j->buffer + BUFFER) return NEVER;
       on = block(j, &b->places[n], t->grfs, some, on && !some && !b->places[n].entered);
     }
     seldoms(j);

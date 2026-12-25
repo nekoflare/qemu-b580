@@ -274,9 +274,9 @@ static bool quick_at(struct ask *a, const struct spot *p, u32 level, bool linear
   const u8 *from[4];
   if (((r0 + c0) ^ (r1 + c1)) / PAGE == 0 && ((r0 + c1) ^ (r1 + c0)) / PAGE == 0 && ((r0 + c0) ^ (r0 + c1)) / PAGE == 0) {
     // (All in one page, as is usual.)
-    const u8 *page = reach_at(&a->w->reach, (r0 + c0) & ~(u64)(PAGE - 1), false);
-    if (page == NULL) return false;
-    from[0] = page + (r0 + c0) % PAGE;
+    from[0] = reach_at(&a->w->reach, r0 + c0, false);
+    if (from[0] == NULL) return false;
+    const u8 *page = from[0] - (r0 + c0) % PAGE;
     from[1] = page + (r0 + c1) % PAGE;
     from[2] = page + (r1 + c0) % PAGE;
     from[3] = page + (r1 + c1) % PAGE;

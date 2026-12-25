@@ -7,9 +7,11 @@
 //   eu_jit N [SEED]   N programs
 //   SHOW=1            shows the program that went wrong
 #include "../src/eu.h"
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static u64 seed = 1;
 static u32 any(u32 below) {
@@ -41,7 +43,8 @@ _Noreturn void bug(const char *fmt, ...) {
 }
 u64 now_ns(struct card *c) { return 1000; }
 
-enum { CODE = 0x100000, CODE_BYTES = 8 * PAGE, MEMORY = 0x200000, MEMORY_BYTES = 0x10000 };
+/** (Those made at random are at the beginning of it.) */
+enum { CODE = 0x100000, CODE_BYTES = 128 * PAGE, RANDOM_BYTES = 8 * PAGE, MEMORY = 0x200000, MEMORY_BYTES = 0x10000 };
 static u8 *code_there, *memory_there;
 u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who) {
   if (va >= CODE && va < CODE + CODE_BYTES) {
@@ -589,11 +592,11 @@ static void spoil(void) {
   }
 }
 static void write_code(void) {
-  memset(code_there, 0, CODE_BYTES);
+  memset(code_there, 0, RANDOM_BYTES);
   // (So that it's always other code.)
   static u32 serial;
   serial++;
-  memcpy(code_there, made.words, made.n * 16 < CODE_BYTES - 16 ? made.n * 16 : CODE_BYTES - 16);
+  memcpy(code_there, made.words, made.n * 16 < RANDOM_BYTES - 16 ? made.n * 16 : RANDOM_BYTES - 16);
   memcpy(code_there + PAGE - 4, &serial, made.n * 16 < PAGE ? 4 : 0);
 }
 
@@ -620,6 +623,75 @@ static void shrink(const char *which, u64 from, bool wild) {
   both(which, 6, 3000, wild);
 }
 
+// ------------------------------------------------------------------ large ones
+
+/** A program that's in memory from an instruction on, once, whatever its registers and flags are (0), and once more when it's translated. */
+static bool translated(const char *which, u32 at, u32 instructions) {
+  u64 ran[2];
+  for (u32 k = 0; k < 2; k++) {
+    memset(&other, 0, sizeof other);
+    prepare(&other, 0xffff, 0, 1);
+    other.instructions = other.instruction_base = CODE + at * 16;
+    eu_ways.jit = TRANSLATED_AT_ONCE;
+    const enum ran how = eu_run(&card, &other, 1000000);
+    ran[k] = other.ran;
+    if (how != ENDED) return printf("%s: it's %u after %llu instructions\n", which, how, (unsigned long long)other.ran), false;
+  }
+  if (ran[0] != instructions || ran[1] != instructions)
+    return printf("%s: %llu and %llu instructions, not %u\n", which, (unsigned long long)ran[0], (unsigned long long)ran[1], instructions), false;
+  return true;
+}
+static void too_long(int n) {
+  static const char words[] = "eu_jit: a large program isn't translated in a minute\n";
+  (void)!write(1, words, sizeof words - 1);
+  _exit(1);
+}
+/** What a program can have most of: numbers of its own, for which there's a table; and jumps over places where others wait. */
+static bool large(void) {
+  u32 (*const to)[4] = (u32(*)[4])(void *)code_there;
+  struct inst last = {.op = OP_SEND, .form = FORM_SEND, .lanes = 8, .no_mask = true, .ends = true, .function = TO_GATEWAY, .descriptor = 0x02000010,
+                      .bytes = 16, .sources = 2};
+  last.src[0].file = GRF;
+  signal(SIGALRM, too_long);
+  alarm(60);
+  bool good = true;
+  eu_look(&card);
+  eu_invalidate(&card);
+  memset(code_there, 0, CODE_BYTES);
+  enum { EACH = 2500, PROGRAMS = 8 };
+  for (u32 p = 0; p < PROGRAMS; p++) {
+    for (u32 n = 0; n < EACH; n++) {
+      struct inst i = {.op = OP_MOV, .form = FORM_ONE, .lanes = 16, .bytes = 16, .sources = 1};
+      i.dst = (struct operand){.file = GRF, .type = UD, .nr = (u8)(10 + n % 100), .hstride = 1};
+      i.src[0] = (struct operand){.file = IMM, .type = UD, .imm = 0x1000000 + p * EACH + n};
+      encode(&i, to[p * (EACH + 1) + n]);
+    }
+    encode(&last, to[p * (EACH + 1) + EACH]);
+  }
+  for (u32 p = 0; p < PROGRAMS && good; p++) good = translated("many numbers", p * (EACH + 1), EACH + 1);
+
+  // Each goto is taken by nobody, and would go over all places that those after it have made.
+  eu_look(&card);
+  eu_invalidate(&card);
+  memset(code_there, 0, CODE_BYTES);
+  enum { JUMPS = 1700 };
+  for (u32 n = 0; n < JUMPS; n++) {
+    struct inst i = {.op = OP_GOTO, .form = FORM_BRANCH, .lanes = 16, .bytes = 16, .predicate = P_NORMAL, .branch_control = true};
+    i.jip = i.uip = JUMPS * 16;
+    u32 sources;
+    i.form = (u8)eu_form(OP_GOTO, &sources);
+    encode(&i, to[n]);
+    i = (struct inst){.op = OP_JOIN, .form = i.form, .lanes = 16, .bytes = 16, .jip = 16, .uip = 16};
+    encode(&i, to[JUMPS + n]);
+  }
+  encode(&last, to[2 * JUMPS]);
+  const u64 had = eu_jit_counts(eu_jit_mine()).programs;
+  good &= translated("many jumps", 0, 2 * JUMPS + 1);
+  if (eu_jit_mine() != NULL && eu_jit_counts(eu_jit_mine()).programs == had) good = false, printf("many jumps: they aren't translated\n");
+  alarm(0);
+  return good;
+}
+
 int main(int argc, char **argv) {
   const u32 many = argc > 1 ? (u32)atol(argv[1]) : 2000;
   const u64 first = argc > 2 ? (u64)atol(argv[2]) : 1;
@@ -629,7 +701,7 @@ int main(int argc, char **argv) {
   card.o.shaders = SHADERS_NONE;
   eu_ways.slow = true;
   eu_new(&card);
-  int bad = 0;
+  int bad = argc > 1 ? 0 : !large();
   for (u64 n = first; n < first + many && bad < 5; n++) {
     seed = n * 0x9e3779b97f4a7c15ull + 12345;
     whole_program();

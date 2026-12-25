@@ -57,9 +57,12 @@ static struct one {
 static u8 *before, *slowly;
 static u8 *slm, *urb;
 static u32 slm_bytes, urb_bytes;
+/** Of the bytes that pages were asked for by, but for that of states: the first one in its page. */
+static u32 lowest;
 u8 *space_at(struct card *c, const struct space *s, u64 va, u64 *left, u32 *pat, bool write, who_t who) {
   static u8 lost[PAGE], zeros[PAGE];
   va &= ADDRESS_BITS;
+  if (va / PAGE != HERE / PAGE && va % PAGE < lowest) lowest = va % PAGE;
   *left = PAGE - va % PAGE;
   for (u32 n = 0; n < PAGES_THERE; n++) {
     const struct one *const p = &memory[n];
@@ -291,6 +294,83 @@ static void both_ways(u32 many) {
     if (of_kind[op] == 0 && op != 1 && op != 5 && op != LOAD_BLOCK && op != STORE_BLOCK) printf("eu_mem: operation %u was never done the quick way\n", op), failures++;
 }
 
+// -------------------------------------------------------------- usual ones
+
+static const struct {
+  const char *what;
+  u32 op, sfid, how, wide, kind, vector, block, lanes, mask, pages;
+} ALL[] = {
+    {"load one of 32 bits, surface", LOAD, TO_UGM, SLOT, 2, 2, 0, 0, 16, 0xffff, 1},
+    {"load four of 32 bits, surface", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 1},
+    {"the same, half of the lanes", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0x5b3a, 1},
+    {"the same, one lane", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0x0010, 1},
+    {"the same, two pages", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 2},
+    {"the same, eight pages", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 8},
+    {"the same, all at one place", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 0},
+    {"load three of 32 bits, surface", LOAD, TO_UGM, SLOT, 2, 2, 2, 0, 16, 0xffff, 1},
+    {"load four of 32 bits, flat", LOAD, TO_UGM, FLAT, 3, 2, 3, 0, 16, 0xffff, 1},
+    {"load one of 32 bits, 32 lanes", LOAD, TO_UGM, BINDLESS, 2, 2, 0, 0, 32, ONES, 1},
+    {"load one of 64 bits, flat", LOAD, TO_UGM, FLAT, 3, 3, 0, 0, 16, 0xffff, 1},
+    {"load a byte, surface", LOAD, TO_UGM, SLOT, 2, 4, 0, 0, 16, 0xffff, 1},
+    {"store one of 32 bits, surface", STORE, TO_UGM, SLOT, 2, 2, 0, 0, 16, 0xffff, 1},
+    {"store four of 32 bits, surface", STORE, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 1},
+    {"a block of 64 bytes, surface", LOAD, TO_UGM, SLOT, 2, 2, 5, 1, 1, 1, 1},
+    {"a block of 256 bytes, flat", LOAD, TO_UGM, FLAT, 3, 2, 7, 1, 1, 1, 1},
+    {"load one of 32 bits, shared", LOAD, TO_SLM, FLAT, 2, 2, 0, 0, 16, 0xffff, 1},
+    {"add to one, surface", A_ADD, TO_UGM, SLOT, 2, 2, 0, 0, 16, 0xffff, 1},
+    {"add to one, shared", A_ADD, TO_SLM, FLAT, 2, 2, 0, 0, 16, 0xffff, 1},
+    {"the least of two, surface", A_UMIN, TO_UGM, SLOT, 2, 2, 0, 0, 16, 0xffff, 1},
+};
+/** A page of memory at HERE + PAGE and those after it, and a buffer of it. */
+static void usual_memory(struct thread *t) {
+  new_memory();
+  for (u32 n = 0; n < PAGES_THERE; n++) memory[n].there = memory[n].writable = true, memory[n].null = false;
+  u32 w[16] = {4u << 29, 0, 127 | 255 << 16};
+  w[8] = HERE + PAGE;
+  put32(STATES, w, 64);
+  put32(TABLE, &(u32){0}, 4);
+  t->job = &job;
+  t->grfs = 128;
+  t->surfaces = t->bindless = STATES, t->binding_table = TABLE;
+  t->slm = calloc(1, PAGE), t->slm_bytes = PAGE;
+}
+/** One of them, `from` bytes into its pages. */
+static void usual(struct step *s, struct thread *t, u32 k, u32 from) {
+  struct inst *const i = &s->i;
+  const bool store = ALL[k].op == STORE;
+  const u32 numbers = ALL[k].block ? ALL[k].vector == 7 ? 4 : 1 : (ALL[k].vector + 1) * (ALL[k].lanes / 16) * (ALL[k].kind == 3 ? 2 : 1);
+  i->op = OP_SEND, i->form = FORM_SEND, i->bytes = 16, i->sources = 2, i->lanes = (u8)ALL[k].lanes, i->function = (u8)ALL[k].sfid, i->bindless = ALL[k].sfid == TO_UGM;
+  i->descriptor = ALL[k].op | ALL[k].wide << 7 | ALL[k].kind << 9 | ALL[k].vector << 12 | ALL[k].block << 15 | (store ? 0 : numbers) << 20 |
+                  (ALL[k].block ? 1 : ALL[k].lanes / 16 * (ALL[k].wide == 3 ? 2 : 1)) << 25 | ALL[k].how << 29;
+  i->second_length = (u8)(store ? numbers : ALL[k].op >= ADD_ONE ? 1 : 0);
+  i->src[0].file = i->src[1].file = i->dst.file = GRF;
+  i->src[0].nr = 10, i->src[1].nr = 20, i->dst.nr = 30;
+  s->send = eu_send;
+  eu_memory_ready(s, 128);
+  for (u32 n = 0; n < 32; n++) {
+    const u64 at = (ALL[k].how == FLAT && ALL[k].sfid == TO_UGM ? HERE + PAGE : 0) + from + (ALL[k].pages != 0 ? (n * 7 % 32) * 32 + n % ALL[k].pages * PAGE : 64);
+    memcpy(registers(t) + 640 + n * (ALL[k].wide == 3 ? 8 : 4), &at, ALL[k].wide == 3 ? 8 : 4);
+  }
+  memset(t->grf[20], 0, 640);
+}
+/** Pages are asked for by bytes that are used: of what's before them in a page nothing is to be noted, or told, as if it were read or written. */
+static void bytes_used(void) {
+  static struct thread t;
+  usual_memory(&t);
+  for (u32 k = 0; k < COUNT(ALL); k++)
+    for (u32 way = 0; way < 2 && ALL[k].sfid == TO_UGM; way++) {
+      struct step s = {0};
+      usual(&s, &t, k, 2048);
+      eu_memory_forget();
+      lowest = PAGE;
+      const bool good = (way ? eu_send : s.send)(&card, &t, &s, ALL[k].mask);
+      checks++;
+      if (good && lowest >= 2048 && lowest < PAGE) continue;
+      printf("eu_mem: %s%s, from byte 2048 of pages on: it asks for byte %u\n", ALL[k].what, way ? ", the slow way" : "", lowest);
+      failures++;
+    }
+}
+
 // ------------------------------------------------------------------- speed
 
 static double seconds(void) {
@@ -313,62 +393,13 @@ static u64 counted(int fd) {
 }
 static void speed(void) {
   static struct thread t;
-  static const struct {
-    const char *what;
-    u32 op, sfid, how, wide, kind, vector, block, lanes, mask, pages;
-  } ALL[] = {
-      {"load one of 32 bits, surface", LOAD, TO_UGM, SLOT, 2, 2, 0, 0, 16, 0xffff, 1},
-      {"load four of 32 bits, surface", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 1},
-      {"the same, half of the lanes", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0x5b3a, 1},
-      {"the same, one lane", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0x0010, 1},
-      {"the same, two pages", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 2},
-      {"the same, eight pages", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 8},
-      {"the same, all at one place", LOAD, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 0},
-      {"load three of 32 bits, surface", LOAD, TO_UGM, SLOT, 2, 2, 2, 0, 16, 0xffff, 1},
-      {"load four of 32 bits, flat", LOAD, TO_UGM, FLAT, 3, 2, 3, 0, 16, 0xffff, 1},
-      {"load one of 32 bits, 32 lanes", LOAD, TO_UGM, BINDLESS, 2, 2, 0, 0, 32, ONES, 1},
-      {"load one of 64 bits, flat", LOAD, TO_UGM, FLAT, 3, 3, 0, 0, 16, 0xffff, 1},
-      {"load a byte, surface", LOAD, TO_UGM, SLOT, 2, 4, 0, 0, 16, 0xffff, 1},
-      {"store one of 32 bits, surface", STORE, TO_UGM, SLOT, 2, 2, 0, 0, 16, 0xffff, 1},
-      {"store four of 32 bits, surface", STORE, TO_UGM, SLOT, 2, 2, 3, 0, 16, 0xffff, 1},
-      {"a block of 64 bytes, surface", LOAD, TO_UGM, SLOT, 2, 2, 5, 1, 1, 1, 1},
-      {"a block of 256 bytes, flat", LOAD, TO_UGM, FLAT, 3, 2, 7, 1, 1, 1, 1},
-      {"load one of 32 bits, shared", LOAD, TO_SLM, FLAT, 2, 2, 0, 0, 16, 0xffff, 1},
-      {"add to one, surface", A_ADD, TO_UGM, SLOT, 2, 2, 0, 0, 16, 0xffff, 1},
-      {"add to one, shared", A_ADD, TO_SLM, FLAT, 2, 2, 0, 0, 16, 0xffff, 1},
-      {"the least of two, surface", A_UMIN, TO_UGM, SLOT, 2, 2, 0, 0, 16, 0xffff, 1},
-  };
-  new_memory();
-  for (u32 n = 0; n < PAGES_THERE; n++) memory[n].there = memory[n].writable = true, memory[n].null = false;
-  u32 w[16] = {4u << 29, 0, 127 | 255 << 16};
-  w[8] = HERE + PAGE;
-  put32(STATES, w, 64);
-  put32(TABLE, &(u32){0}, 4);
-  t.job = &job;
-  t.grfs = 128;
-  t.surfaces = t.bindless = STATES, t.binding_table = TABLE;
-  t.slm = calloc(1, PAGE), t.slm_bytes = PAGE;
+  usual_memory(&t);
   const int instructions = counter(PERF_COUNT_HW_INSTRUCTIONS), cycles = counter(PERF_COUNT_HW_CPU_CYCLES);
   printf("%-34s %9s %9s %9s %9s\n", "a message", "slow, ns", "quick, ns", "cycles", "instr.");
   for (u32 k = 0; k < COUNT(ALL); k++) {
     struct step s = {0};
-    struct inst *const i = &s.i;
-    const bool store = ALL[k].op == STORE;
-    const u32 numbers = ALL[k].block ? ALL[k].vector == 7 ? 4 : 1 : (ALL[k].vector + 1) * (ALL[k].lanes / 16) * (ALL[k].kind == 3 ? 2 : 1);
-    i->op = OP_SEND, i->form = FORM_SEND, i->bytes = 16, i->sources = 2, i->lanes = (u8)ALL[k].lanes, i->function = (u8)ALL[k].sfid, i->bindless = ALL[k].sfid == TO_UGM;
-    i->descriptor = ALL[k].op | ALL[k].wide << 7 | ALL[k].kind << 9 | ALL[k].vector << 12 | ALL[k].block << 15 | (store ? 0 : numbers) << 20 |
-                    (ALL[k].block ? 1 : ALL[k].lanes / 16 * (ALL[k].wide == 3 ? 2 : 1)) << 25 | ALL[k].how << 29;
-    i->second_length = (u8)(store ? numbers : ALL[k].op >= ADD_ONE ? 1 : 0);
-    i->src[0].file = i->src[1].file = i->dst.file = GRF;
-    i->src[0].nr = 10, i->src[1].nr = 20, i->dst.nr = 30;
-    s.send = eu_send;
-    eu_memory_ready(&s, 128);
+    usual(&s, &t, k, 0);
     if (s.send == eu_send) printf("(there's no quick way)\n");
-    for (u32 n = 0; n < 32; n++) {
-      const u64 at = (ALL[k].how == FLAT && ALL[k].sfid == TO_UGM ? HERE + PAGE : 0) + (ALL[k].pages != 0 ? (n * 7 % 32) * 32 + n % ALL[k].pages * PAGE : 64);
-      memcpy(registers(&t) + 640 + n * (ALL[k].wide == 3 ? 8 : 4), &at, ALL[k].wide == 3 ? 8 : 4);
-    }
-    memset(t.grf[20], 0, 640);
     double best[2] = {1, 1};
     u64 least = ~0ull, done = 0;
     for (u32 way = 0; way < 2; way++, least = way < 2 ? ~0ull : least)
@@ -396,6 +427,7 @@ int main(int n, char **args) {
     speed();
     return 0;
   }
+  bytes_used();
   both_ways(n > 1 ? (u32)atol(args[1]) : 100000);
   printf("eu_mem: %d checks, %d failed\n", checks, failures);
   return failures != 0;

@@ -55,13 +55,18 @@ static bool fault(const struct access *a, u64 va, bool write) {
          write ? "writes to" : "reads", (unsigned long long)va, write ? ", or not to be written" : "");
   return false;
 }
-/** Looks for a page by the tables, and keeps it; but one that loses what's written is another each time, and said to be `null`. */
-static u8 *look_for(struct card *c, struct thread *t, u64 page, bool write, bool *null) {
+/**
+ * Looks for the page of a byte by the tables, and keeps it; but one that loses what's written is another each time, and said to be `null`. (It's asked for by
+ * the byte that's used first, not by its beginning: what's noted, and told, of compression is of 256 bytes.)
+ */
+static u8 *look_for(struct card *c, struct thread *t, u64 va, bool write, bool *null) {
+  const u64 page = va / PAGE;
   u64 left;
   u32 pat = 0;
-  u8 *const at = space_at(c, &t->job->space, page * PAGE, &left, &pat, write, t->job->who);
+  u8 *at = space_at(c, &t->job->space, va, &left, &pat, write, t->job->who);
   *null = write && (pat & NULL_PAGE);
-  if (at == NULL || left < PAGE) return NULL;
+  if (at == NULL || left < PAGE - va % PAGE) return NULL;
+  at -= va % PAGE;
   // (A surface may reach beyond all addresses.)
   if (*null || page > ADDRESS_BITS / PAGE) return at;
   struct page_seen *const p = page_seen(page, write);
@@ -69,9 +74,9 @@ static u8 *look_for(struct card *c, struct thread *t, u64 page, bool write, bool
   p->at = at;
   return at;
 }
-u8 *eu_memory_page(struct card *c, struct thread *t, u64 page, bool write) {
+u8 *eu_memory_page(struct card *c, struct thread *t, u64 va, bool write) {
   bool null;
-  u8 *const at = look_for(c, t, page, write, &null);
+  u8 *const at = look_for(c, t, va, write, &null);
   return null ? NULL : at;
 }
 /** The byte that's at va, whose page has all that's asked for; null: what's written there is lost. */
@@ -79,7 +84,7 @@ static u8 *find(const struct access *a, u64 va, bool write, bool *null) {
   const u64 page = va / PAGE;
   const struct page_seen *const p = page_seen(page, write);
   *null = false;
-  u8 *const at = page <= ADDRESS_BITS / PAGE && p->page == page + eu_seen.key ? p->at : look_for(a->c, a->t, page, write, null);
+  u8 *const at = page <= ADDRESS_BITS / PAGE && p->page == page + eu_seen.key ? p->at : look_for(a->c, a->t, va, write, null);
   return at == NULL ? NULL : at + va % PAGE;
 }
 static bool inside(const struct access *a, u64 at, u32 n) { return n <= a->place.size && at <= a->place.size - n; }
