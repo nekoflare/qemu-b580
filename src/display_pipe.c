@@ -185,10 +185,6 @@ static u32 pixel_clock(struct card *c, const struct pipe *p, const struct port *
   const u32 bpc = FIELD(func, 22, 20);
   return bpc == 1 ? q->clock * 4 / 5 : bpc < 4 ? (u32)((u64)q->clock * 10 / tenths[bpc]) : q->clock;
 }
-static void start(struct card *c, void *arg) {
-  struct pipe *p = arg;
-  if (!p->runs && peek(c, at_of(p, 0x70008)) >> 31) pipe_run(c, p);
-}
 /** TRANSCONF's bit 31 goes on: hsw_crtc_enable's order is that the port's PLL, its link, the transcoder's clock, timings and function come first. */
 static bool may_start(struct card *c, struct pipe *p) {
   const u32 func = peek(c, at_of(p, 0x60400));
@@ -230,7 +226,6 @@ void pipe_run(struct card *c, struct pipe *p) {
 }
 void pipe_halt(struct card *c, struct pipe *p) {
   never(c, blank_timer, p);
-  never(c, start, p);
   dsb_forget(c, p);
   if (p->runs) p->frames_before += (u32)p->blanks;
   p->runs = p->stops = false;
@@ -242,15 +237,18 @@ static u32 conf_write(struct card *c, struct reg *r, u32 now, u32 old) {
     if (p->runs) {
       say(c, WRONG, "transcoder %c is turned on before it had stopped: wait for TRANSCONF_%c's bit 30 to go", p->name, p->name);
       p->stops = false;
-    } else if (may_start(c, p))
-      later(c, 100 * US, start, p);
+    } else if (may_start(c, p)) {
+      // At once, as far as a driver sees: Intel's for Windows reads this once right after, and gives the mode up if bit 30 isn't there.
+      r->value = now;
+      pipe_run(c, p);
+      return r->value;
+    }
   } else if (!(now >> 31) && old >> 31) {
     // (One that's off from the next vblank on goes with the transcoder's last frame: Linux doesn't wait between the two.)
     for (int i = 0; i < LAYERS; i++)
       if (p->layer[i].on && !layer_goes(c, p, i))
         say(c, WRONG, "transcoder %c is turned off while %s is on: planes go first, and a vblank later the transcoder, or the display may hang",
             p->name, layer_name(p, i));
-    never(c, start, p);
     // It ends with its frame.
     p->stops = p->runs;
   }
