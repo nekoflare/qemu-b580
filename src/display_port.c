@@ -289,7 +289,13 @@ static u32 buffer_write(struct card *c, struct reg *r, u32 now, u32 old) {
       say(c, WRONG, "port %s's DDI_BUF_CTL and PORT_BUF_CTL1 have another number of lanes (bits 3:1): %u and %u", q->name, FIELD(now, 3, 1),
           FIELD(peek(c, at(q, BUF_CTL1)), 3, 1));
   }
-  later(c, now >> 31 ? 200 * US : 300 * US, buffer_later, q);
+  if (now >> 31) {
+    // At once, as a driver sees it: Intel's for Windows reads the idle bit once right after, and gives the mode up if it's still there.
+    r->value = now;
+    buffer_later(c, q);
+    return r->value;
+  }
+  later(c, 300 * US, buffer_later, q);
   return now;
 }
 
