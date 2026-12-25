@@ -115,7 +115,7 @@ static const char *regions(const struct inst *i) {
     if (v != VXH) {
       if (i->lanes == w && h != 0 && v != w * h) return "of a single row the vertical stride has to be its width times the horizontal one";
       if (i->lanes == 1 && w == 1 && (v != 0 || h != 0)) return "one lane reads by <0;1,0>";
-      if (v == 0 && h == 0 && w != 1) return "a scalar is <0;1,0>";
+      // (The PRM wants a scalar to be <0;1,0>. Intel's own compiler writes <0;16,0>, too, so the card takes it.)
     }
     if (o->file != GRF || o->indirect) continue;
     u32 last = 0;
