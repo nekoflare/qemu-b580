@@ -230,13 +230,15 @@ void csc_new(struct card *c) {
   reg(c, ME_CB_RW, "ME_CB_RW", 0, 0)->read = word_read;
   reg(c, ME_CSR, "ME_CSR_HA", 0, 0)->read = its_csr_read;
   // How its firmware is, six words, of which few bits are known: it runs (5), and is done (bit 9); the second's bit 3 says that the
-  // flash is locked for the machine (xe_nvm.c).
+  // flash is locked for the machine (xe_nvm.c). They're a real card's, as Linux tells them (/sys/class/mei/mei0/fw_status). Intel's
+  // driver for Windows reads the fifth for 200 ms, and gives the card up if it stays 0; Linux's never does.
+  static const u32 is[6] = {0x345, 0x80210408, 0, 0, 0x80020001, 0};
   static const u16 at[6] = {0xc40, 0xc48, 0xc60, 0xc64, 0xc68, 0xc6c};
   static const char *const names[2][6] = {
       {"HECI1_FWSTS1", "HECI1_FWSTS2", "HECI1_FWSTS3", "HECI1_FWSTS4", "HECI1_FWSTS5", "HECI1_FWSTS6"},
       {"HECI2_FWSTS1", "HECI2_FWSTS2", "HECI2_FWSTS3", "HECI2_FWSTS4", "HECI2_FWSTS5", "HECI2_FWSTS6"}};
   for (u32 h = 0; h < 2; h++)
-    for (u32 i = 0; i < 6; i++) reg(c, (h == 0 ? HECI1 : HECI2) + at[i], names[h][i], i == 0 ? 0x205 : i == 1 ? 8 : 0, 0);
+    for (u32 i = 0; i < 6; i++) reg(c, (h == 0 ? HECI1 : HECI2) + at[i], names[h][i], is[i], 0);
   // Its errors (xe_hw_error.c): none.
   reg(c, HECI1 + 0x118, "HEC_UNCORR_ERR_STATUS", 0, 0);
   reg(c, HECI1 + 0x124, "HEC_UNCORR_FW_ERR_DW0", 0, 0);
