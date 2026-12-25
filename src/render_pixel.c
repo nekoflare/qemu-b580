@@ -514,12 +514,18 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
     s->tested |= halves;
     u64 passed = 0;
     // (Mostly nothing's left to be asked: they were tested, and the shader has no say in it.)
-    const bool as_covered = d->fast && !has_mask && !d->alpha_test && !d->alpha_to_coverage;
+    const bool as_covered = d->fast && !d->alpha_test && !d->alpha_to_coverage;
     const bool tested = d->tests_first || (!d->depth.test && !d->depth.write && !d->stencil.test && !d->bounds);
     u32 done = 0;
     for (u32 h = 0; as_covered && h < lanes; h += 16) {
-      const u16 *const cover = &s->cover[first + h];
+      const u16 *cover = &s->cover[first + h];
       u16 *const left = &s->left[first + h];
+      u16 asked[16];
+      if (has_mask) {
+        const u16 *const samples = (const u16 *)(const void *)payload_at(m, mask_at) + (first + h) % 32;
+        for (u32 n = 0; n < 16; n++) asked[n] = cover[n] & samples[n];
+        cover = asked;
+      }
       const u32 in = m->lanes >> h & 0xffff;
       if (tested) passed += fast_left(cover, in, left);
       else {

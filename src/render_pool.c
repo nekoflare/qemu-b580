@@ -241,7 +241,7 @@ static bool stands(struct pool *p) { return atomic_load(&p->running) == 0; }
 static bool are_gone(struct pool *p) { return (atomic_load(&p->crew) & CREW) == 0; }
 
 enum result pool_more(struct pool *p) {
-  if (!atomic_load(&p->busy)) return DONE;
+  // (A small one may be over already, and what it met is still to be told: nobody asks a second time.)
   const u64 late = pool_clock() + SLICE;
   if (atomic_load(&p->still)) {
     pthread_mutex_lock(&p->lock);

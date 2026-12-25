@@ -14,7 +14,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -105,9 +104,9 @@ static void command(struct one_card *o, const u32 *w, u32 n) {
 // --------------------------------------------------------------- shaders
 
 static const char *const SHADERS[] = {"plain16", "plain32", "two16",   "two32",  "halves32", "kill16",
-                                      "kill32",  "depth16", "depth32", "dual16", "whole16",  "mask16"};
-enum { PLAIN16, PLAIN32, TWO16, TWO32, HALVES32, KILL16, KILL32, DEPTH16, DEPTH32, DUAL16, WHOLE16, MASK16, SHADERS_N };
-static bool wide(u32 shader) { return shader == PLAIN32 || shader == TWO32 || shader == HALVES32 || shader == KILL32 || shader == DEPTH32; }
+                                      "kill32",  "depth16", "depth32", "dual16", "whole16",  "mask16", "mask32"};
+enum { PLAIN16, PLAIN32, TWO16, TWO32, HALVES32, KILL16, KILL32, DEPTH16, DEPTH32, DUAL16, WHOLE16, MASK16, MASK32, SHADERS_N };
+static bool wide(u32 shader) { return shader == PLAIN32 || shader == TWO32 || shader == HALVES32 || shader == KILL32 || shader == DEPTH32 || shader == MASK32; }
 /** Each gets a KiB. */
 static void load_shaders(void) {
   FILE *f = fopen("tests/raster_code.txt", "r");
@@ -354,7 +353,7 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
            put(w, PS_DispatchGRFStartRegisterForConstantSetupData1, wide(two) ? 6 : 3));
       const u32 kills = one == KILL16 || one == KILL32, z = one == DEPTH16 || one == DEPTH32;
       SEND(OP_PSX, w[1] = s->psx1, put(w, PSX_PixelShaderValid, 1), put(w, PSX_PixelShaderKillsPixel, kills),
-           put(w, PSX_PixelShaderComputedDepthMode, z), put(w, PSX_OMaskPresentToRenderTarget, one == MASK16));
+           put(w, PSX_PixelShaderComputedDepthMode, z), put(w, PSX_OMaskPresentToRenderTarget, one == MASK16 || one == MASK32));
     }
     SEND(OP_PRIM, put(w, PRIM_VertexCountPerInstance, s->draw[i].count), put(w, PRIM_StartVertexLocation, s->draw[i].first),
          put(w, PRIM_InstanceCount, s->draw[i].instances), put(w, PRIM_VertexAccessType, s->indexed));
@@ -368,7 +367,7 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
 /** Formats that are drawn to: the usual ones, more often; and the bytes of a texel. */
 static u32 bytes_of(u32 format) { return format_of(format)->bits / 8; }
 static u32 some_format(bool whole) {
-  if (whole) return ONE_OF(2, 131, 135, 196, 203, 215, 1, 202, 209);
+  if (whole) return ONE_OF(2, 131, 135, 196, 203, 207, 215, 1, 202, 209);
   if (one_in(3)) return ONE_OF(192, 199);
   if (one_in(3)) return ONE_OF(193, 200, 132, 0, 194, 211, 216, 320, 133, 209, 233, 234, 238);
   for (;;) {
@@ -396,9 +395,10 @@ static bool random_scene(struct scene *s) {
   s->layers = one_in(5) ? 1 + below(3) : 1;
   s->level = s->samples_log2 == 0 && one_in(5) ? below(3) : 0;
   const u32 w = most(1, s->width >> s->level), h = most(1, s->height >> s->level), samples = 1u << s->samples_log2;
-  s->shader = one_in(2) ? below(2) : below(SHADERS_N);
+  s->shader = one_in(2) ? below(2) : one_in(6) ? WHOLE16 : below(SHADERS_N);
   // (A mask is only there with several samples; whole numbers aren't blended.)
-  if (s->shader == MASK16 && samples == 1) s->shader = PLAIN16;
+  if (samples != 1 && one_in(5)) s->shader = one_in(2) ? MASK16 : MASK32;
+  if ((s->shader == MASK16 || s->shader == MASK32) && samples == 1) s->shader = PLAIN16;
   if (samples == 16 && wide(s->shader)) s->shader = PLAIN16;
   const bool whole = s->shader == WHOLE16, two = s->shader == TWO16 || s->shader == TWO32;
   for (u32 i = 0; i < 2; i++) {
@@ -974,9 +974,8 @@ int main(int n, char **args) {
   card_with("eight threads", "8", "", SHADERS_SOME);
   for (u32 i = 0; i < cards_n; i++) cards[i]->c.o.verbose = true;
   load_shaders();
-  mkdir("tmp", 0777);
-  FILE *said = fopen("tmp/raster-said.txt", "w+");
-  if (said == NULL || dup2(fileno(said), 2) < 0) return printf("no tmp/raster-said.txt\n"), 1;
+  FILE *said = tmpfile();
+  if (said == NULL || dup2(fileno(said), 2) < 0) return printf("no file for what's said\n"), 1;
   static struct scene s;
   u64 pixels = 0, round = only != NULL ? strtoull(only, NULL, 0) : 1;
   u32 bad = 0;

@@ -12,9 +12,11 @@
 // A mask for each place says who waits there. Where one begins, those who wait
 // there join; if that makes all of them, it goes on in the code for all.
 #include "eu_jit.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 #ifdef __x86_64__
 
@@ -677,6 +679,18 @@ static u64 clock_ns(void) {
   clock_gettime(CLOCK_MONOTONIC, &now);
   return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
 }
+/** For perf, if it's asked for (B580_PERF_MAP=1): where which program's code is, in the file where it looks for that. */
+static void tell_perf(const struct thread *t, u32 root, const u8 *from, const u8 *to) {
+  static int wanted = -1;
+  if (wanted < 0) wanted = getenv("B580_PERF_MAP") != NULL;
+  if (!wanted) return;
+  char name[64];
+  snprintf(name, sizeof name, "/tmp/perf-%d.map", (int)getpid());
+  FILE *const f = fopen(name, "a");
+  if (f == NULL) return;
+  fprintf(f, "%llx %llx EU 0x%llx+%x\n", (unsigned long long)from, (unsigned long long)(to - from), (unsigned long long)t->instructions, root);
+  fclose(f);
+}
 enum built eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 root, u32 ran, u32 *known) {
   if (j->building == NULL) j->building = malloc(sizeof *j->building);
   if (j->building == NULL) bug("no memory");
@@ -720,6 +734,7 @@ enum built eu_jit_build(struct jit *j, struct card *c, struct thread *t, u32 roo
     *l = (struct landing){.program = p, .ip = at->ip, .n = at->n, .code = {at->code[at->entered ? ALL : SOME], at->code[SOME]}};
     at->s->landing = l;
   }
+  tell_perf(t, root, code, j->at);
   j->counts.programs++;
   j->counts.instructions += many;
   j->counts.bytes += (u64)(j->at - code);
@@ -786,7 +801,7 @@ bool eu_jit_run(struct jit *j, struct card *c, struct thread *t, const struct la
     g->waits[n] = g->gone[n] = 0;
     rest &= ~here;
   }
-  for (u32 m = w->active; m != 0; m &= m - 1) t->at[__builtin_ctz(m)] = t->ip;
+  // (Where those are who run is for whoever goes on to say.)
   return true;
 }
 

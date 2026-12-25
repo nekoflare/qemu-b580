@@ -287,6 +287,9 @@ struct step {
   send_fn *send;
   /** What that one knows: eu_mem.c's. */
   struct sending *sending;
+  /** Of a send to another unit, what's the same each time, and where in struct thread the function that carries it out is; NULL: eu_send() does. */
+  const struct message *message;
+  u32 unit;
   // eu_fast.c's: NULL if it's nothing for that.
   void (*kernel)(void *to, const void *const *from, u32 rows, u32 pick);
   /** Which lanes' results hold for the condition; NULL: nobody asks. */
@@ -376,6 +379,8 @@ send_fn eu_send;
 bool eu_memory(struct card *c, struct thread *t, struct step *s, const struct message *m);
 /** Works out what a send to memory says, once: gives it s->send and s->sending, if it's one of those that there's a quicker way for. */
 void eu_memory_ready(struct step *s, u32 grfs);
+/** The same of one to the sampler or the render cache, if there's nothing odd about it: s->message is what it says. */
+void eu_unit_ready(struct step *s, u32 grfs);
 /**
  * What was found by addresses is kept, by each of the host's threads for itself, from one shader's thread to the next: as long as it's for the
  * same address space, and eu_look() wasn't called. Whoever has threads run while the card goes on has to have it forgotten besides, before he
