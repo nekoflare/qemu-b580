@@ -2,6 +2,7 @@
 // defines it (reg()), and says what happens when it's read or written. Here
 // is what goes for all of them: forcewake, steering, masked writes, and what's
 // said when nobody has one.
+#include "guc.h"
 #include "gt.h"
 #include <stdlib.h>
 #include <string.h>
@@ -168,6 +169,7 @@ u32 mmio_read(struct card *c, u32 at) {
   // (A read pushes the writes before it, as on any bus of PCI's: the GGTT's entries among them.)
   ggtt_drained(c, false);
   struct reg *r = reg_find(c, at);
+  if (r == NULL && at >= 4 * MIB && at < 8 * MIB && ucode_doorbell(c, at)) return 1;
   if (r == NULL) {
     say(c, UNKNOWN, "a register at %x is read, which this card doesn't know: it's 0", at);
     return 0;
@@ -182,6 +184,7 @@ u32 mmio_read(struct card *c, u32 at) {
 void mmio_write(struct card *c, u32 at, u32 v) {
   if (c->stopped) return;
   struct reg *r = reg_find(c, at);
+  if (r == NULL && at >= 4 * MIB && at < 8 * MIB && ucode_doorbell(c, at)) return;
   if (r == NULL)
     return say(c, UNKNOWN, "%x is written to a register at %x, which this card doesn't know", v, at);
   if (r->danger != NULL)

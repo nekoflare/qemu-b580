@@ -488,6 +488,26 @@ void ucode_reset(struct uc *u) {
   u->ucode->runs = false;
   timer_set(u->ucode, 0);
 }
+/**
+ * A driver has GuC connect a doorbell with a context (order 0010: context, doorbell, its address on the bus, and in BAR 0), and GuC writes its
+ * place to DOORBELLS + 8 * n, bit 0 for "it's there". That's how Intel's driver for Windows gives work: it reads the doorbell ten times for
+ * each, whatever comes, and never writes it. So a read is taken for a ring. GuC hears of it by a line for each 32 of them, and a bit in c530 (0 to 31) down to c514. Linux has none of it.
+ */
+enum { DOORBELLS = 0x3ff000, DOORBELL_BYTES = 64 };
+bool ucode_doorbell(struct card *c, u32 at) {
+  for (int gt = 0; gt < 2; gt++) {
+    struct ucode *k = uc_of(c, gt)->ucode;
+    if (k == NULL || !k->runs) continue;
+    for (u32 n = 0; n < 256; n++) {
+      const u32 is = k->others[DOORBELLS / 4 + 2 * n];
+      if (!(is & 1) || (is & ~(DOORBELL_BYTES - 1u)) != (at & ~(DOORBELL_BYTES - 1u))) continue;
+      k->others[(0xc530 - n / 32 * 4) / 4] |= 1u << n % 32;
+      xt_interrupt(k->x, 4 + n / 32, true);
+      return true;
+    }
+  }
+  return false;
+}
 void ucode_rung(struct uc *u) {
   struct ucode *k = u->ucode;
   if (!k->runs) return;

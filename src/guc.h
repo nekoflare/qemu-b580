@@ -292,6 +292,8 @@ void ucode_start(struct uc *u);
 void ucode_reset(struct uc *u);
 /** The host has rung. */
 void ucode_rung(struct uc *u);
+/** Doorbells, which are in BAR 0 from 4 MiB on, 64 bytes each: whether there's one here. Whoever reads or writes it rings. */
+bool ucode_doorbell(struct card *c, u32 at);
 
 // guc_irq.c
 /** Who interrupts it: an engine (enum engine), or the GT's power management, whose timer is GuC's. */
