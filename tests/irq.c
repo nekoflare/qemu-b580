@@ -46,7 +46,11 @@ int main(void) {
 
   irq_raise(c, (enum source)RCS0, 1);
   check(rd(0x190010) == 0, "what's not enabled comes");
+  // (A real card begins with nothing masked, which Intel's driver for Windows counts on: it never writes most of these.)
+  for (u32 at = 0x190090; at <= 0x19011c; at += 4)
+    if (reg_find(c, at) != NULL) check(rd(at) == 0, "something's masked from the beginning");
   wr(0x190030, 0x00110011);
+  wr(0x190090, ONES);
   irq_raise(c, (enum source)RCS0, 1);
   check(rd(0x190010) == 0, "what's masked comes");
   wr(0x190090, ~0x00110000u);
