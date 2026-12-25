@@ -32,8 +32,13 @@ The window is the card's monitor. What's typed and clicked there goes to the
 machine (`--input`). `tests/live.sh IMAGE` does all of this with one command, with
 the card as the only screen, and leaves the image as it is.
 
-Windows 11 runs with Intel's own driver, and no real card is needed for that:
-[docs/windows.md](docs/windows.md).
+Windows 11 runs with Intel's own driver, and no real card is needed for that.
+With the driver as Intel's site has it, and a disk with Windows on it (or its
+`.iso`, too, to install it: [docs/windows.md](docs/windows.md)):
+
+```sh
+tests/windows.sh windows.qcow2 gfx_win_101.9261.exe
+```
 
 [docs/running.md](docs/running.md) has the rest: UEFI, where the firmware files
 come from, the options, and how to find a mistake with it.

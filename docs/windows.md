@@ -2,17 +2,52 @@
 
 Windows 11 comes up on this card with the driver Intel has for the real one: its
 desktop is drawn by the card, and Task Manager shows an Intel Arc B580 with 12
-GB. **You don't need a real card for that.** What's needed of Intel's is in its
-driver's package, which you get from Intel anyway. None of it is in this
-repository.
+GB. **You don't need a real card for that**, and no file of one.
+
+You need Windows (its `.iso`, or a disk of a virtual machine that has it), and
+Intel's driver for Arc cards, as Intel's site has it (`gfx_win_....exe`). Neither
+is in this repository. On the host: KVM, QEMU 10.1 or later, `swtpm`, OVMF
+(`edk2-ovmf` or `ovmf`), 7-Zip (`7z`), and what building the card takes: Clang,
+`lld-link` and SDL3.
 
 Tried with Windows 11 LTSC (build 26100) and the driver 32.0.101.9261. Another
 version may want something that isn't here yet.
 
-## What the card needs
+## With Windows on a disk already
 
 ```sh
-./b580 --window --input /tmp/qmp.sock \
+tests/windows.sh windows.qcow2 gfx_win_101.9261.exe
+```
+
+The window that opens is the card's monitor. If the driver isn't installed in
+Windows yet, install it there; if it is, the second file isn't needed, not even
+the first time.
+
+**Closing the window shuts Windows down**, which may take it a minute or two. Closing it
+again cuts its power. What the card says goes to `windows.qcow2.b580/card.txt`.
+The machine's TPM and UEFI's settings are kept in that folder, too. If the disk
+comes from another virtual machine and is encrypted (BitLocker), it wants its
+recovery key, as its TPM is another one.
+
+## From nothing
+
+```sh
+tests/windows.sh windows.qcow2 windows.iso gfx_win_101.9261.exe
+```
+
+makes the disk (`windows.qcow2`, which grows to 80 GB at most) and starts Windows'
+setup from the `.iso`: press a key when it asks for one. Later the `.iso` and the
+driver can be left out. (Tried up to the setup's first page, not to its end.)
+
+`tests/windows.sh` without anything says what else it takes: memory, processors, a
+second screen.
+
+## What it does
+
+For whoever starts QEMU otherwise. The card is started with
+
+```sh
+./b580 --window --input /tmp/qmp.sock --power-button \
   --ucode=any --rom bmg_e20b_1100_config19.bin /tmp/b580.sock
 ```
 
@@ -21,34 +56,16 @@ version may want something that isn't here yet.
   choosing, so use it with a Windows you trust.
 - `--rom`: Intel's driver looks into the card's option ROM for the card's data
   (what's connected where), and takes only data Intel has sealed. This file has
-  them. The card puts its own driver for UEFI behind it.
+  them, 64 KiB. The card puts its own driver for UEFI behind it. Without the file
+  the driver stops with Code 43.
 
-Without the file the driver stops with Code 43.
+The file is in Intel's driver, which updates real cards with it: in the `.exe` as
+`Graphics/ifwi/bmg/opromdata/bmg_e20b_1100_config19.bin` (7-Zip opens it), and
+where the driver is installed, in
+`C:\Windows\System32\DriverStore\FileRepository\iigd_dch_d.inf_amd64_...\ifwi\bmg\opromdata\`.
+`e20b` is the B580. It's Intel's, under the terms of its driver: don't pass it on.
 
-## Where the file is
-
-In the driver's package, as `ifwi/bmg/opromdata/bmg_e20b_1100_config19.bin`, 64
-KiB. (Intel has it there to update real cards.) `e20b` is the B580.
-
-Once the driver has been installed in the guest, whether it started or not, it's
-in
-
-```
-C:\Windows\System32\DriverStore\FileRepository\iigd_dch_d.inf_amd64_...\ifwi\bmg\opromdata\
-```
-
-Copy it from there to the host. If there are several such folders, take the
-newest. 7-Zip may get it out of the installer without Windows, but that wasn't
-tried.
-
-It's Intel's file, under the terms of its driver: don't pass it on.
-
-If you have a real B580, the first 64 KiB of its option ROM do as well.
-
-## The machine
-
-Windows 11 wants UEFI with secure boot, and a TPM (`swtpm`, and OVMF from your
-distribution: see [running.md](running.md#with-uefi)):
+Windows 11 wants UEFI with secure boot, and a TPM. The machine is
 
 ```sh
 cp /usr/share/edk2/x64/OVMF_VARS.4m.fd vars.fd         # your own copy; the place differs
@@ -71,22 +88,9 @@ qemu-system-x86_64 \
   -qmp unix:/tmp/qmp.sock,server=on,wait=off
 ```
 
-The card's window is the screen then. To install Windows, or as long as the card
-shows nothing, give the machine a second one: `-device virtio-vga -display gtk`
-in place of `-vga none -display none`.
-
-In this order:
-
-1. Install Windows, with the second screen, and start the card without `--rom`.
-2. Install Intel's driver for Arc cards in it. The card has Code 43 at first.
-3. Copy the file to the host, and shut Windows down.
-4. Start the card with `--ucode=any --rom FILE`, and Windows with the card alone.
-
 ## What to expect
 
 - It's slow: every pixel is computed by the host's processors.
 - The card says a lot, thousands of lines: it's stricter than the real one about
-  much of what this driver does. `2> card.txt` keeps the terminal clean.
-- Shut Windows down by its menu. After it was cut off a few times it goes into
-  its repair, which can't be got out of without a click.
+  much of what this driver does.
 - If a picture is wrong, or none comes: [running.md](running.md#finding-a-mistake).
