@@ -44,6 +44,8 @@ struct pool {
   work_fn *all;
   void *all_arg;
   _Atomic u32 most;
+  /** Worker 0 is at work for all of them: only it looks at that. */
+  bool shared;
   /** For sleeping: who does. The main loop and worker 0 are waked by `came`. */
   pthread_mutex_t lock;
   pthread_cond_t came, go, wake[WORKERS];
@@ -296,16 +298,19 @@ void pool_back(struct worker *w) {
 }
 void pool_some(struct worker *w, work_fn *f, void *arg, u32 most) {
   struct pool *p = w->pool;
-  if (p->n == 1 || most <= 1) {
+  // (There's one crew: what comes up within its work is done by worker 0 alone. The others are busy.)
+  if (p->n == 1 || most <= 1 || p->shared) {
     f(w, arg);
     return;
   }
+  p->shared = true;
   p->all = f;
   p->all_arg = arg;
   atomic_store(&p->most, most - 1);
   atomic_store(&p->crew, OPEN | (WHICH(atomic_load(&p->crew)) + 1) << 16);
   wake_one(p);
   f(w, arg);
+  p->shared = false;
   if ((atomic_fetch_and(&p->crew, ~OPEN) & CREW) == 0) return;
   pool_aside(w);
   LOOK_UNTIL(are_gone(p), LOOKS)

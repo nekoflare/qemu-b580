@@ -9,6 +9,7 @@
 #include "gpu_run.h"
 #include "render.h"
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -172,13 +173,15 @@ static void doze(void) {
 }
 static bool group_run(struct worker *w, struct group *g, u64 n, bool watched) {
   struct dispatch *const d = g->d;
-  const u64 began = d->program != NULL ? clock_ns() : 0;
+  // (Not of those that are looked at closely, which takes twenty times as long, and there may be few others.)
+  const bool counts = d->program != NULL && !watched;
+  const u64 began = counts ? clock_ns() : 0;
   u32 id[3];
   group_id(d, n, id);
   group_begin(w, g, id, watched);
   if (!group_go(w, g)) return false;
   // (How long the CPU takes: for whether the GPU is worth it.)
-  if (d->program != NULL) {
+  if (counts) {
     const float now = (float)(clock_ns() - began) / (float)d->threads, was = atomic_load_explicit(&d->program->cpu, memory_order_relaxed);
     atomic_store_explicit(&d->program->cpu, was == 0 ? now : was + (now - was) / 32, memory_order_relaxed);
   }
@@ -437,8 +440,17 @@ static bool dispatch(struct worker *w, struct dispatch *d) {
   atomic_store(&d->next, 0);
   atomic_store(&d->ran, 0);
   to_gpu(w, d);
+  const u64 since = clock_ns();
+  const struct gpu was = d->gpu != NULL ? *d->gpu : (struct gpu){0};
   if (d->all == 1) groups_run(w, d);
   else if (d->all > 0) pool_all(w, groups_run, d);
+  if (d->program != NULL && d->gpu->tells)
+    fprintf(stderr, "%.3f %llu threads in groups of %u by a program of %u bytes: %.1f ms, by the CPU %.1f (%.0f ns a thread; the GPU %.0f); %llu dispatches, %.1f ms of the GPU's; %llu threads ended, "
+            "%llu stopped, %llu were the CPU's\n",
+            (double)now_ns(x->c) / 1e9, (unsigned long long)(d->all * d->threads), d->threads, d->program->ask.bytes, (double)(clock_ns() - since) / 1e6,
+            (double)(d->all * d->threads) * (double)d->program->cpu / pool_workers(w->pool) / 1e6, (double)d->program->cpu, (double)d->program->whole,
+            (unsigned long long)(d->gpu->dispatches - was.dispatches), (double)(d->gpu->ns - was.ns) / 1e6, (unsigned long long)(d->gpu->ended - was.ended),
+            (unsigned long long)(d->gpu->stopped - was.stopped), (unsigned long long)(d->all * d->threads - (d->gpu->ended - was.ended) - (d->gpu->stopped - was.stopped)));
   if (!pool_goes_on(w)) return false;
   const u32 counter = ENGINE[x->engine].base + 0x290;
   const u64 now = (peek(x->c, counter) | (u64)peek(x->c, counter + 4) << 32) + d->ran;
