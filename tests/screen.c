@@ -44,6 +44,9 @@ static u32 below(u32 n) {
 static bool one_in(u32 n) { return below(n) == 0; }
 /** What pictures are in, 8 MiB; here and there a page of it isn't there. */
 enum { USED = 8 << 20 };
+/** Tables of pages of those, for planes in tiles: so many pages, from there on. */
+enum { TABLES = 16 << 20, TABLE_PAGES = 64 };
+static void random_entry(u32 i) { ((u64 *)(void *)(memory + TABLES))[i] = one_in(50) ? 0 : (PICTURE_AT + (u64)below(USED / PAGE) * PAGE) | 3; }
 
 static u32 some_bits(void) { return below(1 << 16) << 16 | below(1 << 16); }
 static void random_plane(struct pipe *p, int i, u32 width, u32 height) {
@@ -66,7 +69,9 @@ static void random_plane(struct pipe *p, int i, u32 width, u32 height) {
   l->live[KEYMSK] = one_in(5) ? 1u << 31 : 0;
   l->live[KEYMAX] = some_bits();
   l->live[CUS_CTL] = one_in(2) ? 1u << 31 | below(2) << 30 : 0;
-  l->live[SURF] = PICTURE + below(USED / 2 / PAGE) * PAGE;
+  // (Half of those in tiles without a table, as PLANE_CHICKEN's bit 19 has it.)
+  l->live[PLANE_MORE] = one_in(2) ? BIT(19) : 0;
+  l->live[SURF] = PICTURE + (layer_by_table(l, i) ? TABLES + below(TABLE_PAGES - 16) * PAGE : below(USED / 2 / PAGE) * PAGE);
 }
 static void random_pointer(struct pipe *p, u32 width, u32 height) {
   struct layer *l = &p->layer[0];
@@ -99,7 +104,7 @@ static void random_colors(void) {
 /** Something small, as from one picture to the next. */
 static const char *random_change(struct pipe *p, u32 width, u32 height) {
   const u32 i = 1 + below(LAYERS - 1);
-  switch (below(9)) {
+  switch (below(10)) {
   case 0: return "nothing";
   case 1: case 2: {
     const u32 at = below(USED), n = one_in(2) ? 1 : 1 + below(20000);
@@ -112,6 +117,7 @@ static const char *random_change(struct pipe *p, u32 width, u32 height) {
   // (A flip to a picture that's the same, or isn't.)
   case 6: p->layer[i].live[SURF] ^= PAGE; return "a flip";
   case 7: random_colors(); return "colors";
+  case 8: for (u32 k = 0; k < 40; k++) random_entry(below(TABLE_PAGES * PAGE / 8)); return "tables of pages";
   default: ggtt_set(c, PICTURE / PAGE + below(USED / PAGE), one_in(3) ? 0 : (PICTURE_AT + (u64)below(USED / PAGE) * PAGE) | 3); return "the GGTT";
   }
 }
@@ -137,6 +143,7 @@ static void by_chance(u32 rounds) {
   struct pipe *p = &c->display->pipe[0];
   static u32 last[1920 * 1080];
   for (u32 i = 0; i < USED / 4; i++) ((u32 *)(void *)memory)[i] = some_bits();
+  for (u32 i = 0; i < TABLE_PAGES * PAGE / 8; i++) random_entry(i);
   u32 looks = 0, nothing = 0;
   u64 rows_changed = 0, rows_all = 0;
   for (u32 round = 0; round < rounds && checks_failed < 5; round++) {
@@ -193,6 +200,7 @@ static void plane(u32 control, u32 stride, u32 color) {
   l->live[OFFSET] = 0;
   l->live[COLOR_CTL] = color;
   l->live[SURF] = PICTURE;
+  l->live[PLANE_MORE] = BIT(19);
   l->on = true;
 }
 /** Until it's there, and what all threads together computed. */

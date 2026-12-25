@@ -102,12 +102,17 @@ static void test_flip(void) {
   check(!said("WRONG"), "a right flip is called wrong");
 }
 
+enum { TABLE = 48 << 20 };
 /** Plane 1 as `width` by `height` of a format, and what's shown of it at x, y. */
 static u32 shows(u32 ctl, u32 stride, u32 color, u32 x, u32 y) {
   w32(STRIDE1, stride);
   w32(COLOR1, color);
   w32(CTL1, 1u << 31 | ctl);
-  w32(SURF1, OURS);
+  // One in tiles has its pages by a table; each two are the other way round there.
+  const bool tiled = (ctl >> 10 & 7) != 0;
+  u64 *const table = (u64 *)(void *)mine(TABLE);
+  for (u32 i = 0; tiled && i < 4096; i++) table[i] = (u64)(OURS_AT + (i ^ 1) * PAGE) | 3;
+  w32(SURF1, tiled ? OURS + TABLE : OURS);
   pass(20);
   const u32 *p = picture();
   return p == NULL ? 0xdead0000 : p[y * 1920 + x] & 0xffffff;
@@ -136,11 +141,12 @@ static void test_formats(void) {
   check(v == 0xffffff, "YUYV's white is %06x", v);
   // Tile4: byte x, y of a tile as Mesa's picture of it has it: cell 13 (the second of the right half's second row) is at 832.
   memset(mine(0), 0, 32 << 20);
-  const u32 stride = 1920 * 4 / 128;
-  word[(1 * 4096 + 13 * 64 + 2 * 16 + 4) / 4] = 0xabcdef;
+  // (The table's rows have 64 entries for 60 tiles.)
+  const u32 stride = 1920 * 4 / 128, row = 64;
+  word[((1 ^ 1) * 4096 + 13 * 64 + 2 * 16 + 4) / 4] = 0xabcdef;
   v = shows(8u << 23 | 5 << 10, stride, 0x2000, 32 + (64 + 16 + 4) / 4, 4 + 2);
   check(v == 0xabcdef, "Tile4 is %06x", v);
-  word[((stride + 3) * 4096 + 63 * 64 + 3 * 16 + 12) / 4] = 0x13579b;
+  word[(((row + 3) ^ 1) * 4096 + 63 * 64 + 3 * 16 + 12) / 4] = 0x13579b;
   v = shows(8u << 23 | 5 << 10, stride, 0x2000, 3 * 32 + 31, 32 + 31);
   check(v == 0x13579b, "Tile4's last pixel is %06x", v);
   check(!said("WRONG"), "a format is called wrong");

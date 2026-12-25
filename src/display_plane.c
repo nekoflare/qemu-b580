@@ -50,11 +50,21 @@ static u32 tile_rows(u32 control) {
   default: return 1;
   }
 }
-u32 layer_stride(const struct layer *l, int layer) {
+/** As PLANE_STRIDE says. */
+static u32 stride_asked(const struct layer *l, int layer) {
   if (layer == 0) return pointer_size(l->live[CTL]) * 4;
   // In 64 bytes, or tiles (512 bytes wide X's, 128 the others).
   static const u32 unit[] = {64, 512, 0, 0, 128, 128, 0, 0};
   return (l->live[STRIDE] & 0xfff) * unit[FIELD(l->live[CTL], 12, 10)];
+}
+bool layer_by_table(const struct layer *l, int layer) { return layer != 0 && FIELD(l->live[CTL], 12, 10) != 0 && !(l->live[PLANE_MORE] & BIT(19)); }
+/** In a table a row has a power of two of tiles, 8 at least, whatever PLANE_STRIDE says (intel_fb.c, plane_view_dst_stride_tiles). */
+u32 layer_stride(const struct layer *l, int layer) {
+  const u32 stride = stride_asked(l, layer), tile = FIELD(l->live[CTL], 12, 10) == 1 ? 512 : 128;
+  if (!layer_by_table(l, layer) || stride == 0) return stride;
+  u32 tiles = 8;
+  while (tiles < stride / tile) tiles *= 2;
+  return tiles * tile;
 }
 u32 layer_surface(const struct layer *l, int layer) { return l->live[layer == 0 ? CURBASE : SURF] & ~(PAGE - 1); }
 u64 layer_bytes(const struct layer *l, int layer) {
@@ -67,10 +77,27 @@ u64 layer_bytes(const struct layer *l, int layer) {
 
 // ----------------------------------------------------- what's wrong with one
 
+/** The same of one that has its pages by a table. (Those past its width aren't looked at: xe_fb_pin.c, write_dpt_padding.) */
+static bool check_table(struct card *c, const struct layer *l, int layer, const char *name) {
+  const u32 tile = FIELD(l->live[CTL], 12, 10) == 1 ? 512 : 128, table = layer_surface(l, layer);
+  const u32 across = ((l->live[OFFSET] & 0xffff) + (l->live[SIZE] & 0xffff) + 1) * format_bytes(l->live[CTL]), stride = layer_stride(l, layer) / tile;
+  const u32 n = (u32)(layer_bytes(l, layer) / PAGE), columns = (across + tile - 1) / tile;
+  if (stride == 0) return true;
+  for (u32 i = 0; i < n; i++) {
+    u64 e = 0;
+    if (i % stride >= columns) continue;
+    if (ggtt_look(c, table + i * 8, &e, 8) && (e & 3) == 3 && (e & 0xffffffffff000ull) < VRAM) continue;
+    say(c, WRONG, "%s is in tiles, so its address (%08x) is a table's of its %u pages, and entry %u of that (%016llx) %s", name, table, n, i,
+        (unsigned long long)e, !(e & 1) ? "isn't there (bit 0)" : !(e & 2) ? "is the machine's memory (bit 1 isn't set): this card shows video memory only" : "is past video memory's end");
+    return false;
+  }
+  return true;
+}
 /** Every page of it is there, and in video memory. */
 static bool check_memory(struct card *c, struct pipe *p, int layer) {
   const struct layer *l = &p->layer[layer];
   const char *name = layer_name(p, layer);
+  if (layer_by_table(l, layer)) return check_table(c, l, layer, name);
   const u64 from = layer_surface(l, layer), end = from + layer_bytes(l, layer);
   if (end > 4 * GIB) {
     say(c, WRONG, "%s reaches past the GGTT's end: from %08llx on, %llu bytes", name, (unsigned long long)from,
@@ -183,7 +210,7 @@ static bool check_plane(struct card *c, struct pipe *p, int layer) {
     say(c, WRONG, "%s has the tiling %u (PLANE_CTL bits 12:10): this display knows linear (0), X (1) and Tile4 (5)", name, tiling);
     return false;
   }
-  const u32 stride = layer_stride(l, layer);
+  const u32 stride = stride_asked(l, layer);
   if (stride < (width + (l->live[OFFSET] & 0xffff)) * bytes) {
     say(c, WRONG, "%s is %u pixels wide, and a row of its memory only %u bytes (PLANE_STRIDE counts %u bytes each)", name, width, stride,
         tiling == 0 ? 64 : tiling == 1 ? 512 : 128);
@@ -228,7 +255,7 @@ static void use(struct card *c, struct pipe *p, int layer) {
   const struct layer *l = &p->layer[layer];
   struct use *u = &c->display->uses[p->i * LAYERS + layer];
   u->name[0] = '\0';
-  const u64 bytes = l->on ? layer_bytes(l, layer) : 0;
+  const u64 shown = l->on ? layer_bytes(l, layer) : 0, bytes = layer_by_table(l, layer) ? shown / PAGE * 8 : shown;
   if (bytes == 0) return;
   u->first = layer_surface(l, layer) / PAGE;
   u->last = (u32)((layer_surface(l, layer) + bytes - 1) / PAGE);

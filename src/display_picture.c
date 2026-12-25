@@ -26,6 +26,9 @@ static inline u32 least_u32(u32 a, u32 b) { return a < b ? a : b; }
 struct surface {
   struct card *c;
   u32 at, stride, tiling;
+  /** Its pages are those of a table in the GGTT, from there on, and `at` is 0: it counts from the picture's beginning. */
+  bool by_table;
+  u32 table;
   /** Its pages, from that one of the GGTT's on; and where a list of them is. */
   u32 first, n;
   const u8 *const *pages;
@@ -34,16 +37,23 @@ struct surface {
   const u8 *bytes;
 };
 /** A page of the GGTT's, or NULL. (What's wrong has been said when the plane went on.) */
-static const u8 *shown(struct card *c, u32 at) {
-  const u64 e = ggtt_peek(c, at / PAGE), to = e & 0xffffffffff000ull;
-  return (e & 3) == 3 && to < VRAM ? ggtt_shown(c, at, "the display") : NULL;
+static const u8 *shown(const struct surface *s, u32 at) {
+  u64 e = 0;
+  if (!s->by_table) e = ggtt_peek(s->c, at / PAGE);
+  else if (!ggtt_look(s->c, s->table + at / PAGE * 8, &e, 8)) return NULL;
+  return (e & 3) == 3 && (e & 0xffffffffff000ull) < VRAM ? entry_shown(s->c, at, e, "the display") : NULL;
+}
+static struct surface surface_of(struct card *c, const struct layer *l, int layer) {
+  const bool by_table = layer_by_table(l, layer);
+  const u32 at = layer_surface(l, layer);
+  return (struct surface){.c = c, .at = by_table ? 0 : at, .by_table = by_table, .table = at, .stride = layer_stride(l, layer), .tiling = FIELD(l->live[CTL], 12, 10)};
 }
 static inline const u8 *page_at(struct surface *s, u32 at) {
   const u32 page = at / PAGE;
   if (page - s->first < s->n) return s->pages[page - s->first];
   if (page != s->page || s->bytes == NULL) {
     s->page = page;
-    s->bytes = shown(s->c, at);
+    s->bytes = shown(s, at);
   }
   return s->bytes;
 }
@@ -127,7 +137,7 @@ static void find_pages(struct surface *s, struct pages *p, u32 row, u32 end, u32
     p->room = n;
     p->summed = 0;
   }
-  for (u32 i = 0; i < n; i++) p->at[i] = shown(s->c, (u32)(from + i) * PAGE);
+  for (u32 i = 0; i < n; i++) p->at[i] = shown(s, (u32)(from + i) * PAGE);
   s->first = (u32)from;
   s->n = n;
   s->pages = p->at;
@@ -360,7 +370,7 @@ static bool plane_drawing(struct card *c, struct pipe *p, int layer, const struc
   const u32 ctl = l->live[CTL];
   memset(d, 0, sizeof *d);
   d->cpp = format_bytes(ctl);
-  d->s = (struct surface){.c = c, .at = layer_surface(l, layer), .stride = layer_stride(l, layer), .tiling = FIELD(ctl, 12, 10)};
+  d->s = surface_of(c, l, layer);
   if (d->cpp == 0 || d->s.stride == 0) return false;
   // The rows with luma of a picture in two planes are another plane's, of this pipe (4 or 5: PLANE_CUS_CTL bit 30).
   const u32 cus = l->live[CUS_CTL], format = FIELD(ctl, 27, 23);
@@ -368,7 +378,7 @@ static bool plane_drawing(struct card *c, struct pipe *p, int layer, const struc
   d->planar = (format == 2 || format == 6 || format == 10 || format == 14) && cus >> 31 && luma->on;
   if ((ctl & 1 << 19) != 0) return false;
   d->luma = (struct surface){.c = c};
-  if (d->planar) d->luma = (struct surface){.c = c, .at = layer_surface(luma, 1), .stride = layer_stride(luma, 1), .tiling = FIELD(luma->live[CTL], 12, 10)};
+  if (d->planar) d->luma = surface_of(c, luma, 1);
   d->luma_y = luma->live[OFFSET] >> 16;
 
   const u32 size = d->planar ? luma->live[SIZE] : l->live[SIZE];

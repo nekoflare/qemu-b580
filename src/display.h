@@ -44,7 +44,7 @@ struct layer {
 };
 /** Where a layer's registers are among its words: a plane's, and the pointer's that are elsewhere. */
 enum word {
-  CTL = 0, STRIDE = 2, POS = 3, SIZE = 4, KEYVAL = 5, KEYMSK = 6, SURF = 7, KEYMAX = 8, OFFSET = 9, SURFLIVE = 11,
+  PLANE_MORE = 59, CTL = 0, STRIDE = 2, POS = 3, SIZE = 4, KEYVAL = 5, KEYMSK = 6, SURF = 7, KEYMAX = 8, OFFSET = 9, SURFLIVE = 11,
   AUX_DIST = 16, AUX_OFFSET = 17, CUS_CTL = 18, COLOR_CTL = 19, WM = 48, WM_TRANS = 58, BUF_CFG = 63,
   CURBASE = 1, CURPOS = 2, CUR_FBC = 8,
 };
@@ -190,6 +190,11 @@ u64 layer_bytes(const struct layer *l, int layer);
 /** Bytes of a pixel; 0: such a format there isn't (PLANE_CTL's bits 27:23). */
 u32 format_bytes(u32 control);
 u32 layer_surface(const struct layer *l, int layer);
+/**
+ * Whether that's the address of a table of the picture's pages, with entries like the GGTT's, and not the picture's (Linux's intel_dpt.c, "display
+ * page table"): so it is from display 13 on for every plane in tiles, unless PLANE_CHICKEN's bit 19 says otherwise.
+ */
+bool layer_by_table(const struct layer *l, int layer);
 /** The pointer's width and height; 0: a kind this doesn't know. */
 u32 pointer_size(u32 control);
 

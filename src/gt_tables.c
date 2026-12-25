@@ -199,9 +199,9 @@ u8 *ggtt_page(struct card *c, u32 at, bool write, who_t who) {
   if (p != NULL && write && (e & 2)) wrote(c, (e & 0xffffffffff000ull) + at % PAGE, 0, pat_entry(c, FIELD(e, 53, 52)) & ~BIT(9));
   return p;
 }
-const u8 *ggtt_shown(struct card *c, u32 at, who_t who) {
+const u8 *ggtt_shown(struct card *c, u32 at, who_t who) { return entry_shown(c, at, c->tables->ggtt[at / PAGE], who); }
+const u8 *entry_shown(struct card *c, u32 at, u64 e, who_t who) {
   struct tables *m = c->tables;
-  const u64 e = m->ggtt[at / PAGE];
   u8 *p = ggtt_lead(c, at, e, false, who);
   if (p == NULL || !(e & 2)) return p;
   const u32 mark = __atomic_load_n(&m->written[(e & 0xffffffffff000ull) / PAGE], __ATOMIC_RELAXED);

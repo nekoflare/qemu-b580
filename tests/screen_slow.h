@@ -11,17 +11,27 @@
 struct surface {
   struct card *c;
   u32 at, stride, tiling;
+  /** Where the table of its pages is, if it goes by one (0: it doesn't): `at` is 0 then. */
+  u32 table;
   /** The page that was looked at last. */
   u32 page;
   const u8 *bytes;
 };
+static struct surface surface_of(struct card *c, const struct layer *l, int layer) {
+  const u32 at = layer_surface(l, layer), tiling = FIELD(l->live[CTL], 12, 10);
+  const bool by_table = tiling != 0 && !(l->live[PLANE_MORE] >> 19 & 1);
+  return (struct surface){.c = c, .at = by_table ? 0 : at, .table = by_table ? at : 0, .stride = layer_stride(l, layer), .tiling = tiling};
+}
 /** A page of the GGTT's, or NULL. (What's wrong has been said when the plane went on.) */
 static const u8 *page_at(struct surface *s, u32 at) {
   const u32 page = at / PAGE;
   if (page != s->page || s->bytes == NULL) {
     s->page = page;
-    const u64 e = ggtt_peek(s->c, page), to = e & 0xffffffffff000ull;
-    s->bytes = (e & 3) == 3 && to < VRAM ? ggtt_shown(s->c, at, "the display") : NULL;
+    u64 e = 0;
+    if (s->table == 0) e = ggtt_peek(s->c, page);
+    else ggtt_look(s->c, s->table + page * 8, &e, 8);
+    const u64 to = e & 0xffffffffff000ull;
+    s->bytes = (e & 3) == 3 && to < VRAM ? vram(s->c, to, PAGE, "the display") : NULL;
   }
   return s->bytes;
 }
@@ -208,7 +218,7 @@ static void draw_plane(struct card *c, struct pipe *p, int layer, const struct c
   static u32 line[WIDEST], scaled[WIDEST];
   const struct layer *l = &p->layer[layer];
   const u32 ctl = l->live[CTL], cpp = format_bytes(ctl);
-  struct surface s = {.c = c, .at = layer_surface(l, layer), .stride = layer_stride(l, layer), .tiling = FIELD(ctl, 12, 10)};
+  struct surface s = surface_of(c, l, layer);
   if (cpp == 0 || s.stride == 0) return;
   // The rows with luma of a picture in two planes are another plane's, of this pipe (4 or 5: PLANE_CUS_CTL bit 30).
   const u32 cus = l->live[CUS_CTL], format = FIELD(ctl, 27, 23);
@@ -216,7 +226,7 @@ static void draw_plane(struct card *c, struct pipe *p, int layer, const struct c
   const bool planar = (format == 2 || format == 6 || format == 10 || format == 14) && cus >> 31 && luma->on;
   if ((ctl & 1 << 19) != 0) return;
   struct surface y_surface = {.c = c};
-  if (planar) y_surface = (struct surface){.c = c, .at = layer_surface(luma, 1), .stride = layer_stride(luma, 1), .tiling = FIELD(luma->live[CTL], 12, 10)};
+  if (planar) y_surface = surface_of(c, luma, 1);
 
   u32 width = (l->live[SIZE] & 0xffff) + 1, height = (l->live[SIZE] >> 16) + 1;
   if (planar) width = (luma->live[SIZE] & 0xffff) + 1, height = (luma->live[SIZE] >> 16) + 1;

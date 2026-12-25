@@ -188,6 +188,8 @@ bool ggtt_look(struct card *c, u32 at, void *to, u64 n);
 u8 *ggtt_page(struct card *c, u32 at, bool write, who_t who);
 /** The same for the display, which has no TLB of the GT's, and sees what's in memory itself: what's still in the L2 is said. */
 const u8 *ggtt_shown(struct card *c, u32 at, who_t who);
+/** The same by an entry of a table of its own, one like the GGTT's. */
+const u8 *entry_shown(struct card *c, u32 at, u64 entry, who_t who);
 
 /** An address space of a context's: its root as the context has it (PDP0), in video memory or the guest's. */
 struct space {
