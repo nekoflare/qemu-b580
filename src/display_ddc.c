@@ -4,13 +4,17 @@
 #include "display.h"
 #include <stdlib.h>
 
-enum { CLEAR = 1u << 31, GO = 1 << 30, RESTART_WAIT = 1 << 14, READY = 1 << 11, NAK = 1 << 10, BUSY = 1 << 9 };
+enum { CLEAR = 1u << 31, GO = 1 << 30, IN_USE = 1 << 15, RESTART_WAIT = 1 << 14, READY = 1 << 11, NAK = 1 << 10, BUSY = 1 << 9 };
 enum { OVERRIDE = 1 << 6 };
 struct bus {
   /** Who listens on the pin GMBUS0 has; NULL: nobody. */
   struct port *port;
   u32 pin;
   bool busy, ready, waits, nak, reads;
+  /** Nothing goes on: GMBUS2 says it's ready then, as after a reset. A real one reads 00008800; Intel's driver for Windows waits for it. */
+  bool idle;
+  /** GMBUS2's bit 15: who reads it as 0 has the controller, and it's 1 until somebody writes a 1 there. Linux doesn't look at it. */
+  bool in_use;
   /** A cycle's first bytes, and what's left of it. */
   bool begins;
   int left;
@@ -59,7 +63,7 @@ static void step(struct card *c, void *arg) {
     }
     if (there) there = i2c_start(c, at, b->reads);
     if (!there) {
-      b->nak = true;
+      b->nak = b->idle = true;
       b->busy = false;
       return news(c);
     }
@@ -84,6 +88,7 @@ static void step(struct card *c, void *arg) {
 static void stopped(struct card *c, void *arg) {
   struct bus *b = c->display->bus;
   b->busy = b->waits = false;
+  b->idle = true;
   news(c);
 }
 
@@ -101,11 +106,14 @@ static u32 command_write(struct card *c, struct reg *r, u32 now, u32 old) {
     never(c, step, NULL);
     never(c, stopped, NULL);
     b->nak = b->ready = b->waits = b->busy = false;
+    b->idle = true;
     b->left = 0;
     return now;
   }
   if (!(now & GO)) return now;
   if (b->pin == 0) return say(c, WRONG, "GMBUS1 begins a cycle, and GMBUS0 has chosen no pin"), now;
+  // (An end is no beginning: Windows' driver has a cycle that nobody answered end that way.)
+  if (b->nak && FIELD(now, 27, 25) == 4) return now;
   if (b->nak) return say(c, WRONG, "GMBUS1 begins a cycle, and that nobody answered the last one isn't cleared (GMBUS1 bit 31): it stays so"), now;
   b->cycle = now;
   if (FIELD(now, 27, 25) == 4) {
@@ -116,7 +124,7 @@ static u32 command_write(struct card *c, struct reg *r, u32 now, u32 old) {
   }
   if (b->busy && !b->waits) say(c, WRONG, "GMBUS1 begins a cycle in the middle of another: wait for GMBUS2's bit 14 first");
   b->busy = b->begins = true;
-  b->waits = b->ready = false;
+  b->waits = b->ready = b->idle = false;
   b->reads = now & 1;
   b->left = (int)FIELD(now, 24, 16);
   never(c, step, NULL);
@@ -124,8 +132,14 @@ static u32 command_write(struct card *c, struct reg *r, u32 now, u32 old) {
   return now;
 }
 static u32 status_read(struct card *c, struct reg *r) {
-  const struct bus *b = c->display->bus;
-  return (b->waits ? RESTART_WAIT : 0) | (b->ready ? READY : 0) | (b->nak ? NAK : 0) | (b->busy ? BUSY : 0);
+  struct bus *b = c->display->bus;
+  const u32 v = (b->in_use ? IN_USE : 0) | (b->waits ? RESTART_WAIT : 0) | (b->ready || b->idle ? READY : 0) | (b->nak ? NAK : 0) | (b->busy ? BUSY : 0);
+  b->in_use = true;
+  return v;
+}
+static u32 status_write(struct card *c, struct reg *r, u32 now, u32 old) {
+  if (now & IN_USE) c->display->bus->in_use = false;
+  return old;
 }
 static u32 data_read(struct card *c, struct reg *r) {
   struct bus *b = c->display->bus;
@@ -222,9 +236,10 @@ void ddc_reset(struct card *c) {
 }
 void ddc_new(struct card *c) {
   c->display->bus = calloc(1, sizeof(struct bus));
+  c->display->bus->idle = true;
   does(dreg(c, 0xc5100, "GMBUS0", 0, ONES, 0), NULL, select_write, NULL);
   does(dreg(c, 0xc5104, "GMBUS1", 0, ONES, 0), NULL, command_write, NULL);
-  does(dreg(c, 0xc5108, "GMBUS2", 0, 0, 0), status_read, NULL, NULL);
+  does(dreg(c, 0xc5108, "GMBUS2", 0, ONES, 0), status_read, status_write, NULL);
   does(dreg(c, 0xc510c, "GMBUS3", 0, ONES, 0), data_read, data_write, NULL);
   dreg(c, 0xc5110, "GMBUS4", 0, ONES, 0);
   dreg(c, 0xc5120, "GMBUS5", 0, ONES, 0);

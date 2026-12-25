@@ -199,6 +199,8 @@ static bool gmbus_block(struct arc *a, u32 block, u8 *to) {
     put(a, GMBUS1, 0);
   }
   put(a, GMBUS0, 0);
+  // It's free again: reading GMBUS2 took it, and Intel's driver for Windows waits until nobody has it.
+  put(a, GMBUS2, BIT(15));
   return good;
 }
 bool arc_edid(struct arc *a, u32 block, u8 *to) {
