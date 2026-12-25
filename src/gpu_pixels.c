@@ -190,7 +190,7 @@ static void go_without(struct worker *w, void *arg) {
 /** The program of one of a draw's kernels, if the GPU has it. */
 static struct gpu_program *program_of(struct gpu *g, struct worker *w, const struct draw *d, u32 kernel) {
   const struct shader *const ps = &d->ps[kernel];
-  const u32 grows = (d->attributes * 4 + 4) / 5 * d->polygons[kernel], after = ps->start + ps->push_grfs;
+  const u32 grows = (d->components + 4) / 5 * d->polygons[kernel], after = ps->start + ps->push_grfs;
   // (Where constants begin says how much lanes are given.)
   if (ps->start == 0 || after + grows > GRFS) return NULL;
   struct gpu_ask a = {.grfs = GRFS, .lanes = d->ps_wide[kernel] ? 32 : 16, .cr0 = ps->cr0,

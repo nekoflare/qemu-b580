@@ -622,6 +622,11 @@ static bool primitive_state(struct worker *w, struct draw *d) {
   d->rectangle[3] = (i32)get(r, DR_ClippedDrawingRectangleYMax) + 1;
   // What pixels get of vertices, two slots of 16 bytes to each number.
   d->attributes = least((u32)get(d->sbe, SBE_NumberOfSFOutputAttributes), ATTRIBUTES);
+  d->components = 0;
+  for (u32 i = 0; i < d->attributes; i++) {
+    static const u8 parts[] = {0, 2, 3, 4};
+    d->components += d->parts[i] = parts[d->sbe[4 + i / 16] >> i % 16 * 2 & 3];
+  }
   d->first_slot = on(d->sbe, SBE_ForceVertexURBEntryReadOffset) ? (u32)get(d->sbe, SBE_VertexURBEntryReadOffset) * 2
                                                                 : (u32)get(vs, VS_VertexURBEntryOutputReadOffset) * 2;
   d->slots = on(d->sbe, SBE_ForceVertexURBEntryReadLength) ? (u32)get(d->sbe, SBE_VertexURBEntryReadLength) * 2

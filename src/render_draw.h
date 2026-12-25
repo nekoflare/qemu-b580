@@ -131,6 +131,10 @@ struct draw {
   i32 scissors[16][4], rectangle[4];
   /** The fragment's inputs: so many, from this slot of a vertex on, and slots that are read. */
   u32 attributes, first_slot, slots;
+  /** How many components of each a pixel shader is given (SBE_AttributeActiveComponentFormat): none, 2, 3 or 4, one attribute's right after
+   * another's; and of all of them. */
+  u8 parts[ATTRIBUTES];
+  u32 components;
   struct origin origins[2][ATTRIBUTES];
   u32 clip_planes, cull_planes;
 

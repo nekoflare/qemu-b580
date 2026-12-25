@@ -50,7 +50,7 @@ static void attributes(struct draw *d, const u32 *const *v, u32 corners, u32 pro
                 *const c = corners < 3 ? a : (const float *)(const void *)(v[2] + s->word);
     // Most are of three corners, and nothing else.
     const bool usual = corners == 3 && s->there && !s->flat && s->overridden == 0 && !(sprites >> i & 1);
-    for (u32 k = 0; k < 4; k++) {
+    for (u32 k = 0; k < d->parts[i]; k++) {
       if (usual) {
         three[0] = a[k];
         three[1] = b[k] - a[k];
@@ -84,15 +84,17 @@ static void attributes(struct draw *d, const u32 *const *v, u32 corners, u32 pro
 static void attributes_at(const struct draw *d, const double *part, float (*setup)[16]) {
   const u32 sprites = (u32)get(d->sbe, SBE_PointSpriteTextureCoordinateEnable);
   float *three = setup[0];
-  for (u32 i = 0, in_register = 0; i < d->attributes * 4; i++, three += 3) {
-    if (!(sprites >> i / 4 & 1) && (three[1] != 0 || three[2] != 0)) {
-      three[0] = (float)(three[0] + three[1] * part[1] + three[2] * part[2]);
-      three[1] = three[2] = 0;
+  u32 in_register = 0;
+  for (u32 i = 0; i < d->attributes; i++)
+    for (u32 k = 0; k < d->parts[i]; k++, three += 3) {
+      if (!(sprites >> i & 1) && (three[1] != 0 || three[2] != 0)) {
+        three[0] = (float)(three[0] + three[1] * part[1] + three[2] * part[2]);
+        three[1] = three[2] = 0;
+      }
+      if (++in_register < 5) continue;
+      in_register = 0;
+      three++;
     }
-    if (++in_register < 5) continue;
-    in_register = 0;
-    three++;
-  }
 }
 
 /** Makes edges of a polygon's corners, which go either way round. false: it has no inside. */

@@ -179,6 +179,8 @@ struct scene {
   u32 attribute[2];
   /** What's more in 3DSTATE_SBE and _SWIZ: attributes that come from elsewhere, points' own, the primitive's number. */
   u32 more1, sprites, swizzle[9];
+  /** An attribute more, the so manieth (from 1 on; 0: none), of which the shader is to get no component: what it gets is the same. */
+  u32 gap;
   /** Pixels are blocks of a target that's cleared. */
   bool fast_clear;
   /** Pages of the buffers that aren't there. */
@@ -296,10 +298,15 @@ static void draw_scene(struct one_card *o, const struct scene *s) {
        put(w, SF_TriangleStripListProvokingVertexSelect, 2), put(w, SF_LineStripListProvokingVertexSelect, 1),
        put(w, SF_LastPixelEnable, s->last));
   SEND(OP_WM, w[1] = s->wm1);
-  SEND(OP_SBE, put(w, SBE_NumberOfSFOutputAttributes, 2), put(w, SBE_VertexURBEntryReadOffset, 1), put(w, SBE_VertexURBEntryReadLength, 1),
+  // (The first card has none, or all four would agree on what's wrong.)
+  const u32 gap = o == cards[0] ? 0 : s->gap;
+  u32 sources[2] = {0, 0};
+  for (u32 i = 0, from = 0; i < 3 && gap != 0; i++) sources[i / 2] |= (i == gap - 1 ? 0 : from++) << i % 2 * 16;
+  SEND(OP_SBE, put(w, SBE_NumberOfSFOutputAttributes, gap != 0 ? 3 : 2), put(w, SBE_VertexURBEntryReadOffset, 1), put(w, SBE_VertexURBEntryReadLength, 1),
        put(w, SBE_ForceVertexURBEntryReadOffset, 1), put(w, SBE_ForceVertexURBEntryReadLength, 1),
-       put(w, SBE_ConstantInterpolationEnable, s->shader == WHOLE16 ? 3 : 0), put(w, SBE_PointSpriteTextureCoordinateEnable, s->sprites), w[1] |= s->more1);
-  SEND(OP_SWIZ, for (u32 i = 1; i < COUNT(s->swizzle); i++) w[i] = s->swizzle[i]);
+       put(w, SBE_ConstantInterpolationEnable, s->shader == WHOLE16 ? 7 : 0), put(w, SBE_PointSpriteTextureCoordinateEnable, s->sprites), w[1] |= s->more1,
+       w[4] = w[5] = ONES; if (gap != 0) put(w, SBE_AttributeSwizzleEnable, 1), w[4] &= ~(3u << (gap - 1) * 2));
+  SEND(OP_SWIZ, for (u32 i = 1; i < COUNT(s->swizzle); i++) w[i] = s->swizzle[i]; if (gap != 0) w[1] = sources[0], w[2] = sources[1]);
   SEND(OP_MS, put(w, MS_NumberOfMultisamples, s->samples_log2 ^ (s->mistake == SAMPLES_DIFFER)));
   SEND(OP_SM, put(w, SM_SampleMask, s->sample_mask));
   // (Any places do, so long as each is another: a sample's bits, mixed.)
@@ -591,6 +598,7 @@ static bool random_scene(struct scene *s) {
       s->swizzle[1] |= a << i * 16;
     }
   }
+  else if (one_in(4)) s->gap = 1 + below(3);
   s->fast_clear = one_in(20);
   s->packed = one_in(3);
   const bool holes = getenv("HOLES") != NULL;

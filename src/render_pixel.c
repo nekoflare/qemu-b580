@@ -814,7 +814,7 @@ void shade_given(struct worker *w, struct thread *t, struct shading *s) {
         d->x->job.who, ps->start, at);
   // Then what attributes are and grow by, once for each polygon a thread may be of: all of them are this one.
   at = ps->start + ps->push_grfs;
-  const u32 grfs = (d->attributes * 4 + 4) / 5;
+  const u32 grfs = (d->components + 4) / 5;
   if (at + grfs * polygons <= GRFS) {
     for (u32 i = 0; i < grfs; i++)
       for (u32 poly = 0; poly < polygons; poly++) memcpy(t->grf[at + i * polygons + poly], p->setup[i], GRF_BYTES);
