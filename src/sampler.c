@@ -29,8 +29,8 @@ const struct message_kind KINDS[64] = {
     [24] = {"sample_lz", SAMPLE, false, false, {U, V, R, AI}},
     [25] = {"sample_c_lz", SAMPLE, false, true, {REF, U, V, R, AI}},
     [26] = {"ld_lz", FETCH, false, false, {U, V, R}},
-    // (Known from Intel's compiler by its name alone, and from shaders of its driver for Windows, which give it a buffer's u and nothing else.)
-    [27] = {"ld_l", FETCH, false, false, {U}},
+    // (Known from Intel's compiler by its name alone, and from shaders of its driver for Windows, which give it u, or u and v.)
+    [27] = {"ld_l", FETCH, false, false, {U, V}},
     [28] = {"ld2dms_w", FETCH, false, false, {SI, MCS, MCS, MCS, MCS, U, V, R, LOD}},
     [29] = {"ld_mcs", ASK_MCS, false, false, {U, V, R, LOD}},
     [30] = {"ld2dms", FETCH, false, false, {SI, MCS, U, V, R, LOD}},
@@ -422,7 +422,7 @@ bool sampler_one_by_one(struct card *c, struct thread *t, const struct message *
     else at[n] = m->from[1] + (reg - m->from_grfs[0]) * GRF_BYTES;
   }
   if (given > n && type == 27)
-    say(c, UNKNOWN, "%s: a %s's %s message has %u parameters, and only the first is known here, u: the others are left out", who, t->kind, k->name, given);
+    say(c, UNKNOWN, "%s: a %s's %s message has %u parameters, and only the first two are known here, u and v: the others are left out", who, t->kind, k->name, given);
   else if (given > n)
     say(c, WRONG, "%s: a %s's %s message has %u parameters, and there are %u at most: the card hangs", who, t->kind, k->name, given, n);
   if (given == 0 && n > 0) {
