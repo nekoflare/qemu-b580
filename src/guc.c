@@ -362,7 +362,9 @@ static u32 dma_write(struct card *c, struct reg *r, u32 now, u32 old) {
     uc_later(u, 10 * US, dma_done, 0);
     return now;
   }
-  if (FIELD(uc_get(u, 0xc304), 20, 16) != 8 || FIELD(uc_get(u, 0xc30c), 20, 16) != 7) {
+  // (0 is the GGTT as well: Intel's driver for Windows has the firmware there, by the GGTT's entries, and says 0. Linux says 8.)
+  const u32 from = FIELD(uc_get(u, 0xc304), 20, 16);
+  if ((from != 8 && from != 0) || FIELD(uc_get(u, 0xc30c), 20, 16) != 7) {
     say(c, WRONG, "%s's DMA goes from address space %u to %u: it's from the GGTT (8, DMA_ADDR_0_HIGH 20:16) to WOPCM (7, "
         "DMA_ADDR_1_HIGH); nothing is moved", uc_name(u), FIELD(uc_get(u, 0xc304), 20, 16), FIELD(uc_get(u, 0xc30c), 20, 16));
     uc_later(u, 10 * US, dma_done, 0);
