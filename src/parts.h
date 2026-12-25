@@ -338,6 +338,8 @@ void input_wheel(struct card *c, enum button b);
 void input_move(struct card *c, u32 x, u32 y);
 /** Lets go of all that's down. */
 void input_release(struct card *c);
+/** Presses the machine's power button, after what was typed before. false: it was pressed already, or there's no QEMU. */
+bool input_power(struct card *c);
 /** Sends and hears what there is, and waits for nothing. To be called some times a second at least, and after what happened. */
 void input_turn(struct card *c);
 /** Why nothing gets to the guest; NULL: it does, or nobody wants that. */

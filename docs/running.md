@@ -17,6 +17,7 @@ card is another `b580`, with another socket.
 | Option | |
 |---|---|
 | `--window` | what the monitor shows, in a window (takes SDL3). The title says the mode, or why it's dark. `U` pulls the monitor's cable, and puts it in again (without `--input`: then all keys are the machine's; `SIGUSR2` does it, too) |
+| `--power-button` | with `--input`: closing the window presses the machine's power button, for an operating system that wants to be shut down, as Windows does. Closing it again ends the card, and cuts the power |
 | `--input SOCKET` | what's typed and clicked in the window goes to the machine: see [below](#keyboard-and-mouse) |
 | `--monitor dp` | the monitor is on DisplayPort (TC1) instead of HDMI (TC3), and dark until a driver trains its link; `none`: there's none. `SIGUSR2` pulls the cable, and puts it in again |
 | `--picture FILE` | the same, as a PNG or PPM in the end, and whenever the process gets `SIGUSR1` |

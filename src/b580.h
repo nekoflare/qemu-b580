@@ -260,6 +260,8 @@ struct options {
   bool window;
   /** QEMU's QMP socket, for what's typed and clicked in the window; NULL: that goes nowhere. */
   const char *input;
+  /** Closing the window presses the machine's power button first. */
+  bool power_button;
   /** What's plugged in: a monitor on HDMI, one on DisplayPort, or none. */
   enum { MONITOR_HDMI, MONITOR_DP, MONITOR_NONE } monitor;
   /** Where a picture of the monitor is written at the end, and at SIGUSR1; NULL: nowhere. */

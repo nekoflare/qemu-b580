@@ -41,6 +41,7 @@ static _Noreturn void usage(int e) {
           "                      A file without a driver for UEFI gets that one's: Intel's data for the card, which Windows' driver wants\n"
           "  --window            shows the monitor in a window\n"
           "  --input SOCKET      what's typed and clicked in the window goes to the guest, by QEMU's -qmp unix:SOCKET,server=on,wait=off\n"
+          "  --power-button      with --input: closing the window presses the machine's power button, and only closing it again ends the card\n"
           "  --monitor KIND      what's plugged in: hdmi (as it is unless said), dp, none; SIGUSR2 pulls its cable, or puts it in again\n"
           "  --picture FILE      writes what the monitor shows there in the end, and at SIGUSR1\n"
           "  --fatal KIND        stops the card at the first that's said of a kind: wrong, danger, unknown\n"
@@ -78,6 +79,7 @@ int main(int n, char **args) {
       {"explain", no_argument, NULL, 'e'},       {"messages", no_argument, NULL, 'M'},
       {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
       {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
+      {"power-button", no_argument, NULL, 'P'},
       {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
       {"shaders", required_argument, NULL, 's'}, {"ucode", optional_argument, NULL, 'u'},
       {"guc-accesses", required_argument, NULL, 'a'}, {"gpu", optional_argument, NULL, 'G'},
@@ -88,6 +90,7 @@ int main(int n, char **args) {
     case 'r': c->o.rom = optarg; break;
     case 'w': c->o.window = true; break;
     case 'i': c->o.input = optarg; break;
+    case 'P': c->o.power_button = true; break;
     case 'p': c->o.picture = optarg; break;
     case 'v': c->o.verbose = true; break;
     case 't': c->o.trace = c->o.guc_log = c->o.watch_ggtt = true; break;
@@ -137,7 +140,7 @@ int main(int n, char **args) {
     case 'h': usage(0);
     default: usage(2);
     }
-  if (optind != n - 1 || (c->o.input != NULL && !c->o.window)) usage(2);
+  if (optind != n - 1 || (c->o.input != NULL && !c->o.window) || (c->o.power_button && c->o.input == NULL)) usage(2);
   c->o.socket = args[optind];
   c->o.own_rom = own_rom();
   if (c->o.rom == NULL) c->o.rom = c->o.own_rom;
@@ -181,8 +184,11 @@ int main(int n, char **args) {
     if (c->o.window) {
       if (!window_waits(c)) {
         if (!window_turn(c)) {
-          why = "its window was closed";
-          break;
+          if (!c->o.power_button || !input_power(c)) {
+            why = "its window was closed";
+            break;
+          }
+          fprintf(stderr, "the window was closed: that's the machine's power button. Closing it again cuts the power\n");
         }
         input_turn(c);
       }

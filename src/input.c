@@ -54,6 +54,8 @@ struct input {
   u32 first, queued;
   /** Something didn't fit. */
   bool lost;
+  /** The power button was pressed, and QEMU was told. */
+  bool powered, powered_told;
   /** The last move that's in it, or was. */
   bool placed;
   u16 x, y;
@@ -131,6 +133,12 @@ void input_move(struct card *c, u32 x, u32 y) {
   if (c->input == NULL) return;
   happens(c->input, (struct happening){.kind = MOVE, .x = (u16)(x < INPUT_MOST ? x : INPUT_MOST), .y = (u16)(y < INPUT_MOST ? y : INPUT_MOST)});
 }
+bool input_power(struct card *c) {
+  struct input *i = c->input;
+  if (i == NULL || i->state != READY || i->powered) return false;
+  input_release(c);
+  return i->powered = true;
+}
 void input_release(struct card *c) {
   struct input *i = c->input;
   if (i == NULL) return;
@@ -146,7 +154,7 @@ static void hang_up(struct input *i, u64 now) {
   i->state = AWAY;
   i->again = now + 250 * MS;
   i->queued = i->left = i->unanswered = 0;
-  i->lost = i->placed = false;
+  i->lost = i->placed = i->powered = i->powered_told = false;
   memset(i->keys_told, 0, sizeof i->keys_told);
   memset(i->buttons_told, 0, sizeof i->buttons_told);
 }
@@ -311,6 +319,10 @@ void input_turn(struct card *c) {
     if (!good) hang_up(i, now);
   }
   if (i->state == READY) send_queue(i);
+  if (i->powered && !i->powered_told && i->queued == 0 && !i->lost && i->left + COMMAND <= sizeof i->out) {
+    command(i, "{\"execute\":\"system_powerdown\"}\n");
+    i->powered_told = true;
+  }
   while (i->state != AWAY && i->left > 0) {
     const ssize_t n = send(i->socket, i->out, i->left, MSG_DONTWAIT | MSG_NOSIGNAL);
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) break;
@@ -322,7 +334,9 @@ void input_turn(struct card *c) {
 
 const char *input_status(struct card *c) {
   struct input *i = c->input;
-  if (i == NULL || i->state == READY) return NULL;
+  if (i == NULL) return NULL;
+  if (i->powered) return "its power button was pressed: closing the window again cuts its power";
+  if (i->state == READY) return NULL;
   // (QEMU has one at a time at such a socket, and lets others wait without a word.)
   if (i->state == SILENT && now_ns(c) - i->since > 1000 * MS)
     snprintf(i->status, sizeof i->status, "no input: at %s nobody answers; has somebody else that socket?", i->to.sun_path);

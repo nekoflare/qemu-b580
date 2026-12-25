@@ -35,6 +35,8 @@ static struct {
   /** All events so far, short: "+a -a @100,200 +left", and how many commands they came in. */
   char told[65536];
   int commands;
+  /** How often its power button was pressed. */
+  int powered;
 } qemu = {.listening = -1, .client = -1};
 
 static void qemu_starts(void) {
@@ -64,6 +66,10 @@ static const char *value(const char *p, const char *end, const char *name, char 
 }
 static void command(const char *line) {
   if (strstr(line, "\"qmp_capabilities\"") != NULL) return answer("{\"return\": {}}\r\n");
+  if (strstr(line, "{\"execute\":\"system_powerdown\"}") == line) {
+    qemu.powered++;
+    return answer("{\"return\": {}}\r\n");
+  }
   check(strstr(line, "{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{") == line, "a command that nobody knows: %s", line);
   qemu.commands++;
   if (qemu.no_tablet && strstr(line, "\"abs\"") != NULL)
@@ -294,8 +300,19 @@ int main(void) {
   told("+c -c", "another QEMU");
   check(!title_has("input"), "another QEMU is there, and the title says it isn't");
 
+  // The power button: once, and after a key that's down was let go of.
+  key(SDL_SCANCODE_D, true, false);
+  turns(5);
+  check(qemu.powered == 0 && input_power(&card), "the power button can't be pressed");
+  check(!input_power(&card), "it's pressed twice");
+  told("+d -d", "a key before the power button");
+  check(qemu.powered == 1, "the power button was pressed %d times", qemu.powered);
+  check(title_has("cuts its power"), "the title says nothing of the power button: %s", SDL_GetWindowTitle(SDL_GetWindowFromID(id)));
+
   // One that's silent, as it speaks to somebody else, and one that speaks something else.
   qemu_ends();
+  turns(5);
+  check(!input_power(&card), "nobody's power button was pressed");
   turns(5);
   qemu_starts();
   qemu.awake = false;
