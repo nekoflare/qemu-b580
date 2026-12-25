@@ -429,6 +429,8 @@ enum result render_command(struct card *c, const struct job *j, const u32 *words
     if (n >= 5) barrier(x, words);
     return DONE;
   }
+  // STATE_CONTEXT_DATA_BASE_ADDRESS (from Intel's driver for Windows): nothing here goes by it.
+  if (op == 0x610b) return DONE;
   const int p = place_of(walker ? OP_CW : op);
   if (p < 0) {
     say(c, UNKNOWN, "%s: command %08x of client 3 isn't known: the card may hang by it", j->who, words[0]);
