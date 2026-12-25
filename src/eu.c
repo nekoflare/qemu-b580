@@ -27,8 +27,8 @@ enum {
   KEPT = 256 << 20,
   BLOCK = 1 << 20,
   /** Threads of a shader that are looked at closely, and one in so many of those after; and for how long, if it's a long one. */
-  FIRST = 64,
-  EACH = 256,
+  FIRST = EU_WATCHED_FIRST,
+  EACH = EU_WATCHED_EACH,
   LONG_ENOUGH = 1 << 20,
   /** Instructions of a program that are done one by one before it's asked whether to translate it. */
   OFTEN = 4096,
@@ -329,7 +329,7 @@ void eu_begin(struct thread *t) {
   memset(t->written, 0, sizeof t->written);
   t->ip = t->left = t->root = 0;
   t->ran = 0;
-  t->begun = t->ended = t->faulted = t->close = false;
+  t->begun = t->ended = t->faulted = t->close = t->watched = false;
 }
 static void mark(struct thread *t, u32 at, u32 n) {
   for (; n > 0 && at % 64 != 0; at++, n--) t->written[at / 64] |= BIT64(at % 64);
@@ -914,6 +914,14 @@ static struct step *hurry(struct run *r, struct step *s, u64 end) {
   return s;
 }
 
+void eu_resume(struct thread *t, const u32 flags[4], const u32 address[8]) {
+  u32 at[LANES];
+  memcpy(at, t->at, sizeof at);
+  begin(t);
+  memcpy(t->at, at, sizeof at);
+  set_arf(t, FLAGS, flags, 16);
+  set_arf(t, ADDRESS, address, 32);
+}
 enum ran eu_run(struct card *c, struct thread *t, u64 most) {
   if (t->ended) return ENDED;
   if (t->job == NULL) bug("a thread without a job");
@@ -926,7 +934,7 @@ enum ran eu_run(struct card *c, struct thread *t, u64 most) {
     s = step_at(c, t, t->ip);
     if (s == NULL) return STUCK;
     const u32 before = s->threads++;
-    t->close = c->o.shaders == SHADERS_ALL || (c->o.shaders == SHADERS_SOME && (before < FIRST || before % EACH == 0));
+    t->close = c->o.shaders == SHADERS_ALL || (c->o.shaders == SHADERS_SOME && (before < FIRST || before % EACH == 0 || t->watched));
   } else s = NULL;
   r.active = t->lanes;
   r.left = t->left;

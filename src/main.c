@@ -47,6 +47,7 @@ static _Noreturn void usage(int e) {
           "  --vram SIZE         how much video memory there is: 1G to 12G (as it is unless said)\n"
           "  --explain           says what's behind a message, too (--messages: all of that, and ends)\n"
           "  --shaders HOW       which threads of a shader are looked at closely: some (the first ones), all (slow), none\n"
+          "  --gpu[=NAME]        shaders run on the host's GPU, too, by Vulkan: the first real one, or the one whose name has NAME in it\n"
           "  --trace             says every access to a register, the GGTT and configuration space, in words\n"
           "  --watch-ggtt        looks at each write of an entry of the GGTT (that enough is waited for, Wa_22019338487), 80 us each\n"
           "  --guc-log           says what the driver tells GuC and what it answers; with --ucode, what it writes to its log\n"
@@ -77,7 +78,7 @@ int main(int n, char **args) {
       {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
       {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
       {"shaders", required_argument, NULL, 's'}, {"ucode", no_argument, NULL, 'u'},
-      {"guc-accesses", required_argument, NULL, 'a'},
+      {"guc-accesses", required_argument, NULL, 'a'}, {"gpu", optional_argument, NULL, 'G'},
       {"guc-log", no_argument, NULL, 'l'},       {"record", required_argument, NULL, 'R'},
       {NULL, 0, NULL, 0},
   };
@@ -89,6 +90,10 @@ int main(int n, char **args) {
     case 'v': c->o.verbose = true; break;
     case 't': c->o.trace = c->o.guc_log = c->o.watch_ggtt = true; break;
     case 'l': c->o.guc_log = true; break;
+    case 'G':
+      c->o.gpu = true;
+      c->o.gpu_name = optarg;
+      break;
     case 'g': c->o.watch_ggtt = true; break;
     case 'R': c->o.record = optarg; break;
     case 'o':
@@ -129,6 +134,7 @@ int main(int n, char **args) {
   else if (strcmp(c->o.rom, "none") == 0) c->o.rom = NULL;
 
   card_new(c);
+  gpu_start(c);
   const int e = vfu_listen(c, c->o.socket);
   if (e != 0) {
     fprintf(stderr, "b580: %s: %s\n", c->o.socket, strerror(e));
@@ -186,5 +192,7 @@ int main(int n, char **args) {
   vfu_end(c);
   unlink(c->o.socket);
   say_summary(c, true);
+  gpu_summary(c);
+  gpu_end(c);
   return 0;
 }

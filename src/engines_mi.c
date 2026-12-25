@@ -334,7 +334,10 @@ static enum result semaphore(struct card *c, struct engine_state *e, const u32 *
     if (!lets(c, e, ggtt)) return DONE;
     if (!engine_read(c, e, place(w[2], w[3], ggtt), &is, 4, "the semaphore")) return FAULTED;
   }
-  if (compares(how, is, w[1])) return DONE;
+  if (compares(how, is, w[1])) {
+    gpu_look(c);
+    return DONE;
+  }
   if (!(w[0] & BIT(15)))
     engine_say(c, e, NOTE,
                "waits for a signal (bit 15 is off): the card only looks again once MI_SEMAPHORE_SIGNAL or GuC tells "

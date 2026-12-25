@@ -23,6 +23,7 @@ card is another `b580`, with another socket.
 | `--fatal wrong` | the card stops at the first mistake: it does nothing more, and every register reads as all ones, as with a card that's gone. The other kinds are `danger` and `unknown` |
 | `--explain` | below a message, the first time, what the hardware does there, and where Linux does it right |
 | `--shaders HOW` | which of a shader's threads are looked at closely, for registers that nobody wrote and waits (SWSB) that lack: `some` (the first ones, and a few of the others), `all` (slow) or `none` |
+| `--gpu`, `--gpu=NAME` | shaders run on the host's own GPU, too, by Vulkan: the first real one, or the one whose name has NAME in it. See [below](#shaders-on-the-hosts-gpu) |
 | `--trace` | every access to a register, the GGTT and configuration space, in words, and the messages to GuC |
 | `--watch-ggtt` | every write of the GGTT's table comes to the card, instead of to memory QEMU maps: only so does it notice an entry that's used before it's sure to be there, or more than 1100 in one go (Wa_22019338487). It takes 80 µs for each, so more than a minute for the whole table |
 | `--guc-log` | the messages to GuC and what it answers, as `--trace` has them, without the rest. With `--ucode` also what it writes to its log: when by its own clock, the event's number and two values, whose meaning is its own (Linux has it write more with `xe.guc_log_level=5`) |
@@ -35,6 +36,39 @@ card is another `b580`, with another socket.
 | `--rom FILE`, `--rom none` | another option ROM, or none |
 
 What it says goes to standard error. Colors are left out if `NO_COLOR` is set.
+
+## Shaders on the host's GPU
+
+With `--gpu` compute and pixel shaders are translated to SPIR-V, and the host's
+GPU runs many of their threads at once, if it has Vulkan 1.3. The rest stays as
+it is: vertices, triangles, tests of depth and stencil, blending, everything
+that's written to targets, and what comes out is the same but for the last bits
+of math functions, and of what a texture's filter rounds. (Ray tracing makes more
+of those: a ray that grazes an edge meets something else.) Shaders that can't be
+translated run on the CPU, and so do those that are faster there: that's measured
+all the time, and a shader that loses is tried again only now and then. A thread
+that meets something the GPU can't do stops there, and the CPU goes on with it.
+
+A shader is translated and compiled beside, on a thread of its own, and the CPU
+runs it until that's done: a second or less for most, half a minute for the
+largest. It's kept in `$XDG_CACHE_HOME/qemu-b580/pipelines` for the next time.
+
+What a driver does wrong is told all the same: the first threads of each shader
+and one in 256 after them are run on the CPU, and looked at closely. `--shaders
+all` has all of them there, and leaves the GPU nothing to do.
+
+| Variable | |
+|---|---|
+| `GPU_SAYS=1` | which programs were translated, and why others weren't; `draws`: how long each draw took, too, and how long it would have by the CPU |
+| `GPU_TIMES=1` | how long each dispatch took, by program |
+| `GPU_CACHE=DIR` | where compiled shaders are kept; `none`: nowhere |
+| `GPU_RULE=always` | the GPU does all it can, however long that takes, compiling, too; `ready`: all it can but what isn't compiled yet |
+| `GPU_VALIDATE=1` | Vulkan's validation layer looks on |
+
+The guest's memory is given to the GPU where it is, 2 MiB at a time and only as
+shaders ask for it, and what's only read is copied to the GPU's own memory once
+that's worth it: 1 GiB at the most. If the GPU is lost (a driver's hang), that's
+said, and the CPU does everything from then on.
 
 ## QEMU
 

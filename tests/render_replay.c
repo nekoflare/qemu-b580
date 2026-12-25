@@ -21,6 +21,7 @@
 #include "../src/engines.h"
 #include "../src/gt.h"
 #include "client.h"
+#include "gpu/stand_in.h"
 #include <linux/perf_event.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -184,8 +185,9 @@ static bool compare(FILE *f, const char *name, struct off *o) {
   free(there);
   o->all = all;
   o->far = wrong;
-  // (When it was drawn is in there, too.)
-  const bool good = wrong * 1000 <= all;
+  // (When it was drawn is in there, too. And 1/x on a GPU may differ in its last place: rays that graze an edge meet something else then, which
+  // a filter against noise spreads. The CPU's own, one up in the last place, has 4.9 % of doom's bytes off, a GPU 0.8.)
+  const bool good = wrong * (c->o.gpu ? 100 : 1000) <= all;
   if (!good) fprintf(stderr, "%s: %llu bytes, of which %llu are something else\n", name, (unsigned long long)all, (unsigned long long)wrong);
   return good;
 }
@@ -273,12 +275,17 @@ static int times(const char *name, int counter) {
     if (counter >= 0 && read(counter, &n1, 8) != 8) counter = -1;
     const double used = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
     if (i == 0) first = took;
+    if (getenv("GPU_TIMES") != NULL) {
+      fprintf(stderr, "-- time %d: %.1f ms, %.1f of the CPU's\n", i, took * 1e3, used * 1e3);
+      gpu_summary(c);
+    }
     // (Only if there's no other the first is one of them.)
     if (i == 1) wall = cpu = 1e9, count = 1e18;
     if (took < wall) wall = took;
     if (used < cpu) cpu = used;
     if ((double)(n1 - n0) < count) count = (double)(n1 - n0);
   }
+  if (getenv("GPU_SAYS") != NULL) gpu_summary(c);
   struct off o;
   const bool good = compare(f, name, &o);
   printf("%.3f %.3f %.3f %.3f ", first * 1e3, wall * 1e3, cpu * 1e3, counter >= 0 ? count / 1e6 : 0);
@@ -418,6 +425,10 @@ static int mistakes(const char *name) {
 
 int main(int argc, char **argv) {
   if (argc < 2) return fprintf(stderr, "%s FILE OUT, or %s FILE...\n", argv[0], argv[0]), 2;
+  // $GPU: shaders run on the host's GPU of that name, too; $GPU_STOPS: each thread only goes there and back, whatever its program (tests/gpu.c).
+  c->o.gpu_name = getenv("GPU");
+  c->o.gpu = c->o.gpu_name != NULL;
+  if (getenv("GPU_STOPS") != NULL) gpu_translate = stops;
   if (argc == 4 && strcmp(argv[1], "-t") == 0) {
     c->o.shaders = strcmp(argv[2], "all") == 0 ? SHADERS_ALL : strcmp(argv[2], "none") == 0 ? SHADERS_NONE : SHADERS_SOME;
     const int counter = count_instructions();

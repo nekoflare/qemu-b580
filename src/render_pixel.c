@@ -204,7 +204,7 @@ bool pixel_state(struct worker *w, struct draw *d) {
   d->bounds = on(dbt, DBT_DepthBoundsTestEnable) && d->depth.there;
   d->bounds_low = real(dbt, DBT_DepthBoundsTestMinValue);
   d->bounds_high = real(dbt, DBT_DepthBoundsTestMaxValue);
-  if (d->depth.write) written_to(d->x, &d->depth.s, d->depth.s.first_layer, d->depth.s.first_level);
+  if (d->depth.write) written_to(d->x, &d->depth.s, d->depth.s.first_layer, d->depth.s.first_level, false);
 
   // Tests are done before the shader where nothing it does changes them, or where the state has it so.
   d->kills = d->shades && (on(extra, PSX_PixelShaderKillsPixel) || on(extra, PSX_OMaskPresentToRenderTarget) || d->alpha_to_coverage || d->alpha_test ||
@@ -609,7 +609,7 @@ static bool pixel_message(struct card *c, struct thread *t, const struct message
     if (read_once(w, surface, z, level)) surface_resolved(w, surface, z, level);
     return !w->reach.faulted;
   }
-  written_to_once(w, surface, z, level);
+  written_to_once(w, surface, z, level, false);
   u32 written = 0;
   if (d->fast && !d->fast_clear) {
     struct paint paint = {.lanes = m->lanes, .halves = grfs, .q = &s->squares[first / 4], .left = &s->left[first]};
@@ -807,6 +807,7 @@ void shade_given(struct worker *w, struct thread *t, struct shading *s) {
   }
   s->given = at;
   // (Registers may be left out: blorp's shaders have barycentrics in mind that its state doesn't ask for, and don't look at them.)
+  s->given = at;
   if (at > ps->start && ps->start > 0)
     say(d->x->c, WRONG, "%s: 3DSTATE_PS has a pixel shader's constants begin at register %u, and by the state (barycentrics, depth, w, coverage) "
                         "it's %u that's the first free one: they overwrite the last of what pixels are given",
@@ -829,6 +830,10 @@ void shade_run(struct worker *w, struct thread *t, struct shading *s) {
 }
 /** One thread's worth of squares: 4, or 8 of them. */
 static void shade(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel) {
+  if (d->gathers != NULL) {
+    pixels_add(w, d, p, q, n, kernel);
+    return;
+  }
   struct shading s;
   struct thread *const t = shade_new(w, d, p, q, n, kernel, &s);
   shade_given(w, t, &s);
@@ -982,7 +987,7 @@ void clear_run(struct worker *w, void *arg) {
     struct clearing c = {.s = s, .x0 = x0, .y0 = y0, .x1 = least(x1, minified(s->width, s->first_level)), .y1 = least(y1, minified(s->height, s->first_level)),
                          .texel = {(u8)get(p, WMHZ_StencilClearValue)}};
     if (k == 0) texel_encode(s->format, &(union texel){{real(p, WMHZ_DepthClearValue), 0, 0, 0}}, c.texel, 1);
-    written_to(x, s, s->first_layer, s->first_level);
+    written_to(x, s, s->first_layer, s->first_level, false);
     if (c.x0 >= c.x1 || c.y0 >= c.y1) continue;
     // (A few pages aren't worth it to wake the others.)
     if ((u64)(c.x1 - c.x0) * (c.y1 - c.y0) * s->samples <= 64 * 64) clear_rows(w, &c);

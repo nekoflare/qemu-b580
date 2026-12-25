@@ -1,0 +1,49 @@
+#version 460
+// What the CPU has to have of threads that are through, or go on there: in
+// brief where each is, and of its registers those that are still wanted there,
+// if it's one of two places that most come to (the message to the render
+// target). All of it is put close together, still in the GPU's memory: a copy
+// takes it to the CPU's, which is ten times faster than to write it there a
+// word here and one there.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Numbers { uint v[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) buffer Fours { uvec4 v[]; };
+/** struct packing, and struct gpu_brief (src/gpu_batch.c, gpu_run.h). */
+layout(push_constant, scalar) uniform Push {
+  uint64_t starts, hows, lefts, registers, briefs, wanted;
+  uint threads, kept, packed;
+  uint ip[2], many[2], places[2][8];
+} p;
+const uint STOPPED = 2, LEFT = 15;
+
+void main() {
+  uint t = gl_GlobalInvocationID.x;
+  if (t >= p.threads) return;
+  uint how = Numbers(p.hows).v[t];
+  // (Lost, or ended.)
+  if (how < STOPPED) return;
+  Fours from = Fours(p.lefts + uint64_t(t) * 16 * LEFT), to = Fours(p.briefs + uint64_t(t) * 48);
+  uvec4 a = from.v[0], b = from.v[1];
+  uint lanes = Fours(p.starts + uint64_t(t) * 16).v[0].x, here = 0;
+  for (uint n = 0; n < 8; n++) {
+    uvec4 at = from.v[2 + n];
+    for (uint k = 0; k < 4; k++) here |= at[k] == a.x ? 1u << (n * 4 + k) : 0;
+  }
+  here &= lanes & ~b.z;
+  to.v[0] = a;
+  // (more, which lanes are there, which have left a loop, and which are elsewhere.)
+  to.v[1] = uvec4(b.x, here, b.z, lanes & ~here);
+  to.v[2] = from.v[10];
+  if (how != STOPPED) return;
+  uint which = a.x == p.ip[0] ? 0 : 1;
+  if (a.x != p.ip[which]) return;
+  for (uint n = 0; n < p.many[which]; n++) {
+    uint place = p.places[which][n >> 2] >> (n & 3) * 8 & 255;
+    Fours r = Fours(p.registers + uint64_t(t * p.kept + place) * 64), w = Fours(p.wanted + uint64_t(t * p.packed + n) * 64);
+    for (uint k = 0; k < 4; k++) w.v[k] = r.v[k];
+  }
+}

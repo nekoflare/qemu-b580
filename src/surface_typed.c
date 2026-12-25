@@ -88,7 +88,7 @@ static bool typed(struct card *c, struct thread *t, const struct message *m, boo
     say(c, UNKNOWN, "%s: typed atomics of 64 bits aren't there: nothing's done", who);
     there = false;
   }
-  if (there && (store || atomic)) written_to_once(w, s, s->type == TYPE_3D ? 0 : s->first_layer, s->first_level);
+  if (there && (store || atomic)) written_to_once(w, s, s->type == TYPE_3D ? 0 : s->first_layer, s->first_level, true);
   if (at_once && there && !atomic && (store || m->to != NULL) && m->width % 8 == 0) {
     static const u8 nothing[2 * GRF_BYTES];
     struct typed all = {.w = w, .s = s, .to = m->to, .apart = grfs * GRF_BYTES, .width = m->width, .lanes = m->lanes, .mask = mask, .store = store};

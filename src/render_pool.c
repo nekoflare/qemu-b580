@@ -289,6 +289,11 @@ void pool_stop(struct pool *p) {
   p->faulted = false;
 }
 
+void pool_aside(struct worker *w) { stops(w->pool); }
+void pool_back(struct worker *w) {
+  starts(w->pool);
+  look_anew(w);
+}
 void pool_some(struct worker *w, work_fn *f, void *arg, u32 most) {
   struct pool *p = w->pool;
   if (p->n == 1 || most <= 1) {
@@ -302,12 +307,10 @@ void pool_some(struct worker *w, work_fn *f, void *arg, u32 most) {
   wake_one(p);
   f(w, arg);
   if ((atomic_fetch_and(&p->crew, ~OPEN) & CREW) == 0) return;
-  // (It doesn't look at the card meanwhile, so the main loop needn't wait for it.)
-  stops(p);
+  pool_aside(w);
   LOOK_UNTIL(are_gone(p), LOOKS)
   if (!are_gone(p)) sleep_until(p, are_gone, 0);
-  starts(p);
-  look_anew(w);
+  pool_back(w);
 }
 void pool_all(struct worker *w, work_fn *f, void *arg) { pool_some(w, f, arg, WORKERS); }
 bool pool_goes_on(struct worker *w) {

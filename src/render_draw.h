@@ -88,7 +88,10 @@ struct blend {
 struct stencil {
   u8 function, fails, passes_not_z, passes, test_mask, write_mask, reference;
 };
+struct pixels;
 struct draw {
+  /** Pixels' threads are gathered for the host's GPU, not run (gpu_pixels.c); NULL: they aren't. */
+  struct pixels *gathers;
   struct context *x;
   const struct state *state;
   /** What render_fast.c has is used. */
@@ -208,6 +211,8 @@ struct draw {
   struct {
     u64 shader;
     float ns;
+    /** That's by what was drawn, and no guess. */
+    bool known;
   } costs[64];
   /** The shader writes to memory: it runs also for pixels that nothing else comes of. */
   bool side_effects;
@@ -256,10 +261,28 @@ struct thread *shade_new(struct worker *w, struct draw *d, const struct prim *p,
 void shade_given(struct worker *w, struct thread *t, struct shading *s);
 /** Runs it to its end from wherever it is, with what it writes. */
 void shade_run(struct worker *w, struct thread *t, struct shading *s);
+/** Tests that a shader has a say in, before it runs: only to see which pixels needn't be shaded at all. */
+static inline bool pixels_looks(const struct draw *d) {
+  return (d->depth.test || d->depth.write || d->stencil.test || d->bounds) && !d->tests_first && !d->computes_depth && !d->computes_stencil &&
+         !d->stencil.write && !d->side_effects;
+}
 /** Some tile of the draw's (the nth of its bins' list, or of all), from that primitive on; the next one, or batch.ready: it's done. */
 u32 raster_tile(struct worker *w, struct draw *d, u32 n, u32 from);
 /** What a worker counted of the draw goes to the others'. */
 void raster_count(struct worker *w, struct draw *d);
+
+// ------------------------------------------------------------ gpu_pixels.c
+
+/**
+ * Draws what's ready, which is something of `tiles` tiles and `area` pixels at most, with its pixels shaded by the host's GPU. false: that's
+ * not worth it, or can't be, and nothing was done. cost: what the CPU took for each pixel of an area by that shader, of all workers' time in
+ * ns; 0: it's not known yet.
+ */
+bool pixels_draw(struct worker *w, struct draw *d, i64 area, u32 tiles, float cost);
+/** While they're gathered: whether there's room for all a tile may have of a primitive; and one thread's worth more. */
+bool pixels_room(struct worker *w, struct draw *d);
+void pixels_add(struct worker *w, struct draw *d, const struct prim *p, const struct square *q, u32 n, u32 kernel);
+
 /** The state of pixels, once for a draw. false: a fault. */
 bool pixel_state(struct worker *w, struct draw *d);
 /** The depth and stencil buffers, by their commands. */
