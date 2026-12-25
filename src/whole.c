@@ -120,7 +120,7 @@ void whole_new(struct card *c) {
   reg(c, 0x1083a0, "SG_TILE_ADDR_RANGE", BIT(31) | (u32)(VRAM / GIB) << 8 | 1, 0);
   reg(c, 0x1080c0, "DSMBASE", (u32)VRAM_DSM, 0);
   reg(c, 0x1080c4, "DSMBASE (upper)", (u32)(VRAM_DSM >> 32), 0);
-  // The GGTT's entries take 8 MiB (7:6), and stolen memory 40 (15:8, by steps of 4 from f0 on), as is so here; not read from a real one.
+  // The GGTT's entries take 8 MiB (7:6), and stolen memory 40 (15:8, by steps of 4 from f0 on).
   reg(c, 0x108040, "GGC", 0xf9c0, 0);
   reg(c, 0x108100, "GSMBASE", (u32)VRAM_GSM, 0);
   reg(c, 0x108104, "GSMBASE (upper)", (u32)(VRAM_GSM >> 32), 0);

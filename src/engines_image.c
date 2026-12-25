@@ -427,30 +427,57 @@ static bool has_state(const struct engine_state *e) {
   return (is_render(e) || is_compute(e)) && RENDER_STATE_BYTES > 0;
 }
 
-/** Whether the command that loads this part's registers is there, with them in the order the card has them. */
-static bool part_there(struct card *c, struct engine_state *e, const struct part *p, const u32 *w, bool say_so) {
-  const u32 first = w[p->at], want = command_of(p);
+/** Which of a part's registers the command's i-th is for; EMPTY: for none, NONE: for one that isn't of the part. */
+enum { EMPTY = 0xfffe, NONE = 0xffff };
+static u32 part_reg(const struct part *p, const u32 *w, u32 i) {
+  const u32 is = w[p->at + 1 + 2 * i];
+  if (p->regs == TILED) return (is & ~0x1ffu) == 0x4400 ? i : NONE;
+  if (is == 0) return EMPTY;
+  // By the offset from a base, whichever that is: Linux has one image for all engines of a class.
+  for (u32 k = 0; k < p->n; k++)
+    if ((p->flags & OF_ENGINE ? is & 0xfff : is) == p->regs[(i + k) % p->n].off) return (i + k) % p->n;
+  return NONE;
+}
+/**
+ * How many registers the command loads that's where this part's is; 0: it's another command, or one of them isn't among the part's.
+ *
+ * They're carried out, so what counts is which register each is for, not its place: Linux has them in the order the card saves them in,
+ * and all of them; Intel's driver for Windows has fewer, another order, and places left empty (register 0). What's saved are all, in the
+ * card's order.
+ */
+static u32 part_there(struct card *c, struct engine_state *e, const struct part *p, const u32 *w, bool say_so) {
+  const u32 first = w[p->at], want = command_of(p), n = ((first & 0xff) + 1) / 2;
   // (Whether writes are posted makes no difference.)
-  if (((first ^ want) & ~(u32)POSTED) != 0) {
+  if (((first ^ want) & ~((u32)POSTED | 0xff)) != 0 || (first & 1) == 0 || n > p->n) {
     if (say_so)
       say(c, WRONG,
           "%s: the context at %08x has %08x at word %x of its registers, and the card reads MI_LOAD_REGISTER_IMM of %u "
           "registers there (%08x): "
           "it isn't loaded",
           e->info->name, e->lrca, first, p->at, p->n, want);
-    return false;
+    return 0;
   }
-  for (u32 i = 0; i < p->n; i++) {
-    // By the offset from a base, whichever that is: Linux has one image for all engines of a class.
-    const u32 is = w[p->at + 1 + 2 * i], off = p->regs[i].off;
-    if (p->flags & OF_ENGINE ? (is & 0xfff) == off : p->regs == TILED ? (is & ~0x1ffu) == 0x4400 : is == off) continue;
-    if (say_so)
-      say(c, WRONG, "%s: the context at %08x has register %x at word %x, where the card has %s (%x): it isn't loaded",
-          e->info->name, e->lrca, is, p->at + 1 + 2 * i, p->regs[i].name != NULL ? p->regs[i].name : "another",
-          offset_of(e, p, i));
-    return false;
-  }
-  return true;
+  for (u32 i = 0; i < n; i++)
+    if (part_reg(p, w, i) == NONE) {
+      if (say_so)
+        say(c, WRONG, "%s: the context at %08x has register %x at word %x, where the card has %s (%x): it isn't loaded",
+            e->info->name, e->lrca, w[p->at + 1 + 2 * i], p->at + 1 + 2 * i, p->regs[i].name != NULL ? p->regs[i].name : "another",
+            offset_of(e, p, i));
+      return 0;
+    }
+  return n;
+}
+/** What the command gives the register with this offset; 0 if it isn't loaded. */
+static u32 part_value(const struct part *p, const u32 *w, u32 n, u32 off) {
+  for (u32 i = 0; i < n; i++)
+    if (part_reg(p, w, i) < p->n && p->regs[part_reg(p, w, i)].off == off) return w[p->at + 2 + 2 * i];
+  return 0;
+}
+/** Whether it loads the one with this offset. */
+static bool part_has(const struct part *p, const u32 *w, u32 n, u32 off) {
+  for (u32 i = 0; i < n; i++)
+    if (part_reg(p, w, i) < p->n && p->regs[part_reg(p, w, i)].off == off) return true;
+  return false;
 }
 /** What saves a batch within a batch: two words for each of those that wait, and two of flags. */
 enum { VALID = 1, BY_GGTT = 2 };
@@ -516,13 +543,22 @@ bool image_load(struct card *c, struct engine_state *e) {
         e->lrca, image_bytes(e) / 1024);
     return false;
   }
-  if (!part_there(c, e, &PARTS[0], w, true) || !part_there(c, e, &PARTS[1], w, true)) return false;
-  const u32 control = w[0x03];
+  // (What there's no going without: the ring, and the root of the address space.)
+  const u32 ring = part_there(c, e, &PARTS[0], w, true), space = ring == 0 ? 0 : part_there(c, e, &PARTS[1], w, true);
+  if (ring == 0 || space == 0) return false;
+  if (!part_has(&PARTS[0], w, ring, 0x38) || !part_has(&PARTS[0], w, ring, 0x3c) || !part_has(&PARTS[1], w, space, 0x270)) {
+    say(c, WRONG, "%s: the context at %08x has no RING_START, no RING_CTL or no root of its address space (270): it isn't loaded", who, e->lrca);
+    return false;
+  }
+#define RING(off) part_value(&PARTS[0], w, ring, off)
+#define SPACE(off) part_value(&PARTS[1], w, space, off)
+  const u32 control = RING(0x244);
   const bool fresh = (control & control >> 16 & 1) != 0;
   for (u32 k = 0; k < COUNT(PARTS); k++) {
     const struct part *p = &PARTS[k];
     if (!(p->classes & class_bit(e)) || (fresh && p->at >= ENGINES_OWN)) continue;
-    if (k > 1 && !part_there(c, e, p, w, w[p->at] != 0)) {
+    const u32 there = part_there(c, e, p, w, k > 1 && w[p->at] != 0);
+    if (there == 0) {
       if (p->at == ENGINES_OWN)
         say(c, WRONG,
             "%s: the context at %08x says there's a state of the engine's to restore (CTX_CONTEXT_CONTROL's bit 0 is "
@@ -531,8 +567,9 @@ bool image_load(struct card *c, struct engine_state *e) {
             who, e->lrca);
       continue;
     }
-    for (u32 i = 0; i < p->n; i++) {
-      const u32 v = w[p->at + 2 + 2 * i];
+    for (u32 k2 = 0; k2 < there; k2++) {
+      const u32 i = part_reg(p, w, k2), v = w[p->at + 2 + 2 * k2];
+      if (i == EMPTY) continue;
       if (p->regs == TILED) {
         e->trtt[i] = v;
         if (e->id != RCS0 && e->id != BCS0 && e->id != CCS0) continue;
@@ -553,18 +590,18 @@ bool image_load(struct card *c, struct engine_state *e) {
   }
 
   // The ring.
-  e->ring = w[0x09];
+  e->ring = RING(0x38);
   if (e->ring % PAGE != 0)
     say(c, WRONG, "%s: the context at %08x has its ring at %08x: that's no page", who, e->lrca, e->ring);
   e->ring &= ~(PAGE - 1);
-  if (!(w[0x0b] & 1)) {
+  if (!(RING(0x3c) & 1)) {
     say(c, WRONG, "%s: the context at %08x has %08x for its RING_CTL: bit 0 says there's a ring, so there's none", who,
-        e->lrca, w[0x0b]);
+        e->lrca, RING(0x3c));
     return false;
   }
-  e->ring_size = (w[0x0b] & 0x1ff000) + PAGE;
-  e->head = w[0x05] & 0x1ffffc;
-  e->wraps = w[0x05] >> 21;
+  e->ring_size = (RING(0x3c) & 0x1ff000) + PAGE;
+  e->head = RING(0x34) & 0x1ffffc;
+  e->wraps = RING(0x34) >> 21;
   if (e->head >= e->ring_size) {
     say(c, WRONG, "%s: the context at %08x has a ring's head of %x, past the ring's end (%x bytes)", who, e->lrca,
         e->head, e->ring_size);
@@ -572,20 +609,20 @@ bool image_load(struct card *c, struct engine_state *e) {
   }
   // Its address space.
   e->has_space = (e->descriptor & BIT(8)) != 0;
-  e->space = (struct space){((u64)w[0x31] << 32 | w[0x33]) & 0xffffffffff000ull, w[0x2f] & 0xfffff};
-  if (e->has_space && (e->space.root == 0 || !(w[0x33] & 1)))
+  e->space = (struct space){((u64)SPACE(0x274) << 32 | SPACE(0x270)) & 0xffffffffff000ull, SPACE(0x278) & 0xfffff};
+  if (e->has_space && (e->space.root == 0 || !(SPACE(0x270) & 1)))
     say(c, WRONG,
         "%s: the context at %08x has %08x%08x for its tables' top, and its descriptor says it has an address space",
-        who, e->lrca, w[0x31], w[0x33]);
-  e->clock = (u64)w[0x25] << 32 | w[0x23];
+        who, e->lrca, SPACE(0x274), SPACE(0x270));
+  e->clock = (u64)SPACE(0x3ac) << 32 | SPACE(0x3a8);
   e->since = gt_ticks(c);
 
   // Where it was.
   e->depth = 0;
   e->passes = false;
   e->reads_ahead = true;
-  if (w[0x0f] & VALID) {
-    e->batch[0] = (struct place){(u64)w[0x0d] << 32 | (w[0x0f] & ~3u), !(w[0x11] & BIT(5))};
+  if (RING(0x140) & VALID) {
+    e->batch[0] = (struct place){(u64)RING(0x168) << 32 | (RING(0x140) & ~3u), !(RING(0x110) & BIT(5))};
     e->depth = 1;
   }
   if (!fresh && w[ENGINES_OWN] != 0) {
@@ -600,6 +637,8 @@ bool image_load(struct card *c, struct engine_state *e) {
   }
   if (fresh && has_state(e)) render_fresh(c, e->id);
   return image_tail(c, e);
+#undef RING
+#undef SPACE
 }
 
 void image_save(struct card *c, struct engine_state *e) {
