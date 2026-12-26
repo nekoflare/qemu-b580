@@ -7,6 +7,8 @@
 //     -v        its memory is video memory; it's the machine's otherwise
 //     -s        what's nowhere stays nowhere: a batch that comes there is given up
 //     -n TIMES  each so many times, for how long it takes; memory is as it was before each
+//     -w        where it stops: after each of the commands ahead of the batch, that say again what the context had been told, the card
+//               waits until all's quiet and writes how far it came
 //     -o FOLDER what there is afterwards, a file each: the pieces that may be written, as render_replay's OUT has them
 //     -t        no FILE: mappings, batches that never end and such that write where nothing is; only in the VM
 //     --my-card outside a VM, too: what's run is on the computer's own card then
@@ -22,6 +24,10 @@
 #define PAGE 4096ull
 /** Where nothing of a file's is: the recorder's own commands are at 5b5800000000. */
 #define FENCE 0x5b5a00000000ull
+/** The commands with -w, and where the card writes how far it is; and up to where nothing of a file's is. */
+#define WALK (FENCE + 16 * NATIVE_PAGES)
+#define STEPS (WALK + 8 * NATIVE_PAGES)
+#define OURS_END (FENCE + 32 * NATIVE_PAGES)
 #define MOST 10000000000ll
 
 struct piece {
@@ -45,7 +51,7 @@ struct recording {
   struct part *part;
 };
 static struct native card;
-static bool cards, strict;
+static bool cards, strict, walks;
 
 static _Noreturn void fail(const char *what, const char *why) {
   fprintf(stderr, "native: %s: %s\n", what, why);
@@ -78,6 +84,20 @@ static int by_va(const void *a, const void *b) {
   const u64 x = ((const struct part *)a)->va, y = ((const struct part *)b)->va;
   return x < y ? -1 : x > y;
 }
+/**
+ * This card never looks at the coarse picture real ones have of a depth buffer (HiZ), and so it's not in a file: what a real one found in its
+ * place would have it leave out what's to be seen. Depth buffers are used without.
+ */
+static void without_hiz(struct recording *r) {
+  for (u64 i = 0; i < r->pieces; i++)
+    for (u64 k = 0; r->piece[i].was != NULL && k + 8 <= r->piece[i].size; k += 4) {
+      u32 w[2];
+      memcpy(w, r->piece[i].was + k, 8);
+      if (w[0] != 0x78050006 || !(w[1] & 1 << 22)) continue;
+      w[1] &= ~(1u << 22);
+      memcpy(r->file + (r->piece[i].was + k - r->file), w, 8);
+    }
+}
 static void load(struct recording *r, const char *name) {
   *r = (struct recording){0};
   FILE *f = fopen(name, "rb");
@@ -99,7 +119,7 @@ static void load(struct recording *r, const char *name) {
     struct piece *p = &r->piece[i];
     p->va = word(&in), p->size = word(&in), p->flags = word(&in);
     if (p->va % PAGE != 0 || p->size == 0 || p->size % PAGE != 0 || p->size > 1ull << 34 || p->va >> 48 != 0) fail(name, "it has memory where none can be");
-    if (p->va < FENCE + NATIVE_PAGES && p->va + p->size > FENCE) fail(name, "it has memory where the fence goes");
+    if (p->va < OURS_END && p->va + p->size > FENCE) fail(name, "it has memory where ours goes");
     most += (p->va + p->size + NATIVE_PAGES - 1) / NATIVE_PAGES - p->va / NATIVE_PAGES;
   }
   for (u64 i = 0; i < r->pieces; i++) r->piece[i].was = r->piece[i].flags & 2 ? NULL : take(&in, r->piece[i].size);
@@ -110,6 +130,7 @@ static void load(struct recording *r, const char *name) {
     for (u64 i = 0; i < r->afters; i++) r->after[i].va = word(&in), r->after[i].size = word(&in);
     for (u64 i = 0; i < r->afters; i++) r->after[i].is = take(&in, r->after[i].size);
   }
+  without_hiz(r);
   // What's mapped is 64 KiB at a time, each once.
   r->part = memory(most, sizeof *r->part);
   u64 n = 0;
@@ -154,8 +175,10 @@ static void differ(struct off *o, const u8 *is, const u8 *expected, bool elsewhe
   if (memcmp(is, expected, PAGE) == 0) return;
   for (u32 k = 0; k < PAGE; k++) {
     const int d = is[k] - expected[k];
-    if (elsewhere) o->elsewhere += d != 0;
-    else o->off += d != 0, o->far += d > 1 || d < -1;
+    const bool far = d > 1 || d < -1;
+    // (What was drawn as it had been isn't in the file as something new, and a card that rounds otherwise has it off by one then.)
+    if (elsewhere && far) o->elsewhere++;
+    else o->off += d != 0, o->far += far;
   }
 }
 static int after_by_va(const void *a, const void *b) {
@@ -194,6 +217,53 @@ static void write_out(const struct recording *r, const struct native_buffer *b, 
     for (u64 k = 0; k < r->piece[i].size && (r->piece[i].flags & 1); k += PAGE) fwrite(at(r, b, r->piece[i].va + k), 1, PAGE, f);
   if (fclose(f) != 0) fail(path, strerror(errno));
 }
+/** How many words a command has. */
+static u32 words_of(u32 w) {
+  if (w >> 29 == 0) return (w >> 23 & 63) < 0x10 ? 1 : (w & 255) + 2;
+  const u32 op = w >> 16;
+  return op == 0x680b || op == 0x6904 ? 1 : (w & (op == 0x7917 ? 0x1ff : 0xff)) + 2;
+}
+/** The commands ahead of the batch, up to the jump into it, with a look back after each. How many there are; `code` has WALK's memory. */
+static u32 walk(const struct recording *r, const struct native_buffer *b, u32 *code) {
+  u32 n = 0, steps = 0;
+  for (u64 va = r->batch;;) {
+    u32 w[300];
+    for (u32 i = 0; i < 300; i++) {
+      const u8 *from = at(r, b, va + 4 * i);
+      if (from == NULL) w[i] = 0;
+      else memcpy(&w[i], from, 4);
+    }
+    const u32 many = words_of(w[0]);
+    if (many > 300 || (n + many + 6) * 4 > 8 * NATIVE_PAGES) return 0;
+    memcpy(&code[n], w, many * 4);
+    n += many;
+    if (w[0] >> 23 == 0x31) return steps;
+    if (w[0] >> 23 == 0x0a) return 0;
+    va += 4 * many;
+    if (w[0] == 0) continue;
+    // PIPE_CONTROL: the command streamer waits, and a number is written.
+    const u32 step[6] = {0x7a000004, 1 << 20 | 1 << 14, (u32)STEPS, (u32)(STEPS >> 32), ++steps, 0};
+    memcpy(&code[n], step, sizeof step);
+    n += 6;
+  }
+}
+/** What was the last it came past, and what's next. */
+static void tell_walk(const struct recording *r, const struct native_buffer *b, u32 came, u32 steps) {
+  u64 va = r->batch;
+  for (u32 step = 0;;) {
+    u32 w[4] = {0};
+    for (u32 i = 0; i < 4; i++)
+      if (at(r, b, va + 4 * i) != NULL) memcpy(&w[i], at(r, b, va + 4 * i), 4);
+    if (w[0] >> 23 == 0x31) break;
+    if (w[0] != 0 && ++step == came + 1) {
+      printf("native: it came past %u of %u commands, and not past %08x %08x %08x %08x at %llx\n", came, steps, w[0], w[1], w[2], w[3],
+             (unsigned long long)va);
+      return;
+    }
+    va += 4 * words_of(w[0]);
+  }
+  printf("native: it came past all %u commands ahead of the batch\n", steps);
+}
 static int by_time(const void *a, const void *b) {
   const u64 x = *(const u64 *)a, y = *(const u64 *)b;
   return x < y ? -1 : x > y;
@@ -213,10 +283,20 @@ static bool replay(const char *path, u32 times, const char *folder) {
   }
   put(&r, &b, true);
   bool good = native_map(&s, map, n);
+  struct native_buffer ours = {0};
+  u64 batch = r.batch;
+  u32 steps = 0;
+  if (walks) {
+    const struct native_piece there[2] = {{&ours, 0, WALK, 8 * NATIVE_PAGES}, {&ours, 8 * NATIVE_PAGES, STEPS, NATIVE_PAGES}};
+    if (!native_buffer_new(&card, &ours, 9 * NATIVE_PAGES, false) || !native_map(&s, there, 2)) fail(name, card.why);
+    steps = walk(&r, &b, (u32 *)(void *)ours.cpu);
+    if (steps == 0) printf("native: %s has no commands ahead of its batch\n", name);
+    else batch = WALK;
+  }
   u64 *took = memory(times, sizeof *took);
   for (u32 i = 0; good && i < times; i++) {
     if (i > 0) put(&r, &b, false);
-    good = native_run(&s, r.compute ? NATIVE_COMPUTE : NATIVE_RENDER, r.batch, MOST, &took[i]) == NATIVE_DONE;
+    good = native_run(&s, r.compute ? NATIVE_COMPUTE : NATIVE_RENDER, batch, MOST, &took[i]) == NATIVE_DONE;
   }
   if (!good) printf("native: %s: NO: %s\n", name, card.why);
   else {
@@ -230,11 +310,13 @@ static bool replay(const char *path, u32 times, const char *folder) {
            (unsigned long long)o.elsewhere, (double)first / 1e6, (double)took[0] / 1e6, (double)took[times / 2] / 1e6);
     if (folder != NULL) write_out(&r, &b, folder, name);
   }
+  if (steps != 0) tell_walk(&r, &b, *(volatile u32 *)(void *)(ours.cpu + 8 * NATIVE_PAGES), steps);
   fflush(stdout);
   free(took);
   free(map);
   native_space_free(&s);
   native_buffer_free(&card, &b);
+  if (walks) native_buffer_free(&card, &ours);
   unload(&r);
   return good;
 }
@@ -319,17 +401,18 @@ int main(int argc, char **argv) {
   long times = 1;
   bool mine = false, tries = false;
   static const struct option options[] = {{"my-card", no_argument, NULL, 'm'}, {NULL, 0, NULL, 0}};
-  for (int o; (o = getopt_long(argc, argv, "d:vsn:o:t", options, NULL)) != -1;) switch (o) {
+  for (int o; (o = getopt_long(argc, argv, "d:vswn:o:t", options, NULL)) != -1;) switch (o) {
     case 'd': path = optarg; break;
     case 'v': cards = true; break;
     case 's': strict = true; break;
+    case 'w': walks = true; break;
     case 'n': times = atol(optarg); break;
     case 'o': folder = optarg; break;
     case 't': tries = true; break;
     case 'm': mine = true; break;
     default: return 2;
     }
-  if (times < 1 || times > 100000 || (optind == argc) != tries) return fprintf(stderr, "native_replay [-d PATH] [-v] [-s] [-n TIMES] [-o FOLDER] FILE..., or -t\n"), 2;
+  if (times < 1 || times > 100000 || (optind == argc) != tries) return fprintf(stderr, "native_replay [-d PATH] [-v] [-s] [-w] [-n TIMES] [-o FOLDER] FILE..., or -t\n"), 2;
   if (!mine && access("/modules/order", F_OK) != 0)
     return fprintf(stderr, "this isn't the VM of tests/linux.sh: with --my-card it's run on the computer's own card, which may hang\n"), 2;
   if (mine && tries) return fprintf(stderr, "batches that hang are for the VM alone\n"), 2;

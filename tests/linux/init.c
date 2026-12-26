@@ -245,7 +245,7 @@ static void native(void) {
   for (struct dirent *e; n < 200 && d != NULL && (e = readdir(d)) != NULL;)
     if (e->d_name[0] != '.') snprintf(names[n++], sizeof names[0], "/recordings/%s", e->d_name);
   if (d != NULL) closedir(d);
-  static const char *const how[][4] = {{"-t"}, {"-t", "-v"}, {"-s"}, {"-v", "-s"}, {"-v", "-n", "5"}};
+  static const char *const how[][4] = {{"-t"}, {"-t", "-v"}, {"-s"}, {"-v", "-s"}, {"-v", "-n", "5"}, {"-v", "-w"}};
   for (size_t i = 0; i < sizeof how / sizeof *how; i++) {
     int k = 0;
     words[k++] = "/native_replay";

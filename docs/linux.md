@@ -104,7 +104,8 @@ Tried with 7.3.3. What it still wants of the parts is in
 `xe` driver and at the guest's own addresses, and compares memory with what this card
 made of it. `tests/linux.sh NAME 90 test=native` runs it in the VM, where the "real" card
 is this one: that shows that memory and batches get there, and that what hangs is given
-up. On a computer's own card it's `native_replay --my-card FILE...`, which may hang it:
+up. On a computer's own card it's `native_replay --my-card FILE...`, which may hang it;
+`-w` says at which of the commands ahead of the batch, then:
 
 ```sh
 clang -O2 -o tmp/native_replay tests/native/native.c tests/native/replay.c
