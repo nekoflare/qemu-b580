@@ -1,8 +1,9 @@
 #!/bin/bash
-# The display by itself, with a monitor on HDMI and with one on DisplayPort (tests/display.c); then the window, which opens nowhere:
-# SDL's dummy driver has no screen. It's never opened on whoever's desktop this runs on.
+# The display by itself, with a monitor on HDMI, a smaller one, and one on DisplayPort (tests/display.c); then the window,
+# which opens nowhere: SDL's dummy driver has no screen. It's never opened on whoever's desktop this runs on.
 set -e
 $T/display
+$T/display 1080
 $T/display dp
 unset DISPLAY WAYLAND_DISPLAY
 export SDL_VIDEO_DRIVER=dummy SDL_RENDER_DRIVER=software

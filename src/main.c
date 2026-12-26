@@ -43,6 +43,7 @@ static _Noreturn void usage(int e) {
           "  --input SOCKET      what's typed and clicked in the window goes to the guest, by QEMU's -qmp unix:SOCKET,server=on,wait=off\n"
           "  --power-button      with --input: closing the window presses the machine's power button, and only closing it again ends the card\n"
           "  --monitor KIND      what's plugged in: hdmi (as it is unless said), dp, none; SIGUSR2 pulls its cable, or puts it in again\n"
+          "  --monitor-size SIZE the most it shows: 2560x1440 (as it is unless said) or 1920x1080, which it does at 60, 85 and 100 Hz\n"
           "  --picture FILE      writes what the monitor shows there in the end, and at SIGUSR1\n"
           "  --fatal KIND        stops the card at the first that's said of a kind: wrong, danger, unknown\n"
           "  --bar2 SIZE         how large BAR 2 is, the window to video memory: 256M to 16G (as it is unless said)\n"
@@ -78,6 +79,7 @@ int main(int n, char **args) {
       {"bar2", required_argument, NULL, 'b'},    {"vram", required_argument, NULL, 'm'},
       {"explain", no_argument, NULL, 'e'},       {"messages", no_argument, NULL, 'M'},
       {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
+      {"monitor-size", required_argument, NULL, 'z'},
       {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
       {"power-button", no_argument, NULL, 'P'},
       {"help", no_argument, NULL, 'h'},          {"watch-ggtt", no_argument, NULL, 'g'},
@@ -106,6 +108,10 @@ int main(int n, char **args) {
       else if (strcmp(optarg, "dp") == 0) c->o.monitor = MONITOR_DP;
       else if (strcmp(optarg, "none") == 0) c->o.monitor = MONITOR_NONE;
       else usage(2);
+      break;
+    case 'z':
+      c->o.monitor_1080 = strcmp(optarg, "1920x1080") == 0;
+      if (!c->o.monitor_1080 && strcmp(optarg, "2560x1440") != 0) usage(2);
       break;
     case 'u':
       if (optarg != NULL && strcmp(optarg, "any") != 0) {

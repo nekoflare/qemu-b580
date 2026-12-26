@@ -264,6 +264,8 @@ struct options {
   bool power_button;
   /** What's plugged in: a monitor on HDMI, one on DisplayPort, or none. */
   enum { MONITOR_HDMI, MONITOR_DP, MONITOR_NONE } monitor;
+  /** The most it shows is 1920x1080, not 2560x1440. */
+  bool monitor_1080;
   /** Where a picture of the monitor is written at the end, and at SIGUSR1; NULL: nowhere. */
   const char *picture;
   /** Which of a shader's threads are looked at closely (registers nobody wrote, waits that lack): the first ones, all, or none. */

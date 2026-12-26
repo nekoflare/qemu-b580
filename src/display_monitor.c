@@ -11,7 +11,7 @@ struct mode {
   u16 width, hfront, hsync, hback, height, vfront, vsync, vback;
   bool hpositive, vpositive;
 };
-/** The first is the one it likes best. CTA-861's 16 and 4, and VESA's formula for the others (CVT, reduced blanking). */
+/** The first is the one it likes best; a smaller monitor lacks those that are larger than it. CTA-861's 16 and 4, and VESA's formula for the others (CVT, reduced blanking). */
 static const struct mode MODES[] = {
     {148500, 1920, 88, 44, 148, 1080, 4, 5, 36, true, true},
     {241500, 2560, 48, 32, 80, 1440, 3, 5, 33, true, false},
@@ -24,7 +24,7 @@ struct monitor {
   u8 edid[256];
   /** Where its cable is, or was, and whether it's in. */
   struct port *port;
-  bool in, dp;
+  bool in, dp, small;
   /** Its registers, if it's a DisplayPort one; what training has come to: bits, 0 for its clock, 1 for all. */
   u8 *dpcd;
   u32 trained;
@@ -60,7 +60,7 @@ static void seal(u8 *block) {
   for (int i = 0; i < 127; i++) sum = (u8)(sum + block[i]);
   block[127] = (u8)-sum;
 }
-static void make_edid(u8 *e, bool dp) {
+static void make_edid(u8 *e, bool dp, bool small) {
   static const u8 head[54] = {
       0, 255, 255, 255, 255, 255, 255, 0,
       // "QMU", 0580, no serial number, made in 2026; EDID 1.3; digital, 60 by 34 cm, gamma 2.2.
@@ -75,8 +75,14 @@ static void make_edid(u8 *e, bool dp) {
   memcpy(e, head, sizeof head);
   // (By DisplayPort it's EDID 1.4, of 8 bits a color.)
   if (dp) e[19] = 4, e[20] = 0xa5;
-  detailed(e + 54, &MODES[0]);
-  detailed(e + 72, &MODES[1]);
+  // (Another model, as systems remember what they did with one.)
+  if (small) e[10]++;
+  const struct mode *has[COUNT(MODES)];
+  u32 n = 0;
+  for (u32 i = 0; i < COUNT(MODES); i++)
+    if (!small || MODES[i].width <= 1920) has[n++] = &MODES[i];
+  detailed(e + 54, has[0]);
+  detailed(e + 72, has[1]);
   text(e + 90, 0xfc, "B580 monitor");
   // 48 to 100 Hz, 30 to 120 kHz, up to 340 MHz.
   static const u8 range[18] = {0, 0, 0, 0xfd, 0, 48, 100, 30, 120, 34, 0, '\n', ' ', ' ', ' ', ' ', ' ', ' '};
@@ -91,7 +97,7 @@ static void make_edid(u8 *e, bool dp) {
     memcpy(x + x[2], hdmi, sizeof hdmi);
     x[2] += sizeof hdmi;
   }
-  for (u32 i = 2; i < COUNT(MODES); i++) detailed(x + x[2] + (i - 2) * 18, &MODES[i]);
+  for (u32 i = 2; i < n; i++) detailed(x + x[2] + (i - 2) * 18, has[i]);
   seal(x);
 }
 
@@ -107,7 +113,7 @@ const char *monitor_refuses(struct card *c, const struct timing *t) {
   // (What its EDID's range says, with some room, as real ones have.)
   const u64 lines = (u64)t->clock * 1000 / t->htotal, frames = lines / t->vtotal;
   if (t->clock > 340000) return "more than 340 MHz";
-  if (t->width > 2560 || t->height > 1600) return "more pixels than it has";
+  if (t->width > (m->small ? 1920 : 2560) || t->height > (m->small ? 1080 : 1600)) return "more pixels than it has";
   if (lines > 125000 || lines < 28000) return "its lines take 30 to 120 kHz";
   if (frames > 102 || frames < 47) return "its frames take 48 to 100 Hz";
   return NULL;
@@ -254,7 +260,8 @@ void monitor_new(struct card *c) {
   struct monitor *m = c->display->monitor = calloc(1, sizeof *m);
   m->dp = c->o.monitor == MONITOR_DP;
   m->dpcd = calloc(1, DPCD);
-  make_edid(m->edid, m->dp);
+  m->small = c->o.monitor_1080;
+  make_edid(m->edid, m->dp, m->small);
   // (TC3 is a socket for HDMI on this card, TC1 one for DisplayPort.)
   m->port = c->o.monitor == MONITOR_NONE ? NULL : &c->display->port[m->dp ? TC1 : TC1 + 2];
   m->in = m->port != NULL;

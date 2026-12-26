@@ -20,6 +20,7 @@ card is another `b580`, with another socket.
 | `--power-button` | with `--input`: closing the window presses the machine's power button, for an operating system that wants to be shut down, as Windows does. Closing it again ends the card, and cuts the power |
 | `--input SOCKET` | what's typed and clicked in the window goes to the machine: see [below](#keyboard-and-mouse) |
 | `--monitor dp` | the monitor is on DisplayPort (TC1) instead of HDMI (TC3), and dark until a driver trains its link; `none`: there's none. `SIGUSR2` pulls the cable, and puts it in again |
+| `--monitor-size 1920x1080` | the most the monitor shows, at 60, 85 or 100 Hz. Unless said it's 2560x1440 (at 60), which Intel's driver for Windows then always sends, whatever the size of the desktop: the card scales that up |
 | `--picture FILE` | the same, as a PNG or PPM in the end, and whenever the process gets `SIGUSR1` |
 | `--fatal wrong` | the card stops at the first mistake: it does nothing more, and every register reads as all ones, as with a card that's gone. The other kinds are `danger` and `unknown` |
 | `--explain` | below a message, the first time, what the hardware does there, and where Linux does it right |

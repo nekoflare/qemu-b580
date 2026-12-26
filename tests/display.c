@@ -281,8 +281,8 @@ static void test_colors(void) {
   w32(0x4a480, 0);
 }
 
-static void test_ddc(void) {
-  u8 e[256];
+/** The monitor's EDID, by GMBUS. */
+static bool read_edid(u8 e[256]) {
   bool ok = true;
   for (u32 b = 0; b < 2 && ok; b++) {
     w32(0xc5100, 11);
@@ -298,7 +298,11 @@ static void test_ddc(void) {
     until(0xc5108, 1 << 9, 0, 50);
     w32(0xc5100, 0);
   }
-  check(ok, "GMBUS gives no EDID");
+  return ok;
+}
+static void test_ddc(void) {
+  u8 e[256];
+  check(read_edid(e), "GMBUS gives no EDID");
   for (u32 b = 0; b < 2; b++) {
     u8 sum = 0;
     for (u32 i = 0; i < 128; i++) sum = (u8)(sum + e[b * 128 + i]);
@@ -649,6 +653,33 @@ static void test_displayport(void) {
   display_reset(c);
 }
 
+/** A monitor of 1920x1080: nothing larger is in its EDID, nor shown, and 100 Hz are there. */
+static void test_small(void) {
+  u8 e[256];
+  check(read_edid(e), "GMBUS gives no EDID");
+  FILE *f = fopen("tmp/display-1080.edid", "wb");
+  if (f != NULL) fwrite(e, 1, sizeof e, f), fclose(f);
+  u32 most = 0, modes = 0;
+  double fastest = 0;
+  // Detailed ones: 54 and 72 in the first block, and in the second from where it says to where there's none.
+  for (u32 at = 54; at + 18 < 256; at = at == 72 ? 128u + e[130] : at + 18) {
+    const u8 *d = e + at;
+    const u32 clock = d[0] | (u32)d[1] << 8, width = d[2] | (u32)(d[4] >> 4) << 8, height = d[5] | (u32)(d[7] >> 4) << 8;
+    if (clock == 0) break;
+    const u32 across = width + (d[3] | (d[4] & 15u) << 8), down = height + (d[6] | (d[7] & 15u) << 8);
+    const double hz = clock * 1e4 / across / down;
+    modes++;
+    if (width > most) most = width;
+    if (width == 1920 && height == 1080 && hz > fastest) fastest = hz;
+  }
+  check(modes == 4 && most == 1920, "it has %u modes, up to %u wide", modes, most);
+  check(fastest > 99.5 && fastest < 100.5, "1920x1080 goes up to %.2f Hz", fastest);
+  const struct timing ours = {.width = 1920, .height = 1080, .clock = 235500, .htotal = 2080, .vtotal = 1133};
+  const struct timing large = {.width = 2560, .height = 1440, .clock = 241500, .htotal = 2720, .vtotal = 1481};
+  check(monitor_refuses(c, &ours) == NULL, "1920x1080 at 100 Hz is dark: %s", monitor_refuses(c, &ours));
+  check(monitor_refuses(c, &large) != NULL, "2560x1440 is shown on a monitor of 1920x1080");
+}
+
 static int finish(void) {
   if (checks_failed == 0) return 0;
   fflush(stderr);
@@ -661,12 +692,18 @@ static int finish(void) {
 
 int main(int n, char **args) {
   const bool dp = n > 1 && strcmp(args[1], "dp") == 0;
+  const bool small = n > 1 && strcmp(args[1], "1080") == 0;
   card.o.monitor = dp ? MONITOR_DP : MONITOR_HDMI;
+  card.o.monitor_1080 = small;
   said_to = freopen("tmp/display-said.txt", "w+", stderr);
   card_new(c);
   config_write(c, 4, &(u16){6}, 2);
   if (dp) {
     test_displayport();
+    return finish();
+  }
+  if (small) {
+    test_small();
     return finish();
   }
   check(strcmp(display_status(c), "1920x1080 at 60 Hz on TC3") == 0, "it begins with %s", display_status(c));
