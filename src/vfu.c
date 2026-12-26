@@ -8,6 +8,7 @@
 // away, and the card goes on listening. Nothing waits for it: a message may
 // stop in the middle, and an answer may not be taken.
 #define _GNU_SOURCE
+#include "engines.h"
 #include "host.h"
 #include "b580.h"
 #include <errno.h>
@@ -705,6 +706,7 @@ static bool look_around(struct card *c, i64 ns) {
   if (until < began && v->at == v->end) return false;
   for (u64 now = began;; now = now_ns(c)) {
     if (several(c)) return came_at(c, now), true;
+    if (host_said(c) && engines_host_woke(c)) return true;
     if (now >= until) break;
     breathe();
   }
@@ -725,13 +727,16 @@ void vfu_serve(struct card *c, i64 ns) {
     v->asked = now;
     ns = 0;
   }
-  struct pollfd p[2] = {{v->listening, POLLIN, 0}, {v->client, v->left > 0 ? POLLOUT : POLLIN, 0}};
+  // (One that's -1 is none.)
+  struct pollfd p[3] = {{v->listening, POLLIN, 0}, {v->client, v->left > 0 ? POLLOUT : POLLIN, 0}, {host_wakes(c), POLLIN, 0}};
   const struct timespec most = {ns / 1000000000, ns % 1000000000};
   // (Signals are only let in here: main.c.)
   sigset_t none;
   sigemptyset(&none);
-  if (ppoll(p, v->client >= 0 ? 2 : 1, ns < 0 ? NULL : &most, &none) <= 0) return;
+  if (ppoll(p, 3, ns < 0 ? NULL : &most, &none) <= 0) return;
   const u64 woken = now_ns(c);
+  u64 times;
+  if (p[2].revents != 0 && read(p[2].fd, &times, sizeof times) == sizeof times) engines_host_woke(c);
   if (v->client >= 0 && p[1].revents != 0 && several(c)) came_at(c, woken);
   if (p[0].revents == 0 || (v->client >= 0 && p[1].revents != 0)) return;
   const int came = accept4(v->listening, NULL, NULL, SOCK_CLOEXEC);

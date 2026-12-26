@@ -21,6 +21,8 @@ typedef int64_t i64;
 
 struct native {
   int fd;
+  /** An eventfd: there's something to read once a batch is over, any queue's, however it ended. */
+  int wakes;
   /** Its PCI ID and revision, and its graphics' version: 20.01 is a B580, 20.04 what's in Lunar Lake. */
   u32 device, revision, major, minor;
   /** Of its video memory; 0: it has none of its own. */
@@ -112,7 +114,11 @@ void native_queue_free(struct native_queue *q);
 bool native_clock(struct native *n, u64 *ticks, u64 *ns);
 /** Has it carry a batch out, and doesn't wait; false: it doesn't. One at a time. */
 bool native_give(struct native_queue *q, u64 batch);
-/** Whether that's over: costs next to nothing if it isn't. */
+/** Whether that's over: a call of the kernel's, if it isn't. */
 enum native_end native_look(struct native_queue *q);
+/** Whether the card has said so, which costs next to nothing to ask. It doesn't say so of one that hangs. */
+bool native_said(const struct native_queue *q);
+/** Sleeps until it's over, or for so many ns at the most. */
+void native_wait(struct native_queue *q, i64 most);
 /** Both, and waits until its end or for so many ns at the most. ns: how long it took, with all it takes to ask for it. */
 enum native_end native_run(struct native_queue *q, u64 batch, i64 most, u64 *ns);

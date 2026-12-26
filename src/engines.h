@@ -121,6 +121,8 @@ static inline bool privileged(const struct engine_state *e) { return e->depth ==
 
 /** The main loop comes round at once. */
 void engines_wake(struct card *c);
+/** Something the host's card had is over, perhaps: engines that wait for it look at their next turn. Whether there are any. */
+bool engines_host_woke(struct card *c);
 /** Wrong, in the words of the engine and the command it's at, and what came before that. */
 void engine_say(struct card *c, struct engine_state *e, enum kind kind, const char *fmt, ...)
     __attribute__((format(printf, 4, 5)));

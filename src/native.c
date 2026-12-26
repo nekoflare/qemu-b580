@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <time.h>
@@ -87,7 +88,7 @@ static bool look(struct native *n, const char *path) {
   return true;
 }
 bool native_open(struct native *n, const char *path) {
-  *n = (struct native){.fd = open(path, O_RDWR | O_CLOEXEC)};
+  *n = (struct native){.fd = open(path, O_RDWR | O_CLOEXEC), .wakes = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
   if (n->fd < 0) return no(n, "%s doesn't open", path);
   if (look(n, path)) return true;
   native_close(n);
@@ -95,7 +96,8 @@ bool native_open(struct native *n, const char *path) {
 }
 void native_close(struct native *n) {
   if (n->fd >= 0) close(n->fd);
-  n->fd = -1;
+  if (n->wakes >= 0) close(n->wakes);
+  n->fd = n->wakes = -1;
 }
 
 bool native_clock(struct native *n, u64 *ticks, u64 *ns) {
@@ -256,13 +258,21 @@ bool native_give(struct native_queue *q, u64 batch) {
   if (ask(s->n, DRM_IOCTL_XE_EXEC, &x) != 0) return no(s->n, "the batch isn't taken");
   q->number++;
   q->busy = true;
+  // (If that isn't to be had, it's only heard of later: who waits looks by itself now and then.)
+  ask(s->n, DRM_IOCTL_SYNCOBJ_EVENTFD, &(struct drm_syncobj_eventfd){.handle = q->done, .fd = s->n->wakes});
   return true;
+}
+bool native_said(const struct native_queue *q) {
+  const u64 *const fence = (const u64 *)(const void *)q->s->fences.cpu + q->slot;
+  return q->busy && __atomic_load_n(fence, __ATOMIC_ACQUIRE) == q->number;
+}
+void native_wait(struct native_queue *q, i64 most) {
+  if (q->busy && !native_said(q)) over(q->s->n, q->done, now() + most);
 }
 enum native_end native_look(struct native_queue *q) {
   if (!q->busy) return NATIVE_DONE;
   struct native *const n = q->s->n;
-  const u64 *const fence = (const u64 *)(const void *)q->s->fences.cpu + q->slot;
-  if (__atomic_load_n(fence, __ATOMIC_ACQUIRE) != q->number && !over(n, q->done, 0)) return NATIVE_BUSY;
+  if (!native_said(q) && !over(n, q->done, 0)) return NATIVE_BUSY;
   // (What's given up is over, too, and the card may write its fence after the reset all the same: only its queue tells.)
   if (banned(q)) {
     q->busy = false;
@@ -276,9 +286,8 @@ enum native_end native_look(struct native_queue *q) {
 enum native_end native_run(struct native_queue *q, u64 batch, i64 most, u64 *ns) {
   const i64 began = now();
   if (!native_give(q, batch)) return NATIVE_REFUSED;
-  const u64 *const fence = (const u64 *)(const void *)q->s->fences.cpu + q->slot;
-  for (i64 at = began; __atomic_load_n(fence, __ATOMIC_ACQUIRE) != q->number && at - began < LOOKS && at - began < most; at = now()) rest();
-  if (__atomic_load_n(fence, __ATOMIC_ACQUIRE) != q->number) over(q->s->n, q->done, began + most);
+  for (i64 at = began; !native_said(q) && at - began < LOOKS && at - began < most; at = now()) rest();
+  native_wait(q, began + most - now());
   const enum native_end r = native_look(q);
   if (ns != NULL) *ns = (u64)(now() - began);
   if (r != NATIVE_BUSY) return r;

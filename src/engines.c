@@ -25,8 +25,8 @@
 enum { TURN = 800 * US, A_FEW = 16 };
 /** How long one that waits sleeps: at first, and at the most. */
 enum { FIRST_LOOK = 4 * US, LAST_LOOK = 200 * US };
-/** For what's with the host's card, whose batches often take less than that: to look costs next to nothing. */
-enum { HOST_LOOK = 16 * US };
+/** For the host's card, which wakes this program when it's done: only so that nothing's lost if it didn't. */
+enum { HOST_LOOK = 2 * MS };
 
 // ----------------------------------------------------------- what's said
 
@@ -462,7 +462,7 @@ static bool turn(struct card *c, struct engine_state *e, u64 until) {
       if (e->pause_ns == 0) e->waits_since = now_ns(c);
       e->pause_ns = e->pause == TURNS_ROUND ? (u64)LAST_LOOK : e->pause_ns == 0 ? (u64)FIRST_LOOK : e->pause_ns * 2;
       if (e->pause_ns > LAST_LOOK) e->pause_ns = LAST_LOOK;
-      if (host_busy(c, e) && e->pause_ns > HOST_LOOK) e->pause_ns = HOST_LOOK;
+      if (host_waits(c, e)) e->pause_ns = HOST_LOOK;
       e->until = now_ns(c) + e->pause_ns;
       if (e->leaves && e->arbitrates && e->point) continue;
       engine_show(c, e);
@@ -492,6 +492,14 @@ static void wake_in(struct card *c, u64 ns) {
 void engines_wake(struct card *c) { wake_in(c, 0); }
 
 static bool runs(struct engine_state *e) { return e->descriptor != 0 && !e->stuck && !e->halted; }
+bool engines_host_woke(struct card *c) {
+  bool any = false;
+  for (enum engine id = 0; id < ENGINES; id++) {
+    struct engine_state *e = state_of(c, id);
+    if (runs(e) && host_waits(c, e)) e->until = 0, any = true;
+  }
+  return any;
+}
 static bool work(struct card *c) {
   if (c->stopped) return false;
   u32 n = 0;

@@ -46,6 +46,8 @@ enum { MOST_TABLES = 1 << 17, MOST_EXTENTS = 1 << 22 };
 struct mirror {
   /** NOBODYS: it goes with its last context. */
   u64 root;
+  /** When the tables were as `is` has them. */
+  u64 seen;
   struct native_space s;
   u64 place;
   struct extents is;
@@ -79,6 +81,17 @@ struct fetching {
   u32 *w, *rows;
   u64 next, to;
 };
+/**
+ * The page tables an engine's next batch goes by, brought all at once: those the last walk through its space read, in that order. Only that engine
+ * waits for them.
+ */
+struct asked {
+  struct fetching f;
+  u64 root, *list;
+  u32 n, room;
+  /** It waits for them, or they're here and it hasn't come for them yet. */
+  bool waits;
+};
 struct host {
   struct native n;
   struct native_buffer vram;
@@ -88,7 +101,8 @@ struct host {
   struct hosted *at[ENGINES];
   struct hosted *ending;
   struct extents next;
-  struct fetching fetch, tables;
+  struct fetching fetch;
+  struct asked asked[ENGINES];
   struct native_piece *pieces;
   u32 pieces_room;
   u32 marks;
@@ -97,9 +111,9 @@ struct host {
   /** Draws, dispatches and copies out of rings, which the CPU did. */
   u64 by_cpu;
   u64 ahead;
-  /** The tables that were brought, whose they are, and how far a walk has come in them. */
-  const u64 *ahead_of;
-  u32 ahead_n, ahead_at;
+  /** What was brought for the walk there is now, if anything was, and how far it has come in that. */
+  const struct asked *by;
+  u32 by_at;
   u64 alone, same;
   u64 clock, batches, here, hung, mapped, looked, ns_looking, ns_waiting, since[ENGINES];
 };
@@ -184,8 +198,10 @@ static bool bring_all(struct card *c, struct fetching *f) {
 static bool brought(struct card *c, struct fetching *f, bool wait) {
   if (!f->q.busy) return true;
   enum native_end r;
-  do r = native_look(&f->q);
-  while (r == NATIVE_BUSY && wait);
+  do {
+    if (wait) native_wait(&f->q, 100 * MS);
+    r = native_look(&f->q);
+  } while (r == NATIVE_BUSY && wait);
   if (r == NATIVE_BUSY) return false;
   if (r != NATIVE_DONE) {
     say(c, UNKNOWN, "the host's card doesn't bring what's in its memory any more: %s", c->host->n.why);
@@ -250,17 +266,29 @@ static void leaf(struct card *c, struct extents *x, u64 va, u64 e, int level) {
   add(x, n);
 }
 /**
- * What the last walk through a space read, the card brings here all at once, and this one finds it where it comes by it, in the same order but
- * for what's new. What isn't among that is read from its memory.
+ * Whether the tables for the engine's next batch are here; the first time, they're asked for. A walk finds them there where it comes by them, in
+ * the same order but for what's new. What isn't among them it reads from the card's memory; and all, if there are few.
  */
-static void tables_ahead(struct card *c, const struct extents *was) {
-  struct host *const h = c->host;
-  h->ahead_n = h->ahead_at = 0;
-  if (was->read_n < FEW_TABLES || !bring_new(c, &h->tables, was->read_n)) return;
-  for (u32 i = 0; i < was->read_n; i++) bring(&h->tables, was->read[i]);
-  if (!bring_all(c, &h->tables) || !brought(c, &h->tables, true) || h->tables.never) return;
-  h->ahead_of = was->read;
-  h->ahead_n = was->read_n;
+static bool tables_here(struct card *c, enum engine id, const struct mirror *m) {
+  struct asked *const a = &c->host->asked[id];
+  // (It may still be at what a context wanted that's gone.)
+  if (!brought(c, &a->f, false)) return false;
+  if (a->waits && a->root == m->root && !a->f.never) return true;
+  a->waits = false;
+  a->n = 0;
+  const u32 n = m->is.read_n;
+  if (n < FEW_TABLES || !bring_new(c, &a->f, n)) return true;
+  if (n > a->room) {
+    a->room = n + n / 2;
+    a->list = realloc(a->list, a->room * sizeof *a->list);
+    if (a->list == NULL) bug("no memory");
+  }
+  memcpy(a->list, m->is.read, n * sizeof *a->list);
+  for (u32 i = 0; i < n; i++) bring(&a->f, a->list[i]);
+  if (!bring_all(c, &a->f)) return true;
+  a->n = n;
+  a->root = m->root;
+  return !(a->waits = true);
 }
 static void table_out(struct card *c, struct extents *x, u64 *to, u64 table) {
   struct host *const h = c->host;
@@ -272,10 +300,10 @@ static void table_out(struct card *c, struct extents *x, u64 *to, u64 table) {
     if (x->read == NULL || x->had == NULL) bug("no memory");
   }
   x->read[x->read_n++] = table;
-  for (u32 i = h->ahead_at; i < h->ahead_n && i < h->ahead_at + 64; i++)
-    if (h->ahead_of[i] == table) {
-      memcpy(to, h->tables.pages.cpu + (u64)i * PAGE, PAGE);
-      h->ahead_at = i + 1;
+  for (u32 i = h->by_at; h->by != NULL && i < h->by->n && i < h->by_at + 64; i++)
+    if (h->by->list[i] == table) {
+      memcpy(to, h->by->f.pages.cpu + (u64)i * PAGE, PAGE);
+      h->by_at = i + 1;
       goto here;
     }
   h->alone++;
@@ -371,17 +399,28 @@ static bool possible(struct card *c, const struct mirror *m, const struct extent
   return true;
 }
 /** What the guest's tables say is so there, from the next batch on. */
-static bool follow(struct card *c, struct mirror *m) {
+static bool follow(struct card *c, struct mirror *m, struct asked *a) {
   struct host *const h = c->host;
-  const u64 began = now_ns(c);
-  h->next.n = 0;
-  tables_ahead(c, &m->is);
-  if (h->ahead_n != 0 && h->ahead_n == m->is.read_n && !m->again && memcmp(m->is.had, h->tables.pages.cpu, (u64)h->ahead_n * PAGE) == 0) {
+  const u64 began = now_ns(c), n_here = a->n;
+  a->waits = false;
+  a->n = 0;
+  // (Another engine may have gone by later ones since they were asked for: back to these is no way to go.)
+  const bool late = n_here != 0 && a->f.began < m->seen;
+  if (n_here != 0 && !m->again &&
+      (late || (n_here == m->is.read_n && memcmp(a->list, m->is.read, n_here * sizeof *a->list) == 0 && memcmp(m->is.had, a->f.pages.cpu, n_here * PAGE) == 0))) {
+    if (!late) m->seen = a->f.began;
     h->ns_looking += now_ns(c) - began;
     h->same++;
     return true;
   }
+  if (!late) a->n = (u32)n_here;
+  m->seen = a->n != 0 ? a->f.began : began;
+  h->next.n = 0;
+  h->by = a;
+  h->by_at = 0;
   bool good = tables(c, &h->next, m->root, 0, 4);
+  h->by = NULL;
+  a->n = 0;
   if (!good) say(c, WRONG, "the page tables at %llx have no end", (unsigned long long)m->root);
   good = good && possible(c, m, &h->next);
   if (good) {
@@ -478,7 +517,7 @@ static struct mirror *space_of(struct card *c, u64 root) {
   struct mirror *m = calloc(1, sizeof *m);
   if (m == NULL) bug("no memory");
   *m = (struct mirror){.root = root, .used = ++h->clock};
-  h->next.n = h->ahead_n = 0;
+  h->next.n = 0;
   tables(c, &h->next, root, 0, 4);
   for (u32 i = 0; i < COUNT(PLACES); i++) {
     m->place = PLACES[i];
@@ -552,7 +591,7 @@ static bool has_work(struct card *c, struct engine_state *e, u64 at) {
 bool host_takes(struct card *c, struct engine_state *e, u64 batch) {
   struct host *const h = c->host;
   if (h == NULL || is_media(e)) return false;
-  if (h->at[e->id] != NULL) return true;
+  if (h->at[e->id] != NULL || h->asked[e->id].waits) return true;
   const struct hosted *const x = find(h, e);
   if (x != NULL && x->lrca == e->lrca && x->class == e->info->guc_class && x->m->root == e->space.root) return true;
   // (A driver makes contexts of a copy of another one's image. What that one was told by batches that went to the host's card isn't in it.)
@@ -630,7 +669,8 @@ enum result host_batch(struct card *c, struct engine_state *e, u64 batch) {
   struct hosted *x = h->at[e->id];
   if (x == NULL) {
     struct mirror *const m = space_of(c, e->space.root);
-    if (m == NULL || !follow(c, m)) return engine_bad(c, e, "starts a batch the host's card can't have");
+    if (m != NULL && !tables_here(c, e->id, m)) return engine_wait(c, e);
+    if (m == NULL || !follow(c, m, &h->asked[e->id])) return engine_bad(c, e, "starts a batch the host's card can't have");
     x = find(h, e);
     u64 from = batch;
     if (x == NULL) {
@@ -662,9 +702,20 @@ enum result host_batch(struct card *c, struct engine_state *e, u64 batch) {
   return engine_bad(c, e, "starts a batch in which the host's card hung, or came to an address where nothing is");
 }
 bool host_busy(struct card *c, const struct engine_state *e) { return c->host != NULL && c->host->at[e->id] != NULL; }
+bool host_waits(struct card *c, const struct engine_state *e) { return host_busy(c, e) || (c->host != NULL && c->host->asked[e->id].waits); }
+int host_wakes(struct card *c) { return c->host != NULL ? c->host->n.wakes : -1; }
+bool host_said(struct card *c) {
+  const struct host *const h = c->host;
+  if (h == NULL) return false;
+  for (enum engine id = 0; id < ENGINES; id++)
+    if ((h->at[id] != NULL && native_said(&h->at[id]->q)) || (h->asked[id].waits && native_said(&h->asked[id].f.q))) return true;
+  return false;
+}
 void host_stop(struct card *c, struct engine_state *e) {
   struct host *const h = c->host;
-  if (h != NULL && h->at[e->id] != NULL) context_gone(h, h->at[e->id]);
+  if (h == NULL) return;
+  h->asked[e->id].waits = false;
+  if (h->at[e->id] != NULL) context_gone(h, h->at[e->id]);
 }
 void host_reset(struct card *c) {
   struct host *const h = c->host;
@@ -712,8 +763,11 @@ void host_summary(struct card *c) {
           (unsigned long long)h->batches, h->batches > 0 ? (double)h->ns_waiting / (double)h->batches / 1e6 : 0, (unsigned long long)h->hung,
           (unsigned long long)h->here);
   if (h->by_cpu > 0) fprintf(stderr, "%llu draws, dispatches and copies weren't in batches of programs', and were done by the CPU\n", (unsigned long long)h->by_cpu);
-  fprintf(stderr, "going through page tables took %.3f ms each time, %.0f pages of them, %.0f read by the CPU, and %llu times they were as before; %llu mappings in all\n",
-          h->batches > 0 ? (double)h->ns_looking / (double)h->batches / 1e6 : 0, h->batches > 0 ? (double)h->looked / (double)h->batches : 0,
+  u64 times = 0, ns = 0;
+  for (enum engine id = 0; id < ENGINES; id++) times += h->asked[id].f.times, ns += h->asked[id].f.ns;
+  fprintf(stderr, "going through page tables took %.3f ms each time, after %.3f in which the card brought them, %.0f pages of them, %.0f read by the CPU, "
+                  "and %llu times they were as before; %llu mappings in all\n",
+          h->batches > 0 ? (double)h->ns_looking / (double)h->batches / 1e6 : 0, times > 0 ? (double)ns / (double)times / 1e6 : 0, h->batches > 0 ? (double)h->looked / (double)h->batches : 0,
           h->batches > 0 ? (double)h->alone / (double)h->batches : 0, (unsigned long long)h->same,
           (unsigned long long)h->mapped);
   const struct fetching *const f = &h->fetch;

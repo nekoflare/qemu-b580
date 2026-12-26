@@ -34,6 +34,12 @@ void host_not(struct card *c);
 enum result host_batch(struct card *c, struct engine_state *e, u64 batch);
 /** It has a batch of the engine's. */
 bool host_busy(struct card *c, const struct engine_state *e);
+/** The engine waits for it: for that, or for page tables before it. */
+bool host_waits(struct card *c, const struct engine_state *e);
+/** An eventfd that's readable once something it had is over, for who sleeps meanwhile: engines_host_woke() then. -1: there's no card of the host's. */
+int host_wakes(struct card *c);
+/** Whether something is that an engine waits for, for who's awake: it costs next to nothing to ask. */
+bool host_said(struct card *c);
 /**
  * The context that's on it is stopped, in the middle of a batch. That takes the host's card a while, in which it may still write to the guest's
  * memory: until host_ended() nobody hears that anything was reset, and the engine does nothing else.
