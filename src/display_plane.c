@@ -83,10 +83,14 @@ static bool check_table(struct card *c, const struct layer *l, int layer, const 
   const u32 across = ((l->live[OFFSET] & 0xffff) + (l->live[SIZE] & 0xffff) + 1) * format_bytes(l->live[CTL]), stride = layer_stride(l, layer) / tile;
   const u32 n = (u32)(layer_bytes(l, layer) / PAGE), columns = (across + tile - 1) / tile;
   if (stride == 0) return true;
+  // (It's read a page at a time: video memory that's a real card's (--native) is slow to read, whether a line of it is for one entry or for eight.)
+  u64 list[PAGE / 8];
+  const u32 most = PAGE / 8;
   for (u32 i = 0; i < n; i++) {
-    u64 e = 0;
+    if (i % most == 0 && !ggtt_look(c, table + i * 8, list, (n - i < most ? n - i : most) * 8)) memset(list, 0, sizeof list);
+    const u64 e = list[i % most];
     if (i % stride >= columns) continue;
-    if (ggtt_look(c, table + i * 8, &e, 8) && (e & 3) == 3 && (e & 0xffffffffff000ull) < VRAM) continue;
+    if ((e & 3) == 3 && (e & 0xffffffffff000ull) < VRAM) continue;
     say(c, WRONG, "%s is in tiles, so its address (%08x) is a table's of its %u pages, and entry %u of that (%016llx) %s", name, table, n, i,
         (unsigned long long)e, !(e & 1) ? "isn't there (bit 0)" : !(e & 2) ? "is the machine's memory (bit 1 isn't set): this card shows video memory only" : "is past video memory's end");
     return false;

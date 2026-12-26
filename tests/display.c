@@ -197,6 +197,37 @@ static void test_formats(void) {
   v = shows(8u << 23 | 5 << 10, stride, 0x2000, 3 * 32 + 31, 32 + 31);
   check(v == 0x13579b, "Tile4's last pixel is %06x", v);
   check(!said("WRONG"), "a format is called wrong");
+
+  // What's wrong with a table is said of the entry it is: in the list's first page and later ones, up to its last entry; not of what's past the width.
+  u64 *const table = (u64 *)(void *)mine(TABLE);
+  static const struct { u32 entry; u64 is; const char *told; } wrong[] = {
+      {20 * 64 + 60, 0, NULL},
+      {33 * 64 + 63, 0, NULL},
+      {5, 0, "entry 5 of that (0000000000000000) isn't there"},
+      {511 - 4, 0, "entry 507 of that (0000000000000000) isn't there"},
+      {512, 0x4000001, "entry 512 of that (0000000004000001) is the machine's memory"},
+      {33 * 64 + 59, 0xffffffffff003, "entry 2171 of that (000ffffffffff003) is past video memory's end"},
+  };
+  for (u32 i = 0; i < sizeof wrong / sizeof *wrong; i++) {
+    const u64 was = table[wrong[i].entry];
+    table[wrong[i].entry] = wrong[i].is;
+    w32(SURF1, OURS + TABLE);
+    pass(20);
+    check(said(wrong[i].told != NULL ? wrong[i].told : "WRONG") == (wrong[i].told != NULL), "a table whose entry %u is %llx %s", wrong[i].entry,
+          (unsigned long long)wrong[i].is, wrong[i].told != NULL ? "isn't told" : "is called wrong, though that's past the picture's width");
+    table[wrong[i].entry] = was;
+  }
+  // A page of the list that the GGTT doesn't have is a page of entries that aren't there.
+  const u32 page = (OURS + TABLE) / PAGE + 2;
+  const u64 was = ggtt_peek(c, page);
+  ggtt_set(c, page, 0);
+  w32(SURF1, OURS + TABLE);
+  pass(20);
+  check(said("entry 1024 of that (0000000000000000) isn't there"), "a table without its third page isn't told");
+  ggtt_set(c, page, was);
+  w32(SURF1, OURS + TABLE);
+  pass(20);
+  check(!said("WRONG"), "a table that's right again is called wrong");
 }
 
 static void test_scaler(void) {
