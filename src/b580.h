@@ -331,6 +331,8 @@ struct card {
   struct tables *tables;
   struct timers *timers;
   struct said *said;
+  /** Entries of the PAT of which it's been said that they aren't coherent, a bit each: gt_tables.c. */
+  u32 incoherent;
   struct gt *gt;
   struct irq *irq;
   struct csc *csc;

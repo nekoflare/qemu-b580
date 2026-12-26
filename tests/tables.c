@@ -123,6 +123,9 @@ static void spaces(void) {
   put(L0 + 24, 0x300000 | 3);
   space_read(c, &s, va + 0x3000, &v, 4, "rcs0", NULL);
   check(said("isn't coherent"), "nothing's said of the machine's memory that isn't coherent");
+  put(L0 + 160, 0x301000 | 3);
+  space_read(c, &s, va + 0x14000, &v, 4, "rcs0", NULL);
+  check(!said("isn't coherent"), "it's said again of another page, by the same entry of the PAT");
   put(L0 + 32, VRAM_CCS | 0x803);
   space_read(c, &s, va + 0x4000, &v, 4, "rcs0", NULL);
   check(said("compression's state"), "nothing's said of compression's state");

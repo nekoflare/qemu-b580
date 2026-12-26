@@ -101,6 +101,7 @@ void say_summary(struct card *c, bool always) {
 }
 void say_forget(struct card *c) {
   c->draws = c->threads = c->instructions = 0;
+  c->incoherent = 0;
   struct said *s = c->said;
   if (s == NULL) return;
   for (int i = 0; i < s->n; i++) free(s->all[i].words);

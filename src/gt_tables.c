@@ -315,11 +315,17 @@ static const char *odd_leaf(struct card *c, const struct way *w) {
     if (to + size > VRAM) return "it's past the end of video memory";
     if (to + size > VRAM_CCS && to < VRAM_DSM)
       return "compression's state and the GGTT's own table are there, which nobody but the card may write";
-  } else if ((w->pat_value & 3) == 0)
-    return "it's the machine's memory by a PAT entry that isn't coherent (bits 1:0 are 0): the CPU's caches and this one won't agree";
+  }
   if (w->level == 0 && (e & 0x100) && ((e & 0xffff000) ^ w->page) & 0xf000)
     return "it says that it's one of 16 that make 64 KiB (bit 8), and it isn't at its place there";
   return NULL;
+}
+/**
+ * The machine's memory, by an entry of the PAT for which this wasn't told yet: once for each, as a driver that does it (Intel's for Windows, which
+ * may know what its CPU has in its caches) does it with thousands of pages.
+ */
+static bool incoherent(struct card *c, const struct way *w) {
+  return !(w->entry & 0xa00) && (w->pat_value & 3) == 0 && !(__atomic_load_n(&c->incoherent, __ATOMIC_RELAXED) >> w->pat % 32 & 1);
 }
 static u8 pat_index(u64 e, int level) {
   return (u8)(FIELD(e, 4, 3) + (level == 0 ? FIELD(e, 7, 7) : FIELD(e, 12, 12)) * 4 + FIELD(e, 62, 62) * 8 + FIELD(e, 61, 61) * 16);
@@ -398,8 +404,9 @@ void space_look(struct card *c, const struct space *s, u64 va, struct region_loo
 u8 *entry_look(struct card *c, u64 entry, u64 va, bool large, bool *writable, bool *plain) {
   // (A null page is the CPU's, too: what's written there is lost.)
   if (!(entry & 1) || (entry & 0x200)) return NULL;
-  const struct way w = {.page = va & ~(u64)(PAGE - 1), .level = large, .entry = entry, .pat_value = pat_entry(c, pat_index(entry, large))};
-  if (odd_leaf(c, &w) != NULL) return NULL;
+  const u8 pat = pat_index(entry, large);
+  const struct way w = {.page = va & ~(u64)(PAGE - 1), .level = large, .entry = entry, .pat = pat, .pat_value = pat_entry(c, pat)};
+  if (odd_leaf(c, &w) != NULL || incoherent(c, &w)) return NULL;
   const u64 to = (entry & 0xffffffffff000ull) + (large ? va % (2 * MIB) & ~(u64)(PAGE - 1) : 0);
   *writable = true;
   *plain = false;
@@ -436,6 +443,11 @@ static struct way *way(struct card *c, const struct space *s, u64 va, who_t who)
   const char *odd = odd_leaf(c, w);
   if (odd != NULL)
     say(c, WRONG, "%s: the entry of %llx (level %d, %016llx): %s", who, (unsigned long long)page, w->level, (unsigned long long)w->entry, odd);
+  if (incoherent(c, w) && !(__atomic_fetch_or(&c->incoherent, BIT(w->pat % 32), __ATOMIC_RELAXED) >> w->pat % 32 & 1))
+    say(c, WRONG,
+        "%s: the entry of %llx (level %d, %016llx): it's the machine's memory by entry %u of the PAT, which isn't coherent (bits 1:0 are 0): the CPU's "
+        "caches and this one won't agree (this is said once for each entry of the PAT)", who, (unsigned long long)page, w->level,
+        (unsigned long long)w->entry, w->pat);
   return w;
 }
 
