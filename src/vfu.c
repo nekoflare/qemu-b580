@@ -687,6 +687,19 @@ static void came_at(struct card *c, u64 then) {
   v->patience = quick && v->quick >= 1u << v->vain ? SOON : 0;
   v->answered = now_ns(c);
 }
+/** Sleeps until somebody wants something, or for so many ns at the most (< 0: however long). */
+static bool sleeps(struct card *c, i64 ns, struct pollfd p[3]) {
+  const struct vfu *v = c->vfu;
+  // (One that's -1 is none.)
+  p[0] = (struct pollfd){v->listening, POLLIN, 0};
+  p[1] = (struct pollfd){v->client, v->left > 0 ? POLLOUT : POLLIN, 0};
+  p[2] = (struct pollfd){host_wakes(c), POLLIN, 0};
+  const struct timespec most = {ns / 1000000000, ns % 1000000000};
+  // (Signals are only let in here: main.c.)
+  sigset_t none;
+  sigemptyset(&none);
+  return ppoll(p, 3, ns < 0 ? NULL : &most, &none) > 0;
+}
 static void breathe(void) {
 #ifdef __x86_64__
   for (int i = 0; i < 16; i++) __builtin_ia32_pause();
@@ -697,13 +710,18 @@ static void breathe(void) {
  * driver that has read a register reads another one soon: if the last message came right after the answer before, it's looked for as
  * long again, and if none comes, not until that's so again. And what the card does next is often due in some microseconds, which no
  * sleep is as short as. Gives whether there's something to be done.
+ *
+ * Right after an answer nobody comes: QEMU's thread has to be woken by it, and the guest to go on, which takes 12 us at least, and 18 mostly.
+ * The first of that is slept through.
  */
 static bool look_around(struct card *c, i64 ns) {
-  enum { SHORT = 20 * US };
+  enum { SHORT = 20 * US, NAP = 5 * US };
   struct vfu *v = c->vfu;
   const u64 began = now_ns(c), due = ns < 0 ? ~0ull : began + (u64)ns;
   const u64 until = ns >= 0 && ns <= SHORT ? due : v->answered + v->patience < due ? v->answered + v->patience : due;
   if (until < began && v->at == v->end) return false;
+  struct pollfd p[3];
+  if (v->patience > 0 && v->at == v->end && began - v->answered < NAP && due - began > SHORT) sleeps(c, NAP, p);
   for (u64 now = began;; now = now_ns(c)) {
     if (several(c)) return came_at(c, now), true;
     if (host_said(c) && engines_host_woke(c)) return true;
@@ -727,13 +745,8 @@ void vfu_serve(struct card *c, i64 ns) {
     v->asked = now;
     ns = 0;
   }
-  // (One that's -1 is none.)
-  struct pollfd p[3] = {{v->listening, POLLIN, 0}, {v->client, v->left > 0 ? POLLOUT : POLLIN, 0}, {host_wakes(c), POLLIN, 0}};
-  const struct timespec most = {ns / 1000000000, ns % 1000000000};
-  // (Signals are only let in here: main.c.)
-  sigset_t none;
-  sigemptyset(&none);
-  if (ppoll(p, 3, ns < 0 ? NULL : &most, &none) <= 0) return;
+  struct pollfd p[3];
+  if (!sleeps(c, ns, p)) return;
   const u64 woken = now_ns(c);
   u64 times;
   if (p[2].revents != 0 && read(p[2].fd, &times, sizeof times) == sizeof times) engines_host_woke(c);
