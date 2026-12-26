@@ -214,6 +214,14 @@ static int state_again(const char *name) {
   at32(at)[n] = 0x05000000;
   if (!draw(space, STATE, false)) return 1;
   const u32 m = state_words(second, COUNT(second));
+  // (A real card waits for ever with constants for which there's no room yet: 3DSTATE_PUSH_CONSTANT_ALLOC_VS and its like come first.)
+  bool constants = false;
+  for (u32 i = 0; on == RCS0 && i < n;) {
+    const u32 op = first[i] >> 16;
+    i += op == 0 || op == 0x680b || op == 0x6904 ? 1 : (first[i] & (op == 0x7917 ? 0x1ff : 0xff)) + 2;
+    constants |= op == 0x786d || (op >= 0x7815 && op <= 0x781a && op != 0x7818);
+    if (constants && op >= 0x7912 && op <= 0x7916) return printf("%s: constants are told before there's room for them\n", name), 1;
+  }
   if (n > 20 && n == m && memcmp(first, second, n * 4) == 0) return 0;
   for (u32 i = 0; i < n || i < m; i++)
     if (i >= n || i >= m || first[i] != second[i])

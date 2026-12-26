@@ -216,14 +216,33 @@ static void put(u32 *w, u32 field, u64 v) {
     if (v >> i & 1) w[(at + i) / 32] |= 1u << (at + i) % 32;
     else w[(at + i) / 32] &= ~(1u << (at + i) % 32);
 }
+/**
+ * What has to be there before what: 0 where states are, and what's set aside for stages (push constants, the URB, binding tables); 1 all else;
+ * 2 constants, for which a real card waits until there's room, for ever if there's none. -1: it's none of those, or says what another has.
+ */
+static int turn_of(const struct state *s, u32 op) {
+  if (op == OP_PSEL || op == OP_CFE) return -1;
+  if (op == OP_CALL) return 2;
+  if (op >= OP_CON && op <= OP_CON + 5 && op != OP_CON + 3) return was_sent(s, OP_CALL) ? -1 : 2;
+  return op == OP_SBA || (op >= 0x7912 && op <= 0x7916) || (op >= 0x7858 && op <= 0x785b) || op == 0x787f || op == 0x7880 || op == 0x7919 ? 0 : 1;
+}
+/** PIPE_CONTROL, with a stall and everything flushed, and the pipeline there is from then on: 0 is 3D's, 2 is for compute shaders. */
+static u32 pipeline(u32 *to, u32 select, u32 which) {
+  static const u32 flush[6] = {0x7a000004, 1 << 20 | 1 << 12 | 1 << 5 | 1};
+  memcpy(to, flush, sizeof flush);
+  to[6] = (select & ~3u) | OP_PSEL << 16 | 0x300 | which;
+  return 7;
+}
 u32 render_state_commands(struct card *c, enum engine e, u32 *to, u32 room) {
   const struct state *s = &c->render->contexts[e].state;
-  u32 n = 0;
-  // (The first two choose the pipeline, and where states are.)
-  for (u32 k = 0; k < PACKETS_COUNT + 2; k++) {
-    const u32 op = k == 0 ? OP_PSEL : k == 1 ? OP_SBA : PACKETS[k - 2].opcode;
+  // (Compute engines have the one pipeline. CFE_STATE is for that, and all that's 3DSTATE for the other.)
+  const bool both = ENGINE[e].irq_class != 5, computes = both && was_sent(s, OP_CFE);
+  const u32 select = was_sent(s, OP_PSEL) ? packet(s, OP_PSEL)[0] : 0;
+  u32 n = both ? pipeline(to, select, 0) : 0;
+  for (u32 k = 0; k < 3 * PACKETS_COUNT; k++) {
+    const u32 op = PACKETS[k % PACKETS_COUNT].opcode;
     const int p = place_of(op);
-    if (!was_sent(s, op) || (k > 1 && (op == OP_PSEL || op == OP_SBA))) continue;
+    if (!was_sent(s, op) || turn_of(s, op) != (int)(k / PACKETS_COUNT)) continue;
     if (n + 300 > room) bug("a context's state is %u words of commands", n);
     u32 *const w = to + n;
     u32 many = PACKETS[p].words;
@@ -303,6 +322,13 @@ u32 render_state_commands(struct card *c, enum engine e, u32 *to, u32 room) {
     if (many > 1) w[0] = (w[0] & 0xff00) | op << 16 | (many - 2);
     n += many;
   }
+  if (n + 20 > room) bug("a context's state is %u words of commands", n);
+  if (was_sent(s, OP_CFE)) {
+    if (both) n += pipeline(to + n, select, 2);
+    memcpy(to + n, packet(s, OP_CFE), 24);
+    n += 6;
+  }
+  if (both && (computes || (select & 3) != 0)) n += pipeline(to + n, select, select & 3);
   return n;
 }
 u64 render_draws(struct card *c, enum engine e) { return c->render->contexts[e].draws; }
