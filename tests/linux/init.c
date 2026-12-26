@@ -236,6 +236,26 @@ static void send(void) {
   fclose(out);
 }
 
+/** What a real card of this kind is given by tests/native: its trials, and all recordings, by either kind of memory. */
+static void native(void) {
+  static char names[200][300];
+  const char *words[210];
+  int n = 0;
+  DIR *d = opendir("/recordings");
+  for (struct dirent *e; n < 200 && d != NULL && (e = readdir(d)) != NULL;)
+    if (e->d_name[0] != '.') snprintf(names[n++], sizeof names[0], "/recordings/%s", e->d_name);
+  if (d != NULL) closedir(d);
+  static const char *const how[][4] = {{"-t"}, {"-t", "-v"}, {"-s"}, {"-v", "-s"}, {"-v", "-n", "5"}};
+  for (size_t i = 0; i < sizeof how / sizeof *how; i++) {
+    int k = 0;
+    words[k++] = "/native_replay";
+    for (int j = 0; j < 4 && how[i][j] != NULL; j++) words[k++] = how[i][j];
+    for (int j = 0; j < n && strcmp(how[i][0], "-t") != 0; j++) words[k++] = names[j];
+    words[k] = NULL;
+    run(words);
+  }
+}
+
 int main(void) {
   if (getpid() != 1) return fprintf(stderr, "this is for a VM of its own (tests/linux.sh)\n"), 2;
   mount("dev", "/dev", "devtmpfs", 0, NULL);
@@ -281,6 +301,7 @@ int main(void) {
       if (strcmp(kind, "gl") == 0) draw(NULL);
       else if (strcmp(kind, "zink") == 0) draw("zink");
       else if (strcmp(kind, "vulkan") == 0) run((const char *const[]){"/compute", "/tmp/compute.ppm", NULL});
+      else if (strcmp(kind, "native") == 0) native();
       else run((const char *const[]){program, argument("hangs") != NULL ? "hangs" : NULL, NULL});
     }
     send();
