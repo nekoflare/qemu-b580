@@ -9,20 +9,28 @@
 // takes one a frame, when the line comes that the driver set. Linux's entries,
 // of later displays, name a DSB. Here an entry is a time, and two times a
 // register and what's written there: PLANE_SURF. All that's known of it is
-// what that driver was seen to do: pipe A, plane 1's queue, the time always 0,
-// for at once; 16 places, and a head and tail that count on past them.
+// what that driver was seen to do: pipe A, plane 1's queue; 16 places, and a
+// head and tail that count on past them. The time is 0 for the desktop, at
+// once; a window that has the plane to itself is shown when it's due, by the
+// queue's clock, in us. (The driver adds how long it still is to what it reads
+// there. While that stood still at 0, it gave up after two seconds, and
+// Windows reset the card: what vkcube did.)
 #include "display.h"
 
 enum { RING = 0x90008, ENTRIES = 16, ENTRY_WORDS = 5, COUNTS_TO = 32 };
-/** Of pipe A's registers: the queue's control, the lines it's done at, and its head, tail, and the head it's at. */
-enum { FQ_CTRL = 0x5f078, LOWER = 0x5f120, UPPER = 0x5f124, HEAD = 0x5f128, TAIL = 0x5f12c, AT = 0x5f130 };
+/** Of pipe A's registers: the queue's control, the lines it's done at, and its head, tail, the head it's at, and its clock. */
+enum { FQ_CTRL = 0x5f078, LOWER = 0x5f120, UPPER = 0x5f124, HEAD = 0x5f128, TAIL = 0x5f12c, AT = 0x5f130, CLOCK = 0x5f134 };
 enum { ON = 1u << 31, PREEMPT = 1, LINE = 0x1fffff };
+
+static u32 clock_now(struct card *c) { return (u32)(now_ns(c) / US); }
+static u32 clock_read(struct card *c, struct reg *r) { return clock_now(c); }
 
 static void flip(struct card *c, void *arg) {
   struct pipe *p = arg;
   const u32 head = peek(c, HEAD) % COUNTS_TO, at = RING + head % ENTRIES * ENTRY_WORDS * 4;
   if (!p->runs || head == peek(c, TAIL)) return;
-  if (peek(c, at) != 0) say(c, UNKNOWN, "pipe A's flip queue has an entry for the time %08x: it's taken at once", peek(c, at));
+  const u32 due = peek(c, at);
+  if (due != 0 && (i32)(due - clock_now(c)) > 0) return later(c, pipe_until(c, p, peek(c, LOWER) & LINE), flip, p);
   for (u32 i = 0; i < 2; i++) {
     const u32 to = peek(c, at + 4 + i * 8);
     if (to >= 0x70000 && to < 0x71000) mmio_write(c, to, peek(c, at + 8 + i * 8));
@@ -58,4 +66,5 @@ void dmc_new(struct card *c) {
   dreg(c, 0x45250, "MTL_PIPEDMC_CONTROL", 0, ONES, 0);
   does(reg_find(c, FQ_CTRL), NULL, queue_write, &c->display->pipe[0]);
   does(reg_find(c, TAIL), NULL, queue_write, &c->display->pipe[0]);
+  does(reg_find(c, CLOCK), clock_read, NULL, NULL);
 }

@@ -1,6 +1,6 @@
-// The display: time, vblanks, flips, pointers, what's shown of each format,
-// the monitor's EDID by both ways, wells, a port's PLL, lists of DSB's, and
-// what's said of mistakes. The card is in this process.
+// The display: time, vblanks, flips, the flip queue, pointers, what's shown of
+// each format, the monitor's EDID by both ways, wells, a port's PLL, lists of
+// DSB's, and what's said of mistakes. The card is in this process.
 #include "../src/display.h"
 #include "client.h"
 #include <math.h>
@@ -100,6 +100,44 @@ static void test_flip(void) {
   check(display_uses(c, OURS / PAGE + 2024) != NULL && display_uses(c, OURS / PAGE + 2025) == NULL && display_uses(c, 0xfc000) == NULL,
         "the display's pages aren't known");
   check(!said("WRONG"), "a right flip is called wrong");
+}
+
+/** The pipe's flip queue, as Intel's driver for Windows has it: a picture at once, and one when it's due. */
+static void test_queue(void) {
+  enum { RING = 0x90008, FQ_CTRL = 0x5f078, LOWER = 0x5f120, UPPER = 0x5f124, HEAD = 0x5f128, TAIL = 0x5f12c, CLOCK = 0x5f134 };
+  enum { ONE = OURS + 0x1000000, OTHER = OURS + 0x2000000 };
+  const u32 before = r32(CLOCK);
+  const u64 began = now_ns(c);
+  pass(20);
+  const double us = (double)(now_ns(c) - began) / 1000, counted = r32(CLOCK) - before;
+  check(fabs(counted - us) < 1000, "the queue's clock counts %.0f in %.0f us", counted, us);
+
+  w32(HEAD, 0);
+  w32(TAIL, 0);
+  w32(UPPER, 1105);
+  w32(LOWER, 1u << 31 | 1090);
+  w32(FQ_CTRL, 1u << 31);
+  // (A little later than a frame's end, or it would be shown in time by accident.)
+  const u32 due = r32(CLOCK) + 70000;
+  const u64 at = now_ns(c) + 70 * MS;
+  const u32 entries[2][5] = {{0, SURF1, ONE, SURF1, ONE}, {due, SURF1, OTHER, SURF1, OTHER}};
+  for (u32 i = 0; i < 10; i++) w32(RING + i * 4, entries[i / 5][i % 5]);
+  w32(TAIL, 2);
+  check(until(LIVE1, ONES, ONE, 40), "a picture in the queue for at once isn't shown");
+  check(r32(HEAD) == 1, "the queue's head is %u after one of two pictures", r32(HEAD));
+  bool early = false;
+  while (now_ns(c) < at) {
+    if (r32(LIVE1) == OTHER || r32(HEAD) == 2) early |= now_ns(c) < at;
+    card_turn(c);
+    usleep(100);
+  }
+  check(!early, "a picture is taken from the queue before it's due");
+  check(until(LIVE1, ONES, OTHER, 40), "a picture in the queue isn't shown when it's due");
+  check(r32(HEAD) == 2, "the queue's head is %u after both pictures", r32(HEAD));
+  w32(FQ_CTRL, 0);
+  w32(SURF1, OURS);
+  check(until(LIVE1, ONES, OURS, 40), "it doesn't flip without the queue any more");
+  check(!said("WRONG"), "a right use of the flip queue is called wrong");
 }
 
 enum { TABLE = 48 << 20 };
@@ -626,6 +664,7 @@ int main(int n, char **args) {
   check(!said("WRONG"), "the firmware's own state is called wrong");
   test_time();
   test_flip();
+  test_queue();
   test_formats();
   test_scaler();
   test_pointer();
