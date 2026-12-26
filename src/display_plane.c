@@ -338,10 +338,10 @@ static u32 pointer_write(struct card *c, struct reg *r, u32 now, u32 old) {
   o->p->layer[0].is_armed = false;
   return now;
 }
+/** Of a plane that's off, too: Intel's driver for Windows turns one off with an address of its own, and waits until that's here. */
 static u32 live_read(struct card *c, struct reg *r) {
   const struct of_layer *o = whose(r);
-  const struct layer *l = &o->p->layer[o->layer];
-  return l->on ? layer_surface(l, o->layer) : 0;
+  return layer_surface(&o->p->layer[o->layer], o->layer);
 }
 
 void planes_new(struct card *c, struct pipe *p) {

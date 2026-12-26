@@ -100,6 +100,15 @@ static void test_flip(void) {
   check(display_uses(c, OURS / PAGE + 2024) != NULL && display_uses(c, OURS / PAGE + 2025) == NULL && display_uses(c, 0xfc000) == NULL,
         "the display's pages aren't known");
   check(!said("WRONG"), "a right flip is called wrong");
+
+  // Turned off, it has the address it was turned off with.
+  w32(CTL1, 0x04000000);
+  w32(SURF1, 0xfffff000);
+  check(until(LIVE1, ONES, 0xfffff000, 40), "PLANE_SURFLIVE of a plane that's off is %08x", r32(LIVE1));
+  w32(CTL1, 0x84000000);
+  w32(SURF1, OURS);
+  check(until(LIVE1, ONES, OURS, 40), "it isn't on again");
+  said(NULL);
 }
 
 /** The pipe's flip queue, as Intel's driver for Windows has it: a picture at once, and one when it's due. */
