@@ -33,6 +33,8 @@ struct extents {
   /** And what was in them. */
   u8 *had;
   u32 read_n, read_room;
+  /** The page of tables of 32 entries that was read last, and what's in it. */
+  u64 small_of, small[512];
 };
 /** For so many of a context's first batches what they tell it is followed, as far as so many commands: it takes the CPU a while. */
 /** Words that a ring may tell a context between two batches: what goes ahead of one has a page of 64 KiB. */
@@ -135,7 +137,7 @@ static bool room_for(struct host *h, struct fetching *f, struct native_buffer *b
   return native_map(&f->s, &(struct native_piece){NATIVE_BUFFER, NATIVE_SNOOPED, false, b->handle, 0, 1ull << at, bytes}, 1);
 }
 static bool fetch_new(struct host *h, struct fetching *f) {
-  // (By an entry with compression on what's compressed is read as it was before that; what isn't, as it is. So does Linux, xe_migrate.c.)
+  // (By an entry with compression on what's compressed is read as it was before that; what isn't, as it is. So does Linux, xe_migrate.c.
   const struct native_piece video = {NATIVE_BUFFER, 9, true, h->vram.handle, 0, 1ull << VIDEO_AT, h->vram.bytes};
   return native_space_new(&h->n, &f->s, 1ull << FENCES_AT, false) && native_map(&f->s, &video, 1) && native_queue_new(&f->s, &f->q, NATIVE_COPY);
 }
@@ -286,6 +288,7 @@ static bool tables(struct card *c, struct extents *x, u64 table, u64 va, int lev
   u64 t[512] __attribute__((aligned(64)));
   if (level == 4) {
     x->tables = x->read_n = 0;
+    x->small_of = ~0ull;
     memset(x->nowhere, 0xff, sizeof x->nowhere);
   }
   if (table + PAGE > VRAM_CCS || table == x->nowhere[level]) return true;
@@ -303,10 +306,11 @@ static bool tables(struct card *c, struct extents *x, u64 table, u64 va, int lev
       if (level <= 2) leaf(c, x, at, e, level);
     } else if (level == 1 && (e & 0x40)) {
       // 32 entries of 64 KiB, four such tables or more to a page.
-      u64 small[32];
       const u64 of = e & 0xfffffffffff00ull;
-      if (of + sizeof small > VRAM_CCS) continue;
-      mem_out(c, small, c->host->vram.cpu + of, sizeof small);
+      if (of + 32 * 8 > VRAM_CCS) continue;
+      const u64 page = of & ~(u64)(PAGE - 1);
+      if (x->small_of != page) table_out(c, x, x->small, page), x->small_of = page;
+      const u64 *const small = x->small + of % PAGE / 8;
       for (u32 k = 0; k < 32; k++)
         if (small[k] & 1)
           for (u32 p = 0; p < 16; p++) leaf(c, x, at + k * 65536ull + p * PAGE, (small[k] & ~0xf000ull) | p * PAGE, 0);
