@@ -12,7 +12,7 @@
 //     -o FOLDER what there is afterwards, a file each: the pieces that may be written, as render_replay's OUT has them
 //     -t        no FILE: mappings, batches that never end and such that write where nothing is; only in the VM
 //     --my-card outside a VM, too: what's run is on the computer's own card then
-#include "native.h"
+#include "../../src/native.h"
 #include <errno.h>
 #include <getopt.h>
 #include <stdio.h>
@@ -51,6 +51,10 @@ struct recording {
   struct part *part;
 };
 static struct native card;
+/** Some of a buffer, at an address. */
+static struct native_piece some(const struct native_buffer *b, u64 from, u64 va, u64 bytes) {
+  return (struct native_piece){NATIVE_BUFFER, b->cards ? NATIVE_PLAIN : NATIVE_SNOOPED, false, b->handle, from, va, bytes};
+}
 static bool cards, strict, walks;
 
 static _Noreturn void fail(const char *what, const char *why) {
@@ -274,12 +278,14 @@ static bool replay(const char *path, u32 times, const char *folder) {
   load(&r, path);
   struct native_buffer b;
   struct native_space s;
-  if (!native_buffer_new(&card, &b, r.parts * NATIVE_PAGES, cards) || !native_space_new(&card, &s, FENCE, !strict)) fail(name, card.why);
+  struct native_queue q;
+  if (!native_buffer_new(&card, &b, r.parts * NATIVE_PAGES, cards) || !native_space_new(&card, &s, FENCE, !strict) ||
+      !native_queue_new(&s, &q, r.compute ? NATIVE_COMPUTE : NATIVE_RENDER)) fail(name, card.why);
   struct native_piece *map = memory(r.parts, sizeof *map);
   u32 n = 0;
   for (u64 i = 0; i < r.parts; i++) {
     if (n > 0 && map[n - 1].va + map[n - 1].bytes == r.part[i].va) map[n - 1].bytes += NATIVE_PAGES;
-    else map[n++] = (struct native_piece){&b, r.part[i].at, r.part[i].va, NATIVE_PAGES};
+    else map[n++] = some(&b, r.part[i].at, r.part[i].va, NATIVE_PAGES);
   }
   put(&r, &b, true);
   bool good = native_map(&s, map, n);
@@ -287,8 +293,9 @@ static bool replay(const char *path, u32 times, const char *folder) {
   u64 batch = r.batch;
   u32 steps = 0;
   if (walks) {
-    const struct native_piece there[2] = {{&ours, 0, WALK, 8 * NATIVE_PAGES}, {&ours, 8 * NATIVE_PAGES, STEPS, NATIVE_PAGES}};
-    if (!native_buffer_new(&card, &ours, 9 * NATIVE_PAGES, false) || !native_map(&s, there, 2)) fail(name, card.why);
+    if (!native_buffer_new(&card, &ours, 9 * NATIVE_PAGES, false)) fail(name, card.why);
+    const struct native_piece there[2] = {some(&ours, 0, WALK, 8 * NATIVE_PAGES), some(&ours, 8 * NATIVE_PAGES, STEPS, NATIVE_PAGES)};
+    if (!native_map(&s, there, 2)) fail(name, card.why);
     steps = walk(&r, &b, (u32 *)(void *)ours.cpu);
     if (steps == 0) printf("native: %s has no commands ahead of its batch\n", name);
     else batch = WALK;
@@ -296,7 +303,7 @@ static bool replay(const char *path, u32 times, const char *folder) {
   u64 *took = memory(times, sizeof *took);
   for (u32 i = 0; good && i < times; i++) {
     if (i > 0) put(&r, &b, false);
-    good = native_run(&s, r.compute ? NATIVE_COMPUTE : NATIVE_RENDER, batch, MOST, &took[i]) == NATIVE_DONE;
+    good = native_run(&q, batch, MOST, &took[i]) == NATIVE_DONE;
   }
   if (!good) printf("native: %s: NO: %s\n", name, card.why);
   else {
@@ -314,6 +321,7 @@ static bool replay(const char *path, u32 times, const char *folder) {
   fflush(stdout);
   free(took);
   free(map);
+  native_queue_free(&q);
   native_space_free(&s);
   native_buffer_free(&card, &b);
   if (walks) native_buffer_free(&card, &ours);
@@ -340,6 +348,7 @@ static u64 stores(u32 place, u64 va, u32 v) {
 static void trials(void) {
   struct native_buffer batches, one, two;
   struct native_space s;
+  static _Alignas(65536) u32 mine[4 * NATIVE_PAGES / 4];
   step(native_buffer_new(&card, &batches, NATIVE_PAGES, false) && native_buffer_new(&card, &one, 4 * NATIVE_PAGES, cards) &&
            native_buffer_new(&card, &two, 4 * NATIVE_PAGES, cards) && native_space_new(&card, &s, FENCE, false),
        "memory and an address space");
@@ -348,48 +357,69 @@ static void trials(void) {
   volatile u32 *const a = (volatile u32 *)(void *)one.cpu, *const b = (volatile u32 *)(void *)two.cpu;
   struct native_buffer none;
   step(!native_buffer_new(&card, &none, 4096, cards), "half a page isn't memory");
-  step(native_map(&s, (struct native_piece[]){{&batches, 0, CODE, NATIVE_PAGES}, {&one, 0, DATA, 4 * NATIVE_PAGES}}, 2), "two mappings at once");
-  step(!native_map(&s, &(struct native_piece){&one, 4 * NATIVE_PAGES, DATA, NATIVE_PAGES}, 1), "nothing's mapped that's past a buffer's end");
-  for (enum native_engine e = 0; e < NATIVE_ENGINES; e++) {
-    const char *who = e == NATIVE_RENDER ? "render" : "compute";
+  const struct native_piece first = some(&one, 0, DATA, 4 * NATIVE_PAGES), second = some(&two, 0, DATA, 4 * NATIVE_PAGES),
+                            nothing = {.what = NATIVE_NOTHING, .va = DATA, .bytes = 4 * NATIVE_PAGES}, reads = some(&batches, 0, CODE, NATIVE_PAGES);
+  step(native_map(&s, (struct native_piece[]){reads, first}, 2), "two mappings at once");
+  const struct native_piece past = some(&one, 4 * NATIVE_PAGES, DATA, NATIVE_PAGES);
+  step(!native_map(&s, &past, 1), "nothing's mapped that's past a buffer's end");
+  static const char *const names[] = {"render", "compute", "copy"};
+  for (enum native_engine e = 0; e <= NATIVE_COPY; e++) {
+    const char *who = names[e];
     char name[100];
-    step(native_map(&s, &(struct native_piece){&one, 0, DATA, 4 * NATIVE_PAGES}, 1), "it's mapped again, over itself");
+    struct native_queue q;
+#define STEP(ok, ...) (snprintf(name, sizeof name, __VA_ARGS__), step(ok, name))
+    STEP(native_queue_new(&s, &q, e) && native_map(&s, &first, 1), "%s: a queue, and it's mapped again, over itself", who);
     a[0] = b[0] = 0;
-    snprintf(name, sizeof name, "%s stores a word", who);
-    step(native_run(&s, e, stores(0, DATA, 0x1111), MOST, NULL) == NATIVE_DONE && a[0] == 0x1111, name);
+    STEP(native_run(&q, stores(0, DATA, 0x1111), MOST, NULL) == NATIVE_DONE && a[0] == 0x1111, "%s stores a word", who);
     // What's mapped otherwise is so for the very next batch, and the one before had the old one.
-    snprintf(name, sizeof name, "%s stores another where the same address leads to by now", who);
-    step(native_map(&s, &(struct native_piece){&two, 0, DATA, 4 * NATIVE_PAGES}, 1) && native_run(&s, e, stores(1, DATA, 0x2222), MOST, NULL) == NATIVE_DONE &&
-             a[0] == 0x1111 && b[0] == 0x2222, name);
-    snprintf(name, sizeof name, "%s: a batch that never ends is stopped", who);
+    STEP(native_map(&s, &second, 1) && native_run(&q, stores(1, DATA, 0x2222), MOST, NULL) == NATIVE_DONE && a[0] == 0x1111 && b[0] == 0x2222,
+         "%s stores another where the same address leads to by now", who);
+    // This process's own memory, of which one page is elsewhere.
+    const struct native_piece own = {NATIVE_OURS, NATIVE_SNOOPED, false, 0, (u64)(uintptr_t)mine, DATA, 4 * NATIVE_PAGES};
+    const struct native_piece page = {NATIVE_OURS, NATIVE_SNOOPED, false, 0, (u64)(uintptr_t)mine + 3 * PAGE, DATA + PAGE, PAGE};
+    STEP(native_map(&s, &own, 1) && native_map(&s, &page, 1) && native_run(&q, stores(0, DATA + 8, 0x77), MOST, NULL) == NATIVE_DONE &&
+             native_run(&q, stores(1, DATA + PAGE + 8, 0x78), MOST, NULL) == NATIVE_DONE && ((volatile u32 *)mine)[2] == 0x77 &&
+             ((volatile u32 *)mine)[3 * PAGE / 4 + 2] == 0x78 && ((volatile u32 *)mine)[PAGE / 4 + 2] == 0,
+         "%s stores into this process's memory, and into a page of it that's mapped elsewhere", who);
+    memset(mine, 0, sizeof mine);
+    const struct native_piece null = {NATIVE_NULL, 0, false, 0, 0, DATA, 4 * NATIVE_PAGES};
+    STEP(native_map(&s, &null, 1) && native_run(&q, stores(0, DATA, 0x79), MOST, NULL) == NATIVE_DONE && b[0] == 0x2222, "%s stores where it's lost", who);
+    native_map(&s, &second, 1);
+    // Another queue has nothing to do with one that hangs.
+    struct native_queue other;
     code[32] = 0x18800101, code[33] = CODE + 128, code[34] = 0;
-    step(native_run(&s, e, CODE + 128, 300000000, NULL) == NATIVE_HUNG, name);
-    snprintf(name, sizeof name, "%s: the next one runs", who);
-    step(native_run(&s, e, stores(0, DATA, 0x3333), MOST, NULL) == NATIVE_DONE && b[0] == 0x3333, name);
-    snprintf(name, sizeof name, "%s: one that writes where nothing is any more is given up", who);
-    step(native_map(&s, &(struct native_piece){NULL, 0, DATA, 4 * NATIVE_PAGES}, 1) &&
-             native_run(&s, e, stores(1, DATA, 0x4444), MOST, NULL) == NATIVE_HUNG && b[0] == 0x3333, name);
-    snprintf(name, sizeof name, "%s: and the next one runs", who);
-    step(native_map(&s, &(struct native_piece){&two, 0, DATA, 4 * NATIVE_PAGES}, 1) && native_run(&s, e, stores(0, DATA, 0x5555), MOST, NULL) == NATIVE_DONE &&
-             b[0] == 0x5555, name);
+    STEP(native_queue_new(&s, &other, e == NATIVE_COPY ? NATIVE_RENDER : NATIVE_COPY) && native_give(&q, CODE + 128) && native_look(&q) == NATIVE_BUSY &&
+             native_run(&other, stores(1, DATA, 0x3333), MOST, NULL) == NATIVE_DONE && b[0] == 0x3333 && native_look(&q) == NATIVE_BUSY,
+         "%s: a batch that never ends, and another engine goes on", who);
+    native_queue_free(&other);
+    native_queue_free(&q);
+    STEP(native_queue_new(&s, &q, e) && native_run(&q, stores(0, DATA, 0x4444), MOST, NULL) == NATIVE_DONE && b[0] == 0x4444,
+         "%s: it's stopped, and the next one runs", who);
+    STEP(native_map(&s, &nothing, 1) && native_run(&q, stores(1, DATA, 0x5555), MOST, NULL) == NATIVE_HUNG && b[0] == 0x4444,
+         "%s: one that writes where nothing is any more is given up", who);
+    native_queue_free(&q);
+    STEP(native_queue_new(&s, &q, e) && native_map(&s, &second, 1) && native_run(&q, stores(0, DATA, 0x6666), MOST, NULL) == NATIVE_DONE && b[0] == 0x6666,
+         "%s: and the next one runs", who);
+    native_queue_free(&q);
   }
   // Many mappings, by which every second 64 KiB of a buffer are elsewhere.
   enum { MANY = 1500 };
   struct native_buffer large;
+  struct native_queue q;
   static struct native_piece pieces[MANY];
-  step(native_buffer_new(&card, &large, MANY * NATIVE_PAGES, cards), "a larger buffer");
-  for (u32 i = 0; i < MANY; i++) pieces[i] = (struct native_piece){&large, (MANY - 1 - i) * NATIVE_PAGES, 0x100000000ull + 2 * i * NATIVE_PAGES, NATIVE_PAGES};
-  const bool mapped = native_map(&s, pieces, MANY);
-  bool right = mapped;
+  step(native_buffer_new(&card, &large, MANY * NATIVE_PAGES, cards) && native_queue_new(&s, &q, NATIVE_RENDER), "a larger buffer");
+  for (u32 i = 0; i < MANY; i++) pieces[i] = some(&large, (MANY - 1 - i) * NATIVE_PAGES, 0x100000000ull + 2 * i * NATIVE_PAGES, NATIVE_PAGES);
+  bool right = native_map(&s, pieces, MANY);
   for (u32 i = 0; right && i < MANY; i += 149)
-    right = native_run(&s, NATIVE_RENDER, stores(3, pieces[i].va + 64, i + 1), MOST, NULL) == NATIVE_DONE &&
-            *(volatile u32 *)(void *)(large.cpu + pieces[i].offset + 64) == i + 1;
+    right = native_run(&q, stores(3, pieces[i].va + 64, i + 1), MOST, NULL) == NATIVE_DONE &&
+            *(volatile u32 *)(void *)(large.cpu + pieces[i].from + 64) == i + 1;
   step(right, "1500 mappings, and each leads where it should");
+  native_queue_free(&q);
   native_space_free(&s);
-  struct native_space again;
-  step(native_space_new(&card, &again, FENCE, true) && native_map(&again, &(struct native_piece){&batches, 0, CODE, NATIVE_PAGES}, 1) &&
-           native_run(&again, NATIVE_RENDER, stores(0, THERE, 1), MOST, NULL) == NATIVE_DONE, "with scratch pages a write to nowhere hurts nobody");
-  native_space_free(&again);
+  step(native_space_new(&card, &s, FENCE, true) && native_map(&s, &reads, 1) && native_queue_new(&s, &q, NATIVE_RENDER) &&
+           native_run(&q, stores(0, THERE, 1), MOST, NULL) == NATIVE_DONE, "with scratch pages a write to nowhere hurts nobody");
+  native_queue_free(&q);
+  native_space_free(&s);
   native_buffer_free(&card, &large);
   native_buffer_free(&card, &one);
   native_buffer_free(&card, &two);

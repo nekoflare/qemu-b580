@@ -13,9 +13,7 @@
 #include <unistd.h>
 
 #define PTR(p) ((u64)(uintptr_t)(p))
-/** Entries of the PAT, as xe has it (xe_pat.c, xe2_pat_table): both cached by the card and not compressed, the first one snooped. */
-enum { SNOOPED = 1, PLAIN = 0 };
-/** How long a batch is looked for before this goes to sleep: to be waked takes some 50 us. And how many mappings are asked for at once. */
+/** How long native_run() looks for a batch's end before it goes to sleep: to be waked takes some 50 us. And how many mappings are asked for at once. */
 enum { LOOKS = 300000, AT_ONCE = 512 };
 /** Until xe has stopped a batch it's told to stop, at the most. */
 #define GIVES_UP 20000000000ll
@@ -100,11 +98,6 @@ void native_close(struct native *n) {
 
 // ------------------------------------------------------------------ memory
 
-/** Whether it's signalled by then. */
-static bool over(struct native_space *s, u32 sync, i64 until) {
-  struct drm_syncobj_wait w = {.handles = PTR(&sync), .count_handles = 1, .timeout_nsec = until};
-  return ask(s->n, DRM_IOCTL_SYNCOBJ_WAIT, &w) == 0;
-}
 bool native_buffer_new(struct native *n, struct native_buffer *b, u64 bytes, bool cards) {
   *b = (struct native_buffer){.bytes = bytes, .cards = cards};
   errno = 0;
@@ -135,37 +128,24 @@ void native_buffer_free(struct native *n, struct native_buffer *b) {
 
 // ---------------------------------------------------------- address spaces
 
-static bool queue_new(struct native_space *s, enum native_engine e) {
-  struct drm_xe_engine_class_instance on = {.engine_class = e == NATIVE_RENDER ? DRM_XE_ENGINE_CLASS_RENDER : DRM_XE_ENGINE_CLASS_COMPUTE};
-  struct drm_xe_exec_queue_create q = {.width = 1, .num_placements = 1, .vm_id = s->vm, .instances = PTR(&on)};
-  if (ask(s->n, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &q) != 0) return no(s->n, "there's no queue to be had");
-  s->queue[e] = q.exec_queue_id;
-  return true;
-}
-static void queue_free(struct native_space *s, enum native_engine e) {
-  if (s->queue[e] != 0) ask(s->n, DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &(struct drm_xe_exec_queue_destroy){.exec_queue_id = s->queue[e]});
-  s->queue[e] = 0;
-}
 bool native_space_new(struct native *n, struct native_space *s, u64 fence_va, bool scratch) {
   *s = (struct native_space){.n = n, .fence_va = fence_va};
   struct drm_xe_vm_create v = {.flags = scratch ? DRM_XE_VM_CREATE_FLAG_SCRATCH_PAGE : 0};
   if (ask(n, DRM_IOCTL_XE_VM_CREATE, &v) != 0) return no(n, "there's no address space to be had");
   s->vm = v.vm_id;
-  struct drm_syncobj_create a = {0}, b = {0};
-  const bool syncs = ask(n, DRM_IOCTL_SYNCOBJ_CREATE, &a) == 0 && ask(n, DRM_IOCTL_SYNCOBJ_CREATE, &b) == 0;
-  s->mapped = a.handle, s->done = b.handle;
-  if ((syncs || no(n, "there are no syncobjs to be had")) && native_buffer_new(n, &s->fence, NATIVE_PAGES, false) &&
-      native_map(s, &(struct native_piece){&s->fence, 0, fence_va, NATIVE_PAGES}, 1))
+  struct drm_syncobj_create a = {0};
+  const bool syncs = ask(n, DRM_IOCTL_SYNCOBJ_CREATE, &a) == 0;
+  s->mapped = a.handle;
+  if ((syncs || no(n, "there are no syncobjs to be had")) && native_buffer_new(n, &s->fences, NATIVE_PAGES, false) &&
+      native_map(s, &(struct native_piece){NATIVE_BUFFER, NATIVE_SNOOPED, false, s->fences.handle, 0, fence_va, NATIVE_PAGES}, 1))
     return true;
   native_space_free(s);
   return false;
 }
 void native_space_free(struct native_space *s) {
-  for (u32 e = 0; e < NATIVE_ENGINES; e++) queue_free(s, e);
   if (s->vm != 0) ask(s->n, DRM_IOCTL_XE_VM_DESTROY, &(struct drm_xe_vm_destroy){.vm_id = s->vm});
   if (s->mapped != 0) ask(s->n, DRM_IOCTL_SYNCOBJ_DESTROY, &(struct drm_syncobj_destroy){.handle = s->mapped});
-  if (s->done != 0) ask(s->n, DRM_IOCTL_SYNCOBJ_DESTROY, &(struct drm_syncobj_destroy){.handle = s->done});
-  native_buffer_free(s->n, &s->fence);
+  native_buffer_free(s->n, &s->fences);
   *s = (struct native_space){0};
 }
 static bool map(struct native_space *s, struct drm_xe_vm_bind_op *ops, u32 n) {
@@ -184,13 +164,14 @@ bool native_map(struct native_space *s, const struct native_piece *pieces, u32 n
     u32 k = 0;
     for (; k < AT_ONCE && i < n; k++, i++) {
       const struct native_piece *p = &pieces[i];
-      ops[k] = p->of == NULL ? (struct drm_xe_vm_bind_op){.op = DRM_XE_VM_BIND_OP_UNMAP, .addr = p->va, .range = p->bytes}
-                             : (struct drm_xe_vm_bind_op){.op = DRM_XE_VM_BIND_OP_MAP,
-                                                          .obj = p->of->handle,
-                                                          .obj_offset = p->offset,
-                                                          .pat_index = p->of->cards ? PLAIN : SNOOPED,
-                                                          .addr = p->va,
-                                                          .range = p->bytes};
+      ops[k] = (struct drm_xe_vm_bind_op){.addr = p->va, .range = p->bytes, .pat_index = p->pat};
+      if (p->readonly) ops[k].flags = DRM_XE_VM_BIND_FLAG_READONLY;
+      switch (p->what) {
+      case NATIVE_NOTHING: ops[k].op = DRM_XE_VM_BIND_OP_UNMAP, ops[k].pat_index = 0; break;
+      case NATIVE_BUFFER: ops[k].op = DRM_XE_VM_BIND_OP_MAP, ops[k].obj = p->handle, ops[k].obj_offset = p->from; break;
+      case NATIVE_OURS: ops[k].op = DRM_XE_VM_BIND_OP_MAP_USERPTR, ops[k].userptr = p->from; break;
+      case NATIVE_NULL: ops[k].op = DRM_XE_VM_BIND_OP_MAP, ops[k].flags = DRM_XE_VM_BIND_FLAG_NULL; break;
+      }
     }
     if (!map(s, ops, k)) return false;
   }
@@ -199,46 +180,89 @@ bool native_map(struct native_space *s, const struct native_piece *pieces, u32 n
 
 // ----------------------------------------------------------------- batches
 
-static bool banned(struct native_space *s, enum native_engine e) {
-  struct drm_xe_exec_queue_get_property p = {.exec_queue_id = s->queue[e], .property = DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN};
-  return ask(s->n, DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, &p) != 0 || p.value != 0;
+bool native_queue_new(struct native_space *s, struct native_queue *q, enum native_engine e) {
+  *q = (struct native_queue){.s = s, .e = e};
+  while (q->slot < NATIVE_QUEUES && s->taken[q->slot]) q->slot++;
+  errno = 0;
+  if (q->slot == NATIVE_QUEUES) return no(s->n, "an address space has %d queues at the most", NATIVE_QUEUES);
+  static const u16 classes[] = {
+      [NATIVE_RENDER] = DRM_XE_ENGINE_CLASS_RENDER, [NATIVE_COMPUTE] = DRM_XE_ENGINE_CLASS_COMPUTE, [NATIVE_COPY] = DRM_XE_ENGINE_CLASS_COPY};
+  struct drm_xe_engine_class_instance on = {.engine_class = classes[e]};
+  struct drm_xe_exec_queue_create x = {.width = 1, .num_placements = 1, .vm_id = s->vm, .instances = PTR(&on)};
+  struct drm_syncobj_create d = {0};
+  if (ask(s->n, DRM_IOCTL_SYNCOBJ_CREATE, &d) != 0) return no(s->n, "there are no syncobjs to be had");
+  q->done = d.handle;
+  if (ask(s->n, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &x) != 0) {
+    no(s->n, "there's no queue to be had");
+    ask(s->n, DRM_IOCTL_SYNCOBJ_DESTROY, &(struct drm_syncobj_destroy){.handle = q->done});
+    return false;
+  }
+  q->id = x.exec_queue_id;
+  s->taken[q->slot] = true;
+  ((u64 *)(void *)s->fences.cpu)[q->slot] = 0;
+  return true;
 }
-enum native_end native_run(struct native_space *s, enum native_engine e, u64 batch, i64 most, u64 *ns) {
-  if (s->queue[e] == 0 && !queue_new(s, e)) return NATIVE_REFUSED;
+/** Whether it's signalled by then. */
+static bool over(struct native *n, u32 sync, i64 until) {
+  struct drm_syncobj_wait w = {.handles = PTR(&sync), .count_handles = 1, .timeout_nsec = until};
+  return ask(n, DRM_IOCTL_SYNCOBJ_WAIT, &w) == 0;
+}
+void native_queue_free(struct native_queue *q) {
+  if (q->id == 0) return;
+  struct native *const n = q->s->n;
+  ask(n, DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &(struct drm_xe_exec_queue_destroy){.exec_queue_id = q->id});
+  // (Memory is whoever's who gave it only when the card has let go of it.)
+  if (q->busy && !over(n, q->done, now() + GIVES_UP)) fprintf(stderr, "a batch on the host's card can't be stopped\n");
+  ask(n, DRM_IOCTL_SYNCOBJ_DESTROY, &(struct drm_syncobj_destroy){.handle = q->done});
+  q->s->taken[q->slot] = false;
+  *q = (struct native_queue){0};
+}
+static bool banned(struct native_queue *q) {
+  struct drm_xe_exec_queue_get_property p = {.exec_queue_id = q->id, .property = DRM_XE_EXEC_QUEUE_GET_PROPERTY_BAN};
+  return ask(q->s->n, DRM_IOCTL_XE_EXEC_QUEUE_GET_PROPERTY, &p) != 0 || p.value != 0;
+}
+bool native_give(struct native_queue *q, u64 batch) {
+  struct native_space *const s = q->s;
   // (The card waits for what's being mapped, not the CPU.)
-  const u64 number = ++s->runs;
   struct drm_xe_sync syncs[3] = {
-      {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = s->done},
-      {.type = DRM_XE_SYNC_TYPE_USER_FENCE, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .addr = s->fence_va, .timeline_value = number},
+      {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .handle = q->done},
+      {.type = DRM_XE_SYNC_TYPE_USER_FENCE, .flags = DRM_XE_SYNC_FLAG_SIGNAL, .addr = s->fence_va + q->slot * 8, .timeline_value = q->number + 1},
       {.type = DRM_XE_SYNC_TYPE_SYNCOBJ, .handle = s->mapped},
   };
   struct drm_xe_exec x = {
-      .exec_queue_id = s->queue[e], .num_syncs = s->mapping ? 3 : 2, .syncs = PTR(syncs), .address = batch, .num_batch_buffer = 1};
-  const i64 began = now();
-  if (ask(s->n, DRM_IOCTL_XE_EXEC, &x) != 0) {
-    no(s->n, "the batch isn't taken");
-    if (banned(s, e)) queue_free(s, e);
-    return NATIVE_REFUSED;
-  }
-  s->mapping = false;
-  const u64 *const fence = (const u64 *)(const void *)s->fence.cpu;
-  i64 at = now();
-  bool done;
-  while (!(done = __atomic_load_n(fence, __ATOMIC_ACQUIRE) == number) && at - began < LOOKS && at - began < most)
-    rest(), at = now();
-  if (!done) {
+      .exec_queue_id = q->id, .num_syncs = s->mapping ? 3 : 2, .syncs = PTR(syncs), .address = batch, .num_batch_buffer = 1};
+  if (ask(s->n, DRM_IOCTL_XE_EXEC, &x) != 0) return no(s->n, "the batch isn't taken");
+  q->number++;
+  q->busy = true;
+  return true;
+}
+enum native_end native_look(struct native_queue *q) {
+  if (!q->busy) return NATIVE_DONE;
+  struct native *const n = q->s->n;
+  const u64 *const fence = (const u64 *)(const void *)q->s->fences.cpu + q->slot;
+  if (__atomic_load_n(fence, __ATOMIC_ACQUIRE) != q->number) {
+    if (!over(n, q->done, 0)) return NATIVE_BUSY;
     // (What's given up is over, too, and only its queue tells.)
-    const bool ended = over(s, s->done, began + most);
-    done = ended && !banned(s, e);
-    if (!done) {
+    if (banned(q)) {
+      q->busy = false;
       errno = 0;
-      if (ended) no(s->n, "the card hung in it, or it came to an address where nothing is");
-      else no(s->n, "it isn't done after %lld ms", (long long)most / 1000000);
-      // Its memory is whoever's who asked only when the card has let go of it.
-      queue_free(s, e);
-      if (!ended && !over(s, s->done, now() + GIVES_UP)) no(s->n, "it isn't done after %lld ms, and can't be stopped", (long long)most / 1000000);
+      no(n, "the card hung in it, or it came to an address where nothing is");
+      return NATIVE_HUNG;
     }
   }
+  q->busy = false;
+  return NATIVE_DONE;
+}
+enum native_end native_run(struct native_queue *q, u64 batch, i64 most, u64 *ns) {
+  const i64 began = now();
+  if (!native_give(q, batch)) return NATIVE_REFUSED;
+  const u64 *const fence = (const u64 *)(const void *)q->s->fences.cpu + q->slot;
+  for (i64 at = began; __atomic_load_n(fence, __ATOMIC_ACQUIRE) != q->number && at - began < LOOKS && at - began < most; at = now()) rest();
+  if (__atomic_load_n(fence, __ATOMIC_ACQUIRE) != q->number) over(q->s->n, q->done, began + most);
+  const enum native_end r = native_look(q);
   if (ns != NULL) *ns = (u64)(now() - began);
-  return done ? NATIVE_DONE : NATIVE_HUNG;
+  if (r != NATIVE_BUSY) return r;
+  errno = 0;
+  no(q->s->n, "it isn't done after %lld ms", (long long)most / 1000000);
+  return NATIVE_HUNG;
 }

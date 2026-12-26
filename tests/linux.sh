@@ -38,7 +38,7 @@ own() {
 }
 case " ${*//,/ test=} " in
 *" test=store "*) cc -static -I/usr/include/libdrm -o "$R/store" tests/linux/store.c ;;&
-*" test=native "*) cc -static -o "$R/native_replay" tests/native/native.c tests/native/replay.c
+*" test=native "*) cc -static -o "$R/native_replay" src/native.c tests/native/replay.c
   mkdir -p "$R/recordings"; cp -L tests/render_replay/*.b580 ${RECORDINGS:+"$RECORDINGS"/*.b580} "$R/recordings/" || exit 1 ;;&
 *" test=restless "*) cc -o "$R/restless" tests/linux/restless.c -lEGL -lOpenGL; own "$R/restless" ;;&
 *" test=gl "* | *" test=zink "* | *" test=frame "*) cc -Wno-unused-result -o "$R/gl" tests/mesa/gl.c -lEGL -lOpenGL -lm

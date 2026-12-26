@@ -37,25 +37,45 @@ struct native_buffer {
   u8 *cpu;
   u64 bytes;
 };
-/** Some of a buffer at an address of the card's; without a buffer: nothing's there from now on. */
+/** Entries of the PAT, as xe has it (xe_pat.c, xe2_pat_table): both cached by the card and not compressed, the first one snooped. */
+enum { NATIVE_SNOOPED = 1, NATIVE_PLAIN = 0 };
+/** What's at an address of the card's from now on: some of a buffer, or of this process's memory, or what reads as 0; or nothing any more. */
 struct native_piece {
-  const struct native_buffer *of;
-  u64 offset, va, bytes;
+  enum { NATIVE_NOTHING, NATIVE_BUFFER, NATIVE_OURS, NATIVE_NULL } what;
+  u16 pat;
+  bool readonly;
+  u32 handle;
+  /** Into the buffer; or the address in this process. */
+  u64 from;
+  u64 va, bytes;
 };
-enum native_engine { NATIVE_RENDER, NATIVE_COMPUTE, NATIVE_ENGINES };
+enum native_engine { NATIVE_RENDER, NATIVE_COMPUTE, NATIVE_COPY };
+/** How many queues a space may have. */
+enum { NATIVE_QUEUES = 512 };
 struct native_space {
   struct native *n;
-  u32 vm, queue[NATIVE_ENGINES];
-  /** Syncobjs: the last mapping is done; a batch is. */
-  u32 mapped, done;
+  u32 vm;
+  /** A syncobj: the last mapping is done. */
+  u32 mapped;
   bool mapping;
-  /** The word the card writes when a batch is done, and where that is for it; how many there were. */
-  struct native_buffer fence;
-  u64 fence_va, runs;
+  /** The words the card writes when a batch is done, one for each queue, and where they are for it. */
+  struct native_buffer fences;
+  u64 fence_va;
+  bool taken[NATIVE_QUEUES];
+};
+/** A context of the card's, which keeps its state from one batch to the next. */
+struct native_queue {
+  struct native_space *s;
+  enum native_engine e;
+  u32 id, slot, done;
+  /** The last batch that was given to it. */
+  u64 number;
+  bool busy;
 };
 enum native_end {
   NATIVE_DONE,
-  /** It hung, or came to where nothing is. What it had written is there. */
+  NATIVE_BUSY,
+  /** It hung, or came to where nothing is. What it had written is there, and the queue takes nothing more. */
   NATIVE_HUNG,
   /** It never began. */
   NATIVE_REFUSED,
@@ -72,8 +92,16 @@ void native_buffer_free(struct native *n, struct native_buffer *b);
  * something, instead of being given up, as the card fetches ahead of what's asked for.
  */
 bool native_space_new(struct native *n, struct native_space *s, u64 fence_va, bool scratch);
+/** Its queues have to be gone. */
 void native_space_free(struct native_space *s);
 /** From the next batch on. All of them or, if it's false, perhaps some. */
 bool native_map(struct native_space *s, const struct native_piece *pieces, u32 n);
-/** Carries a batch out, until its end or for so many ns at the most. ns: how long it took, with all it takes to ask for it. */
-enum native_end native_run(struct native_space *s, enum native_engine e, u64 batch, i64 most, u64 *ns);
+bool native_queue_new(struct native_space *s, struct native_queue *q, enum native_engine e);
+/** What it's still at is stopped, and has let go of memory. */
+void native_queue_free(struct native_queue *q);
+/** Has it carry a batch out, and doesn't wait; false: it doesn't. One at a time. */
+bool native_give(struct native_queue *q, u64 batch);
+/** Whether that's over: costs next to nothing if it isn't. */
+enum native_end native_look(struct native_queue *q);
+/** Both, and waits until its end or for so many ns at the most. ns: how long it took, with all it takes to ask for it. */
+enum native_end native_run(struct native_queue *q, u64 batch, i64 most, u64 *ns);

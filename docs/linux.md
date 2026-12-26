@@ -108,5 +108,5 @@ up. On a computer's own card it's `native_replay --my-card FILE...`, which may h
 `-w` says at which of the commands ahead of the batch, then:
 
 ```sh
-clang -O2 -o tmp/native_replay tests/native/native.c tests/native/replay.c
+clang -O2 -o tmp/native_replay src/native.c tests/native/replay.c
 ```
