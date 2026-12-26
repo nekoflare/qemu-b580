@@ -30,9 +30,13 @@ struct extents {
   u64 nowhere[5];
   /** Tables that were read, in that order. */
   u64 *read;
+  /** And what was in them. */
+  u8 *had;
   u32 read_n, read_room;
 };
 /** For so many of a context's first batches what they tell it is followed, as far as so many commands: it takes the CPU a while. */
+/** Words that a ring may tell a context between two batches: what goes ahead of one has a page of 64 KiB. */
+enum { MOST_HEARD = NATIVE_PAGES / 4 - 8 };
 enum { TOLD_BATCHES = 64, TOLD_COMMANDS = 16384 };
 /** Fewer than that the CPU reads as quickly. */
 enum { FEW_TABLES = 8 };
@@ -43,6 +47,8 @@ struct mirror {
   struct native_space s;
   u64 place;
   struct extents is;
+  /** Memory of the guest's went: it's all looked at again, even if the tables are as they were. */
+  bool again;
   u64 used;
   u32 contexts;
 };
@@ -54,6 +60,8 @@ struct hosted {
   struct native_queue q;
   struct native_buffer ahead;
   u64 used, batches;
+  /** What its ring told it since its last batch. */
+  u32 *heard, heard_n, heard_room;
   /** Of those that are stopped, and what its last batch was on. */
   struct hosted *next;
   enum engine on;
@@ -82,11 +90,15 @@ struct host {
   struct native_piece *pieces;
   u32 pieces_room;
   u32 marks;
+  /** What a batch says is followed: the card hears that from the batch. */
+  bool follows;
+  /** Draws, dispatches and copies out of rings, which the CPU did. */
+  u64 by_cpu;
   u64 ahead;
   /** The tables that were brought, whose they are, and how far a walk has come in them. */
   const u64 *ahead_of;
   u32 ahead_n, ahead_at;
-  u64 alone;
+  u64 alone, same;
   u64 clock, batches, here, hung, mapped, looked, ns_looking, ns_waiting, since[ENGINES];
 };
 
@@ -201,12 +213,15 @@ static void add(struct extents *x, struct extent e) {
 static u16 pat_there(struct card *c, u64 e, int level, bool ours) {
   const u32 value = gt_pat(c, e, level);
   // (xe has the machine's memory snooped, and not compressed.)
-  if (ours && ((value & 3) == 0 || (value & BIT(9)))) return NATIVE_SNOOPED;
+  // But what isn't to stay in the L3 mustn't: a CPU writes there while the card reads, and nobody would have it forgotten.
+  const bool kept = (value >> 4 & 3) == 0;
+  if (ours && ((value & 3) == 0 || (value & BIT(9)))) return kept ? NATIVE_SNOOPED : NATIVE_UNCACHED;
   // (What's for the display stays in the L3 until the driver has that flushed, by a register that's here: so it doesn't go there at all.)
   if ((value >> 4 & 3) == 1) return value & BIT(9) ? 12 : 3;
   for (u16 i = 0; i < COUNT(PAT); i++)
     if (PAT[i] == value && value != 0) return i;
-  return ours ? NATIVE_SNOOPED : value & BIT(9) ? 9 : NATIVE_PLAIN;
+  if (ours) return kept ? NATIVE_SNOOPED : NATIVE_UNCACHED;
+  return value & BIT(9) ? (kept ? 9 : 12) : kept ? NATIVE_PLAIN : 3;
 }
 /** An entry that leads to memory. */
 static void leaf(struct card *c, struct extents *x, u64 va, u64 e, int level) {
@@ -251,17 +266,20 @@ static void table_out(struct card *c, struct extents *x, u64 *to, u64 table) {
   if (x->read_n == x->read_room) {
     x->read_room = x->read_room == 0 ? 256 : x->read_room * 2;
     x->read = realloc(x->read, x->read_room * sizeof *x->read);
-    if (x->read == NULL) bug("no memory");
+    x->had = realloc(x->had, x->read_room * PAGE);
+    if (x->read == NULL || x->had == NULL) bug("no memory");
   }
   x->read[x->read_n++] = table;
   for (u32 i = h->ahead_at; i < h->ahead_n && i < h->ahead_at + 64; i++)
     if (h->ahead_of[i] == table) {
       memcpy(to, h->tables.pages.cpu + (u64)i * PAGE, PAGE);
       h->ahead_at = i + 1;
-      return;
+      goto here;
     }
   h->alone++;
   mem_out(c, to, h->vram.cpu + table, PAGE);
+here:
+  memcpy(x->had + (u64)(x->read_n - 1) * PAGE, to, PAGE);
 }
 /** false: there are more tables than anybody has, or they lead to themselves. */
 static bool tables(struct card *c, struct extents *x, u64 table, u64 va, int level) {
@@ -276,8 +294,9 @@ static bool tables(struct card *c, struct extents *x, u64 table, u64 va, int lev
   // One page, or one table, 512 times: drivers have that wherever there's nothing, all the way down, so that what comes there hurts nobody.
   u64 differ = 0;
   for (u32 i = 1; i < 512; i++) differ |= t[i] ^ t[0];
-  if (differ == 0) return x->nowhere[level] = table, true;
-  for (u32 i = 0; i < 512; i++) {
+  if (differ == 0 && level < 4) return x->nowhere[level] = table, true;
+  // (Of the top one, addresses of 48 bits reach the first entry alone, and Windows leaves in the others what was there.)
+  for (u32 i = 0; i < (level == 4 ? 1u : 512u); i++) {
     const u64 e = t[i], at = va + ((u64)i << (12 + 9 * level));
     if (!(e & 1)) continue;
     if (level == 0 || (e & 0x80)) {
@@ -353,6 +372,11 @@ static bool follow(struct card *c, struct mirror *m) {
   const u64 began = now_ns(c);
   h->next.n = 0;
   tables_ahead(c, &m->is);
+  if (h->ahead_n != 0 && h->ahead_n == m->is.read_n && !m->again && memcmp(m->is.had, h->tables.pages.cpu, (u64)h->ahead_n * PAGE) == 0) {
+    h->ns_looking += now_ns(c) - began;
+    h->same++;
+    return true;
+  }
   bool good = tables(c, &h->next, m->root, 0, 4);
   if (!good) say(c, WRONG, "the page tables at %llx have no end", (unsigned long long)m->root);
   good = good && possible(c, m, &h->next);
@@ -364,6 +388,7 @@ static bool follow(struct card *c, struct mirror *m) {
     h->mapped += n;
     good = n == 0 || native_map(&m->s, h->pieces, n);
     if (!good) say(c, UNKNOWN, "the host's card doesn't get the guest's address space: %s", h->n.why);
+    m->again = !good;
     const struct extents swap = m->is;
     m->is = h->next;
     h->next = swap;
@@ -378,6 +403,7 @@ static void space_free(struct mirror *m) {
   native_space_free(&m->s);
   free(m->is.all);
   free(m->is.read);
+  free(m->is.had);
   free(m);
 }
 static void context_free(struct host *h, struct hosted *x) {
@@ -388,6 +414,7 @@ static void context_free(struct host *h, struct hosted *x) {
     native_map(&m->s, &none, 1);
     native_buffer_free(&h->n, &x->ahead);
   }
+  free(x->heard);
   free(x);
   if (--m->contexts == 0 && m->root == NOBODYS) space_free(m);
 }
@@ -558,6 +585,33 @@ static void told(struct card *c, struct engine_state *e, u64 at) {
     at += many * 4;
   }
 }
+void host_not(struct card *c) { if (c->host != NULL) c->host->by_cpu++; }
+void host_heard(struct card *c, struct engine_state *e, const u32 *words, u32 n) {
+  struct host *const h = c->host;
+  struct hosted *const x = h != NULL && !h->follows && !is_media(e) ? find(h, e) : NULL;
+  if (x == NULL) return;
+  if (x->heard_n + n > x->heard_room) {
+    if (x->heard_n + n > MOST_HEARD) {
+      say(c, UNKNOWN, "%s: the context at %08x is told more by its ring than the host's card is handed on", e->info->name, e->lrca);
+      return;
+    }
+    x->heard_room = (x->heard_n + n) * 2 < MOST_HEARD ? (x->heard_n + n) * 2 : MOST_HEARD;
+    x->heard = realloc(x->heard, x->heard_room * sizeof *x->heard);
+    if (x->heard == NULL) bug("no memory");
+  }
+  memcpy(x->heard + x->heard_n, words, n * 4);
+  x->heard_n += n;
+}
+/** That, and a jump to the batch it was before. */
+static u64 heard_and(struct hosted *x, u64 batch) {
+  if (x->heard_n == 0) return batch;
+  u32 *const w = (u32 *)(void *)x->ahead.cpu;
+  u32 n = x->heard_n;
+  memcpy(w, x->heard, n * 4);
+  w[n++] = 0x18800101, w[n++] = (u32)batch, w[n++] = (u32)(batch >> 32);
+  x->heard_n = 0;
+  return x->m->place + (1 + x->q.slot) * NATIVE_PAGES;
+}
 /** What the context was told goes ahead of its first batch there, and a jump to that. */
 static u64 ahead_of(struct card *c, struct engine_state *e, struct hosted *x, u64 batch) {
   u32 *const w = (u32 *)(void *)x->ahead.cpu;
@@ -578,9 +632,11 @@ enum result host_batch(struct card *c, struct engine_state *e, u64 batch) {
     if (x == NULL) {
       if ((x = context_new(c, e, m)) == NULL) return engine_bad(c, e, "starts a batch the host's card can't have");
       from = ahead_of(c, e, x, batch);
-    }
+    } else from = heard_and(x, batch);
     x->used = ++h->clock;
+    h->follows = true;
     if (x->batches++ < TOLD_BATCHES) told(c, e, batch);
+    h->follows = false;
     e->hosted = x->mark;
     if (!native_give(&x->q, from)) {
       say(c, UNKNOWN, "%s: the host's card doesn't take a batch: %s", e->info->name, h->n.why);
@@ -626,6 +682,7 @@ void host_guest_goes(struct card *c) {
       else m->is.all[kept++] = x;
     }
     m->is.n = kept;
+    m->again = true;
     if (n != 0 && !native_map(&m->s, h->pieces, n)) say(c, UNKNOWN, "the host's card keeps memory of the guest's that's gone: %s", h->n.why);
   }
 }
@@ -650,9 +707,10 @@ void host_summary(struct card *c) {
   fprintf(stderr, "the host's card had %llu batches, in %.1f ms each from being given to being done, and hung in %llu; %llu without work were done here\n",
           (unsigned long long)h->batches, h->batches > 0 ? (double)h->ns_waiting / (double)h->batches / 1e6 : 0, (unsigned long long)h->hung,
           (unsigned long long)h->here);
-  fprintf(stderr, "going through page tables took %.3f ms each time, %.0f pages of them, %.0f read by the CPU; %llu mappings in all\n",
+  if (h->by_cpu > 0) fprintf(stderr, "%llu draws, dispatches and copies weren't in batches of programs', and were done by the CPU\n", (unsigned long long)h->by_cpu);
+  fprintf(stderr, "going through page tables took %.3f ms each time, %.0f pages of them, %.0f read by the CPU, and %llu times they were as before; %llu mappings in all\n",
           h->batches > 0 ? (double)h->ns_looking / (double)h->batches / 1e6 : 0, h->batches > 0 ? (double)h->looked / (double)h->batches : 0,
-          h->batches > 0 ? (double)h->alone / (double)h->batches : 0,
+          h->batches > 0 ? (double)h->alone / (double)h->batches : 0, (unsigned long long)h->same,
           (unsigned long long)h->mapped);
   const struct fetching *const f = &h->fetch;
   if (f->times > 0)

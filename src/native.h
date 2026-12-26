@@ -27,6 +27,8 @@ struct native {
   u64 vram;
   /** What of its memory is mapped is multiples of this: 4 KiB or, on some, 64. */
   u64 grain;
+  /** A queue may have render targets told apart by their whole address (native_queue_new). */
+  bool targets;
   /** The regions' numbers. */
   u32 ours, cards;
   /** Why the last thing that was asked of it wasn't done. */
@@ -41,8 +43,8 @@ struct native_buffer {
   /** Where in the card's file another process maps it. */
   u64 offset;
 };
-/** Entries of the PAT, as xe has it (xe_pat.c, xe2_pat_table): both cached by the card and not compressed, the first one snooped. */
-enum { NATIVE_SNOOPED = 1, NATIVE_PLAIN = 0 };
+/** Entries of the PAT, as xe has it (xe_pat.c, xe2_pat_table): not compressed, and the first two cached by the card; the first and the last are snooped. */
+enum { NATIVE_SNOOPED = 1, NATIVE_PLAIN = 0, NATIVE_UNCACHED = 5 };
 /** What's at an address of the card's from now on: some of a buffer, or of this process's memory, or what reads as 0; or nothing any more. */
 struct native_piece {
   enum { NATIVE_NOTHING, NATIVE_BUFFER, NATIVE_OURS, NATIVE_NULL } what;

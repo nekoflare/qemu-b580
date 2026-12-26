@@ -304,7 +304,7 @@ static enum result one_command(struct card *c, struct engine_state *e) {
     r = pipe_control(c, e, w, n);
   } else if (first >> 16 == 0x6109 && !is_media(e)) {
     if (n != 3) r = engine_bad(c, e, "has %u words: it's 3", n);
-    else r = DONE, memcpy(e->fence, w + 1, sizeof e->fence);
+    else r = DONE, memcpy(e->fence, w + 1, sizeof e->fence), host_heard(c, e, w, n);
   } else {
     const struct job j = {e->id, e->info->name, e->space, privileged(e)};
     e->idle_commands = 0;
@@ -317,6 +317,9 @@ static enum result one_command(struct card *c, struct engine_state *e) {
       r = DONE;
     } else r = engine_bad(c, e, "is no command of this engine's");
     if (r == FAULTED && !e->stuck) stands(c, e, 0, false, "a command that failed");
+    // (But what's drawn or dispatched is.)
+    if (r == DONE && client == 3 && first >> 24 != 0x7b && first >> 16 != 0x7208) host_heard(c, e, w, n);
+    else if (r == DONE) host_not(c);
   }
   // (One that waits hasn't done anything, and may be begun again on its context's next turn on the engine; a draw may not.)
   e->midway = r == MORE && e->pause == GOES_ON;

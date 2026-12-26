@@ -67,6 +67,7 @@ static bool look(struct native *n, const char *path) {
   const bool all = config != NULL && gts != NULL && memory != NULL;
   if (all) {
     n->device = config->info[DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID] & 0xffff;
+    n->targets = config->info[DRM_XE_QUERY_CONFIG_FLAGS] & DRM_XE_QUERY_CONFIG_FLAG_HAS_DISABLE_STATE_CACHE_PERF_FIX;
     n->grain = config->info[DRM_XE_QUERY_CONFIG_MIN_ALIGNMENT];
     n->revision = config->info[DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID] >> 16 & 0xff;
     for (u32 i = 0; i < gts->num_gt; i++)
@@ -200,6 +201,11 @@ bool native_queue_new(struct native_space *s, struct native_queue *q, enum nativ
       [NATIVE_RENDER] = DRM_XE_ENGINE_CLASS_RENDER, [NATIVE_COMPUTE] = DRM_XE_ENGINE_CLASS_COMPUTE, [NATIVE_COPY] = DRM_XE_ENGINE_CLASS_COPY};
   struct drm_xe_engine_class_instance on = {.engine_class = classes[e]};
   struct drm_xe_exec_queue_create x = {.width = 1, .num_placements = 1, .vm_id = s->vm, .instances = PTR(&on)};
+  // The render cache knows a target by its number in the binding table alone, unless a queue is made with this (COMMON_SLICE_CHICKEN3's bit 13,
+  // which no batch of a program's can set): it goes on drawing to the one before, if a driver counts on that and doesn't flush. Windows' does.
+  struct drm_xe_ext_set_property whole = {
+      .base.name = DRM_XE_EXEC_QUEUE_EXTENSION_SET_PROPERTY, .property = DRM_XE_EXEC_QUEUE_SET_DISABLE_STATE_CACHE_PERF_FIX, .value = 1};
+  if (e == NATIVE_RENDER && s->n->targets) x.extensions = PTR(&whole);
   struct drm_syncobj_create d = {0};
   if (ask(s->n, DRM_IOCTL_SYNCOBJ_CREATE, &d) != 0) return no(s->n, "there are no syncobjs to be had");
   q->done = d.handle;
@@ -256,15 +262,13 @@ enum native_end native_look(struct native_queue *q) {
   if (!q->busy) return NATIVE_DONE;
   struct native *const n = q->s->n;
   const u64 *const fence = (const u64 *)(const void *)q->s->fences.cpu + q->slot;
-  if (__atomic_load_n(fence, __ATOMIC_ACQUIRE) != q->number) {
-    if (!over(n, q->done, 0)) return NATIVE_BUSY;
-    // (What's given up is over, too, and only its queue tells.)
-    if (banned(q)) {
-      q->busy = false;
-      errno = 0;
-      no(n, "the card hung in it, or it came to an address where nothing is");
-      return NATIVE_HUNG;
-    }
+  if (__atomic_load_n(fence, __ATOMIC_ACQUIRE) != q->number && !over(n, q->done, 0)) return NATIVE_BUSY;
+  // (What's given up is over, too, and the card may write its fence after the reset all the same: only its queue tells.)
+  if (banned(q)) {
+    q->busy = false;
+    errno = 0;
+    no(n, "the card hung in it, or it came to an address where nothing is");
+    return NATIVE_HUNG;
   }
   q->busy = false;
   return NATIVE_DONE;

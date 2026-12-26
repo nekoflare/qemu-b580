@@ -177,6 +177,8 @@ static inline void own_set(struct card *c, const struct engine_state *e, u32 off
 }
 
 /** Commands that set the context's registers as they are now, those a program's batch may set; how many words. */
+/** Whether a program's batch may write it. */
+bool engine_programs(struct card *c, const struct engine_state *e, u32 at);
 u32 engine_reg_commands(struct card *c, struct engine_state *e, u32 *to, u32 room);
 
 // ---------------------------------------------------------------- record.c

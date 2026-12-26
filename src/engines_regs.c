@@ -27,6 +27,7 @@ static const struct range PROGRAMS[] = {
     {0x0c0, 0x0c0, true},  // INSTPM
     {0x0d8, 0x0d8, true},  // CS_DEBUG_MODE2
     {0x200, 0x204, true},  // BCS_SWCTRL, BLIT_CCTL
+    {0x21c, 0x21c, true},  // (nobody's name for it: Windows' driver sets it to 1, and a real card takes that)
     {0x290, 0x294, true},  // CS_INVOCATION_COUNT
     {0x300, 0x354, true},  // the pipeline's counts
     {0x358, 0x35c, false}, // RING_TIMESTAMP
@@ -44,8 +45,7 @@ static const struct range RENDERS[] = {
     {0x4400, 0x4414, true}, {0x5200, 0x528c, true}, {0x6204, 0x6208, true}, {0x6604, 0x6604, true},
     {0x7000, 0x7018, true}, {0x7300, 0x7304, true}, {0x731c, 0x731c, true},
 };
-static enum may may(struct card *c, const struct engine_state *e, u32 at, bool write) {
-  if (privileged(e)) return YES;
+static enum may program_may(struct card *c, const struct engine_state *e, u32 at, bool write) {
   const u32 off = at - e->info->base;
   for (u32 i = 0; i < 12; i++) {
     const u32 v = own(c, e, 0x4d0 + i * 4), size = 4u << (2 * (v & 3)), access = FIELD(v, 29, 28);
@@ -66,6 +66,8 @@ static enum may may(struct card *c, const struct engine_state *e, u32 at, bool w
   if (at == 0x6210 || at == 0x62a8) return NO;
   return NOBODY_KNOWS;
 }
+
+static enum may may(struct card *c, const struct engine_state *e, u32 at, bool write) { return privileged(e) ? YES : program_may(c, e, at, write); }
 
 /** The tiled resources' of engines that share the offsets of another: 4400, 4480 and 4580 are a class's. */
 static u32 *tiled(struct engine_state *e, u32 at) {
@@ -163,6 +165,7 @@ void engine_set(struct card *c, struct engine_state *e, u32 at, u32 v) {
   if (r->write != NULL) poke(c, at, r->write(c, r, now, old));
 }
 
+bool engine_programs(struct card *c, const struct engine_state *e, u32 at) { return program_may(c, e, at, true) == YES; }
 u32 engine_reg_commands(struct card *c, struct engine_state *e, u32 *to, u32 room) {
   u32 n = 0;
   // Tiled resources' own tables: what switches them on (the first) comes last.

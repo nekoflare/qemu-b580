@@ -438,6 +438,7 @@ enum result mi_command(struct card *c, struct engine_state *e, const u32 *w, u32
       // Bit 17: the render engine's own registers are this one's.
       if (w[0] & BIT(17) && at >= 0x2000 && at < 0x3000) at = engine_offset(e, at, true);
       engine_set(c, e, at, w[i + 1]);
+      if (engine_programs(c, e, at)) host_heard(c, e, (const u32[]){0x11000001, at, w[i + 1]}, 3);
     }
     return DONE;
   }

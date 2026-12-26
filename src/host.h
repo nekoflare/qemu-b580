@@ -23,6 +23,13 @@ bool host_open(struct card *c, u64 bytes);
 u8 *host_vram(struct card *c);
 /** Whether a batch in the context's own space goes there. It may only be asked where the ring starts one. */
 bool host_takes(struct card *c, struct engine_state *e, u64 batch);
+/**
+ * A command that changes the context's state was carried out here, out of the ring or a batch of the kernel's: Windows' driver sets bases there
+ * for its next batch. The real card has the context, and hears of it with that batch.
+ */
+void host_heard(struct card *c, struct engine_state *e, const u32 *words, u32 n);
+/** Something was drawn, dispatched or copied here, though there's a card for it. */
+void host_not(struct card *c);
 /** Gives it there; MORE, until it's done. */
 enum result host_batch(struct card *c, struct engine_state *e, u64 batch);
 /** It has a batch of the engine's. */
