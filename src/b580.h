@@ -150,8 +150,8 @@ typedef const char *who_t;
 
 /** Video memory: 12 GiB, or what --vram says. All of BAR 2, which is larger, is in the same file, and QEMU maps that: the CPU's accesses never come here. */
 extern u64 VRAM;
-/** Its uppermost parts: compression's state, then the GGTT's table, then stolen memory. */
-#define VRAM_CCS (VRAM - 72 * MIB)
+/** Its uppermost parts: compression's state (a byte for 512, which drivers know without asking), then the GGTT's table, then stolen memory. */
+#define VRAM_CCS (VRAM_GSM - VRAM / 512)
 #define VRAM_GSM (VRAM - 48 * MIB)
 #define VRAM_DSM (VRAM - 40 * MIB)
 

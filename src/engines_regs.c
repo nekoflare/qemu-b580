@@ -165,11 +165,19 @@ void engine_set(struct card *c, struct engine_state *e, u32 at, u32 v) {
 
 u32 engine_reg_commands(struct card *c, struct engine_state *e, u32 *to, u32 room) {
   u32 n = 0;
+  // Tiled resources' own tables: what switches them on (the first) comes last.
+  const u32 tiled = 0x4400 + (is_copy(e) ? 0x80 : is_compute(e) ? 0x180 : 0);
+  for (u32 i = 1; i <= 6 && !is_media(e); i++) {
+    const u32 k = i % 6;
+    if (e->trtt[k] == 0) continue;
+    if (n + 3 > room) bug("a context's registers are %u words of commands", n);
+    to[n++] = 0x11000001, to[n++] = tiled + k * 4, to[n++] = e->trtt[k];
+  }
   if (e->fence[0] | e->fence[1]) to[n++] = 0x61090001, to[n++] = e->fence[0], to[n++] = e->fence[1];
   for (u32 k = 0; k < COUNT(PROGRAMS) + COUNT(RENDERS); k++) {
     const bool own_one = k < COUNT(PROGRAMS);
     const struct range *range = own_one ? &PROGRAMS[k] : &RENDERS[k - COUNT(PROGRAMS)];
-    if (!range->written || (!own_one && !is_render(e))) continue;
+    if (!range->written || (!own_one && (!is_render(e) || range->from == 0x4400))) continue;
     for (u32 at = range->from; at <= range->to; at += 4) {
       const u32 reg = own_one ? e->info->base + at : at;
       const struct reg *r = reg_find(c, reg);

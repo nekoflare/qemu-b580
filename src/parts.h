@@ -155,6 +155,8 @@ void render_save(struct card *c, enum engine e, void *to);
 void render_load(struct card *c, enum engine e, const void *from);
 /** Commands that say all of an engine's state as it is now, for record.c; how many words. */
 u32 render_state_commands(struct card *c, enum engine e, u32 *to, u32 room);
+/** What a command of the 3D pipeline's or of compute's says is kept, and nothing is done. */
+void render_told(struct card *c, enum engine e, const u32 *words, u32 n);
 /** Draws and dispatches so far. */
 u64 render_draws(struct card *c, enum engine e);
 

@@ -141,7 +141,8 @@ print("""// The commands of client 3 there are. Made by tools/packets.py from Me
 #include "render.h"
 
 const struct packet PACKETS[] = {""")
-rows = []
+# (Of Intel's driver for Windows, which Mesa has no name for: part of a context's state, that's all that's known.)
+rows = [(0x7873, 3, "3DSTATE 7873")]
 for (tag, name), e in ALL.items():
     if tag != "instruction" or name == "3DPRIMITIVE_EXTENDED" or name.startswith("3DSTATE_SO_BUFFER_INDEX") and name[-1] not in "0123":
         continue

@@ -438,6 +438,22 @@ static void barrier(struct context *x, const u32 *w) {
 
 // ---------------------------------------------------------------- commands
 
+void render_told(struct card *c, enum engine e, const u32 *words, u32 n) {
+  static u32 whole[600];
+  struct context *const x = &c->render->contexts[e];
+  const u32 op = words[0] >> 16;
+  const bool nothing = op == 0xac00 || op == 0x610b || (op & 0xfffc) == (OP_CW & 0xfffc) || (op & 0xff00) == 0x7b00 || (op & 0xff00) == 0x7c00;
+  if (nothing) return;
+  const int p = place_of(op);
+  if (p < 0) return say(c, UNKNOWN, "%s: command %08x of client 3 isn't known, and a context may miss it that's made of this one", ENGINE[e].name, words[0]);
+  if (x->state.magic != MAGIC) x->state.magic = MAGIC;
+  if (PACKETS[p].words > n) {
+    memset(whole, 0, sizeof whole);
+    memcpy(whole, words, n * 4);
+    words = whole;
+  }
+  keep(x, words, n);
+}
 enum result render_command(struct card *c, const struct job *j, const u32 *words, u32 n) {
   struct render *r = c->render;
   struct context *x = &r->contexts[j->engine];

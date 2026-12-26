@@ -18,7 +18,7 @@
 # What they leave in /tmp, pictures above all, is in tmp/NAME-files then.
 # CARD_OPTIONS are the card's ("--record tmp/FOLDER"). VM_QUEUE and CARD_QUEUE, from the environment, are commands that are given the machine
 # and the card to run, and wait for their turn ("gpu.sh", where the host's GPU is for one at a time).
-# VM_MEMORY=8G, VM_CPUS=4: more than the usual. PACK=FOLDER: nothing's run, but what would be is put there (kernel, initrd, append).
+# VM_MEMORY=8G, VM_CPUS=4: more than the usual; VM_OPTIONS: more of QEMU's options. PACK=FOLDER: nothing's run, but what would be is put there (kernel, initrd, append).
 # MODULES="mei-gsc mtd-intel-dg" loads more than xe. What came of it: tmp/NAME-serial.txt (the guest's log), tmp/NAME-card.txt
 # (what the card said), tmp/NAME-monitor.ppm (what's on the monitor in the end).
 cd "$(dirname "$0")/.." || exit 1
@@ -84,7 +84,7 @@ $VM_QUEUE timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm 
   -display none -audio none -vga none -serial "file:tmp/$N-serial.txt" \
   -object memory-backend-memfd,id=ram,size="${VM_MEMORY:-4G}",share=on -device pcie-root-port,id=port1,chassis=1 \
   -device "{\"driver\":\"vfio-user-pci\",\"bus\":\"port1\",\"socket\":{\"type\":\"unix\",\"path\":\"$H/tmp/$N.sock\"}}" \
-  -drive "if=virtio,format=raw,file=tmp/$N-files.img" -kernel "$K/vmlinuz" -initrd "tmp/$N-initrd.img" \
+  -drive "if=virtio,format=raw,file=tmp/$N-files.img" ${VM_OPTIONS} -kernel "$K/vmlinuz" -initrd "tmp/$N-initrd.img" \
   -append "$APPEND"
 E=$?; kill $WATCH 2>/dev/null; [ $E != 124 ] || echo "it hadn't ended after $S s"
 kill $CARD 2>/dev/null; wait $JOB; trap - EXIT

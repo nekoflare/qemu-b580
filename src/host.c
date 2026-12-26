@@ -28,7 +28,14 @@ struct extents {
   u32 n, room, tables;
   /** Of each level one that leads nowhere, as it was found; ONES: none was. */
   u64 nowhere[5];
+  /** Tables that were read, in that order. */
+  u64 *read;
+  u32 read_n, read_room;
 };
+/** For so many of a context's first batches what they tell it is followed, as far as so many commands: it takes the CPU a while. */
+enum { TOLD_BATCHES = 64, TOLD_COMMANDS = 16384 };
+/** Fewer than that the CPU reads as quickly. */
+enum { FEW_TABLES = 8 };
 enum { MOST_TABLES = 1 << 17, MOST_EXTENTS = 1 << 22 };
 struct mirror {
   /** NOBODYS: it goes with its last context. */
@@ -46,7 +53,7 @@ struct hosted {
   struct mirror *m;
   struct native_queue q;
   struct native_buffer ahead;
-  u64 used;
+  u64 used, batches;
   /** Of those that are stopped, and what its last batch was on. */
   struct hosted *next;
   enum engine on;
@@ -58,6 +65,9 @@ struct fetching {
   struct native_queue q;
   struct native_buffer pages, batch;
   u64 began, times, ns, brought;
+  /** While it's made: where the next command goes, the last one's rows, the page after its last one, and how much there is. */
+  u32 *w, *rows;
+  u64 next, to;
 };
 struct host {
   struct native n;
@@ -68,11 +78,15 @@ struct host {
   struct hosted *at[ENGINES];
   struct hosted *ending;
   struct extents next;
-  struct fetching fetch;
+  struct fetching fetch, tables;
   struct native_piece *pieces;
   u32 pieces_room;
   u32 marks;
   u64 ahead;
+  /** The tables that were brought, whose they are, and how far a walk has come in them. */
+  const u64 *ahead_of;
+  u32 ahead_n, ahead_at;
+  u64 alone;
   u64 clock, batches, here, hung, mapped, looked, ns_looking, ns_waiting, since[ENGINES];
 };
 
@@ -96,6 +110,78 @@ u8 *host_vram(struct card *c) { return c->host->vram.cpu; }
 int host_file(struct card *c, u64 *offset) { return *offset = c->host->vram.offset, c->host->n.fd; }
 u64 host_ticks_ahead(struct card *c) { return c->host != NULL ? c->host->ahead : 0; }
 
+// ------------------------------------------- video memory, brought by the card
+
+enum { VIDEO_AT = 40, PAGES_AT = 41, BATCH_AT = 42, FENCES_AT = 43 };
+/** A buffer that has so much room at least, at its place. */
+static bool room_for(struct host *h, struct fetching *f, struct native_buffer *b, u64 bytes, int at) {
+  if (b->bytes >= bytes) return true;
+  const struct native_piece none = {.what = NATIVE_NOTHING, .va = 1ull << at, .bytes = b->bytes};
+  if (b->bytes != 0) native_map(&f->s, &none, 1), native_buffer_free(&h->n, b);
+  bytes = (bytes + bytes / 2 + NATIVE_PAGES - 1) & ~(NATIVE_PAGES - 1);
+  if (!native_buffer_new(&h->n, b, bytes, false)) return false;
+  return native_map(&f->s, &(struct native_piece){NATIVE_BUFFER, NATIVE_SNOOPED, false, b->handle, 0, 1ull << at, bytes}, 1);
+}
+static bool fetch_new(struct host *h, struct fetching *f) {
+  // (By an entry with compression on what's compressed is read as it was before that; what isn't, as it is. So does Linux, xe_migrate.c.)
+  const struct native_piece video = {NATIVE_BUFFER, 9, true, h->vram.handle, 0, 1ull << VIDEO_AT, h->vram.bytes};
+  return native_space_new(&h->n, &f->s, 1ull << FENCES_AT, false) && native_map(&f->s, &video, 1) && native_queue_new(&f->s, &f->q, NATIVE_COPY);
+}
+/** For so many pages at the most. false: it can't be (told), now or ever. */
+static bool bring_new(struct card *c, struct fetching *f, u64 pages) {
+  struct host *const h = c->host;
+  if (f->never) return false;
+  if (!f->there) f->there = fetch_new(h, f), f->never = !f->there;
+  if (f->never || !room_for(h, f, &f->pages, pages * PAGE, PAGES_AT) || !room_for(h, f, &f->batch, pages * 40 + 64, BATCH_AT)) {
+    say(c, UNKNOWN, "the host's card brings nothing out of its memory: %s. The CPU reads it, which is slow", h->n.why);
+    f->never = true;
+    return false;
+  }
+  f->w = (u32 *)(void *)f->batch.cpu;
+  f->rows = NULL;
+  f->next = ~0ull;
+  f->to = 0;
+  return true;
+}
+/** One more page; gives where it will be. XY_FAST_COPY_BLT, of rows of a page each: pages that follow each other are one. */
+static const u8 *bring(struct fetching *f, u64 from) {
+  if (from == f->next && *f->rows >> 16 < 16384) *f->rows += 1 << 16;
+  else {
+    const u64 a = (1ull << PAGES_AT) + f->to, b = (1ull << VIDEO_AT) + from;
+    const u32 copy[10] = {0x50800008, 3 << 24 | PAGE, 0, 1 << 16 | PAGE / 4, (u32)a, (u32)(a >> 32), 0, PAGE, (u32)b, (u32)(b >> 32)};
+    memcpy(f->w, copy, sizeof copy);
+    f->rows = f->w + 3;
+    f->w += 10;
+  }
+  f->next = from + PAGE;
+  f->to += PAGE;
+  return f->pages.cpu + f->to - PAGE;
+}
+static bool bring_all(struct card *c, struct fetching *f) {
+  if (f->to == 0) return true;
+  *f->w = 0x05000000;
+  f->began = now_ns(c);
+  f->brought += f->to;
+  if (native_give(&f->q, 1ull << BATCH_AT)) return true;
+  say(c, UNKNOWN, "the host's card doesn't bring what's in its memory: %s", c->host->n.why);
+  f->never = true;
+  return false;
+}
+static bool brought(struct card *c, struct fetching *f, bool wait) {
+  if (!f->q.busy) return true;
+  enum native_end r;
+  do r = native_look(&f->q);
+  while (r == NATIVE_BUSY && wait);
+  if (r == NATIVE_BUSY) return false;
+  if (r != NATIVE_DONE) {
+    say(c, UNKNOWN, "the host's card doesn't bring what's in its memory any more: %s", c->host->n.why);
+    f->never = true;
+  }
+  f->times++;
+  f->ns += now_ns(c) - f->began;
+  return true;
+}
+
 // ------------------------------------------------------------------ tables
 
 static void add(struct extents *x, struct extent e) {
@@ -116,6 +202,8 @@ static u16 pat_there(struct card *c, u64 e, int level, bool ours) {
   const u32 value = gt_pat(c, e, level);
   // (xe has the machine's memory snooped, and not compressed.)
   if (ours && ((value & 3) == 0 || (value & BIT(9)))) return NATIVE_SNOOPED;
+  // (What's for the display stays in the L3 until the driver has that flushed, by a register that's here: so it doesn't go there at all.)
+  if ((value >> 4 & 3) == 1) return value & BIT(9) ? 12 : 3;
   for (u16 i = 0; i < COUNT(PAT); i++)
     if (PAT[i] == value && value != 0) return i;
   return ours ? NATIVE_SNOOPED : value & BIT(9) ? 9 : NATIVE_PLAIN;
@@ -144,17 +232,47 @@ static void leaf(struct card *c, struct extents *x, u64 va, u64 e, int level) {
   }
   add(x, n);
 }
+/**
+ * What the last walk through a space read, the card brings here all at once, and this one finds it where it comes by it, in the same order but
+ * for what's new. What isn't among that is read from its memory.
+ */
+static void tables_ahead(struct card *c, const struct extents *was) {
+  struct host *const h = c->host;
+  h->ahead_n = h->ahead_at = 0;
+  if (was->read_n < FEW_TABLES || !bring_new(c, &h->tables, was->read_n)) return;
+  for (u32 i = 0; i < was->read_n; i++) bring(&h->tables, was->read[i]);
+  if (!bring_all(c, &h->tables) || !brought(c, &h->tables, true) || h->tables.never) return;
+  h->ahead_of = was->read;
+  h->ahead_n = was->read_n;
+}
+static void table_out(struct card *c, struct extents *x, u64 *to, u64 table) {
+  struct host *const h = c->host;
+  h->looked++;
+  if (x->read_n == x->read_room) {
+    x->read_room = x->read_room == 0 ? 256 : x->read_room * 2;
+    x->read = realloc(x->read, x->read_room * sizeof *x->read);
+    if (x->read == NULL) bug("no memory");
+  }
+  x->read[x->read_n++] = table;
+  for (u32 i = h->ahead_at; i < h->ahead_n && i < h->ahead_at + 64; i++)
+    if (h->ahead_of[i] == table) {
+      memcpy(to, h->tables.pages.cpu + (u64)i * PAGE, PAGE);
+      h->ahead_at = i + 1;
+      return;
+    }
+  h->alone++;
+  mem_out(c, to, h->vram.cpu + table, PAGE);
+}
 /** false: there are more tables than anybody has, or they lead to themselves. */
 static bool tables(struct card *c, struct extents *x, u64 table, u64 va, int level) {
   u64 t[512] __attribute__((aligned(64)));
   if (level == 4) {
-    x->tables = 0;
+    x->tables = x->read_n = 0;
     memset(x->nowhere, 0xff, sizeof x->nowhere);
   }
   if (table + PAGE > VRAM_CCS || table == x->nowhere[level]) return true;
   if (++x->tables > MOST_TABLES || x->n > MOST_EXTENTS) return false;
-  mem_out(c, t, c->host->vram.cpu + table, PAGE);
-  c->host->looked++;
+  table_out(c, x, t, table);
   // One page, or one table, 512 times: drivers have that wherever there's nothing, all the way down, so that what comes there hurts nobody.
   u64 differ = 0;
   for (u32 i = 1; i < 512; i++) differ |= t[i] ^ t[0];
@@ -234,6 +352,7 @@ static bool follow(struct card *c, struct mirror *m) {
   struct host *const h = c->host;
   const u64 began = now_ns(c);
   h->next.n = 0;
+  tables_ahead(c, &m->is);
   bool good = tables(c, &h->next, m->root, 0, 4);
   if (!good) say(c, WRONG, "the page tables at %llx have no end", (unsigned long long)m->root);
   good = good && possible(c, m, &h->next);
@@ -258,6 +377,7 @@ static bool follow(struct card *c, struct mirror *m) {
 static void space_free(struct mirror *m) {
   native_space_free(&m->s);
   free(m->is.all);
+  free(m->is.read);
   free(m);
 }
 static void context_free(struct host *h, struct hosted *x) {
@@ -327,7 +447,7 @@ static struct mirror *space_of(struct card *c, u64 root) {
   struct mirror *m = calloc(1, sizeof *m);
   if (m == NULL) bug("no memory");
   *m = (struct mirror){.root = root, .used = ++h->clock};
-  h->next.n = 0;
+  h->next.n = h->ahead_n = 0;
   tables(c, &h->next, root, 0, 4);
   for (u32 i = 0; i < COUNT(PLACES); i++) {
     m->place = PLACES[i];
@@ -362,7 +482,6 @@ static struct hosted *context_new(struct card *c, struct engine_state *e, struct
   m->contexts++;
   h->contexts[place] = x;
   if (native_queue_new(&m->s, &x->q, is_render(e) ? NATIVE_RENDER : is_compute(e) ? NATIVE_COMPUTE : NATIVE_COPY)) {
-    if (is_copy(e)) return x;
     if (native_buffer_new(&h->n, &x->ahead, NATIVE_PAGES, false)) {
       const struct native_piece there = {
           NATIVE_BUFFER, NATIVE_SNOOPED, false, x->ahead.handle, 0, m->place + (1 + x->q.slot) * NATIVE_PAGES, NATIVE_PAGES};
@@ -406,20 +525,44 @@ bool host_takes(struct card *c, struct engine_state *e, u64 batch) {
   const struct hosted *const x = find(h, e);
   if (x != NULL && x->lrca == e->lrca && x->class == e->info->guc_class && x->m->root == e->space.root) return true;
   // (A driver makes contexts of a copy of another one's image. What that one was told by batches that went to the host's card isn't in it.)
-  if (x != NULL && x->lrca != e->lrca)
-    say(c, UNKNOWN, "%s: the context at %08x is a copy of the one at %08x, whose state the host's card has: it begins with what that one had before",
+  if (x != NULL && x->lrca != e->lrca && x->batches > TOLD_BATCHES)
+    say(c, UNKNOWN, "%s: the context at %08x is a copy of the one at %08x, whose state the host's card has: it begins with what that one had after its first batches",
         e->info->name, e->lrca, x->lrca);
   e->hosted = 0;
   if (has_work(c, e, batch)) return true;
   h->here++;
   return false;
 }
+/**
+ * Follows what a batch tells its context, without doing anything, as only the real card has its state otherwise. Drivers make new contexts of
+ * the image of one that has run (Windows' has its first one tell the card all there is, and copies that), and one whose queue is lost begins
+ * anew by it, too.
+ */
+static void told(struct card *c, struct engine_state *e, u64 at) {
+  static u32 w[WORDS];
+  for (u32 n = 0; n < TOLD_COMMANDS; n++) {
+    const struct place from = {at, false};
+    if (!engine_read(c, e, from, w, 4, "a look ahead")) return;
+    const u32 client = w[0] >> 29, op = FIELD(w[0], 28, 23), many = command_length(w[0]);
+    if (many == 0 || many > WORDS) return;
+    const bool state = client == 3 && !is_copy(e) && w[0] >> 24 != 0x7a && w[0] >> 24 != 0x7b;
+    if (many > 1 && (state || (client == 0 && (op == 0x22 || op == 0x31))) && !engine_read(c, e, from, w, many * 4, "a look ahead")) return;
+    if (state) render_told(c, e->id, w, many);
+    else if (client == 0 && op == 0x22) mi_command(c, e, w, many);
+    else if (client == 0 && op == 0x0a) return;
+    else if (client == 0 && op == 0x31) {
+      if (many != 3 || !(w[0] & BIT(8)) || (w[0] & BIT(22))) return;
+      at = ((u64)w[2] << 32 | w[1]) & 0xfffffffffffcull;
+      continue;
+    }
+    at += many * 4;
+  }
+}
 /** What the context was told goes ahead of its first batch there, and a jump to that. */
 static u64 ahead_of(struct card *c, struct engine_state *e, struct hosted *x, u64 batch) {
-  if (is_copy(e)) return batch;
   u32 *const w = (u32 *)(void *)x->ahead.cpu;
   const u32 room = NATIVE_PAGES / 4 - 300;
-  u32 n = render_state_commands(c, e->id, w, room);
+  u32 n = is_copy(e) ? 0 : render_state_commands(c, e->id, w, room);
   n += engine_reg_commands(c, e, w + n, room - n);
   w[n++] = 0x18800101, w[n++] = (u32)batch, w[n++] = (u32)(batch >> 32);
   return x->m->place + (1 + x->q.slot) * NATIVE_PAGES;
@@ -437,6 +580,7 @@ enum result host_batch(struct card *c, struct engine_state *e, u64 batch) {
       from = ahead_of(c, e, x, batch);
     }
     x->used = ++h->clock;
+    if (x->batches++ < TOLD_BATCHES) told(c, e, batch);
     e->hosted = x->mark;
     if (!native_give(&x->q, from)) {
       say(c, UNKNOWN, "%s: the host's card doesn't take a batch: %s", e->info->name, h->n.why);
@@ -487,90 +631,28 @@ void host_guest_goes(struct card *c) {
 }
 // ----------------------------------------------------------------- pictures
 
-enum { VIDEO_AT = 40, PAGES_AT = 41, BATCH_AT = 42, FENCES_AT = 43 };
-/** A buffer that has so much room at least, at its place. */
-static bool room_for(struct host *h, struct native_buffer *b, u64 bytes, int at) {
-  struct fetching *const f = &h->fetch;
-  if (b->bytes >= bytes) return true;
-  const struct native_piece none = {.what = NATIVE_NOTHING, .va = 1ull << at, .bytes = b->bytes};
-  if (b->bytes != 0) native_map(&f->s, &none, 1), native_buffer_free(&h->n, b);
-  bytes = (bytes + bytes / 2 + NATIVE_PAGES - 1) & ~(NATIVE_PAGES - 1);
-  if (!native_buffer_new(&h->n, b, bytes, false)) return false;
-  return native_map(&f->s, &(struct native_piece){NATIVE_BUFFER, NATIVE_SNOOPED, false, b->handle, 0, 1ull << at, bytes}, 1);
-}
-static bool fetch_new(struct host *h) {
-  struct fetching *const f = &h->fetch;
-  // (By an entry with compression on what's compressed is read as it was before that; what isn't, as it is. So does Linux, xe_migrate.c.)
-  const struct native_piece video = {NATIVE_BUFFER, 9, true, h->vram.handle, 0, 1ull << VIDEO_AT, h->vram.bytes};
-  return native_space_new(&h->n, &f->s, 1ull << FENCES_AT, false) && native_map(&f->s, &video, 1) && native_queue_new(&f->s, &f->q, NATIVE_COPY);
-}
 bool host_fetch(struct card *c, const u8 ***at, const u32 *n, u32 lists) {
   struct host *const h = c->host;
-  struct fetching *const f = &h->fetch;
-  if (f->never) return false;
   u64 all = 0;
   for (u32 i = 0; i < lists; i++) all += n[i];
   if (all == 0) return true;
-  if (!f->there) f->there = fetch_new(h), f->never = !f->there;
-  if (f->never || !room_for(h, &f->pages, all * PAGE, PAGES_AT) || !room_for(h, &f->batch, all * 40 + 64, BATCH_AT)) {
-    say(c, UNKNOWN, "the host's card brings no pictures: %s. The CPU reads them out of its memory, which is slow", h->n.why);
-    f->never = true;
-    return false;
-  }
-  u32 *w = (u32 *)(void *)f->batch.cpu;
+  if (!bring_new(c, &h->fetch, all)) return false;
   const u8 *const video = h->vram.cpu;
-  u64 to = 0;
-  // XY_FAST_COPY_BLT, of rows of a page each: pages that follow each other are one.
-  const u8 *next = NULL;
-  u32 *rows = NULL;
   for (u32 i = 0; i < lists; i++)
-    for (u32 k = 0; k < n[i]; k++) {
-      const u8 *const from = at[i][k];
-      if (from < video || from >= video + h->vram.bytes) continue;
-      if (from == next && *rows >> 16 < 16384) *rows += 1 << 16;
-      else {
-        const u64 a = (1ull << PAGES_AT) + to, b = (1ull << VIDEO_AT) + (u64)(from - video);
-        const u32 copy[10] = {0x50800008, 3 << 24 | PAGE, 0, 1 << 16 | PAGE / 4, (u32)a, (u32)(a >> 32), 0, PAGE, (u32)b, (u32)(b >> 32)};
-        memcpy(w, copy, sizeof copy);
-        rows = &w[3];
-        w += 10;
-      }
-      next = from + PAGE;
-      at[i][k] = f->pages.cpu + to;
-      to += PAGE;
-    }
-  *w++ = 0x05000000;
-  if (to == 0) return true;
-  f->began = now_ns(c);
-  f->brought += to;
-  if (native_give(&f->q, 1ull << BATCH_AT)) return true;
-  say(c, UNKNOWN, "the host's card doesn't bring a picture: %s", h->n.why);
-  f->never = true;
-  return false;
+    for (u32 k = 0; k < n[i]; k++)
+      if (at[i][k] >= video && at[i][k] < video + h->vram.bytes) at[i][k] = bring(&h->fetch, (u64)(at[i][k] - video));
+  return bring_all(c, &h->fetch);
 }
-bool host_fetched(struct card *c, bool wait) {
-  struct fetching *const f = &c->host->fetch;
-  if (!f->q.busy) return true;
-  enum native_end r;
-  do r = native_look(&f->q);
-  while (r == NATIVE_BUSY && wait);
-  if (r == NATIVE_BUSY) return false;
-  if (r != NATIVE_DONE) {
-    say(c, UNKNOWN, "the host's card doesn't bring pictures any more: %s", c->host->n.why);
-    f->never = true;
-  }
-  f->times++;
-  f->ns += now_ns(c) - f->began;
-  return true;
-}
+bool host_fetched(struct card *c, bool wait) { return brought(c, &c->host->fetch, wait); }
 void host_summary(struct card *c) {
   const struct host *const h = c->host;
   if (h == NULL) return;
   fprintf(stderr, "the host's card had %llu batches, in %.1f ms each from being given to being done, and hung in %llu; %llu without work were done here\n",
           (unsigned long long)h->batches, h->batches > 0 ? (double)h->ns_waiting / (double)h->batches / 1e6 : 0, (unsigned long long)h->hung,
           (unsigned long long)h->here);
-  fprintf(stderr, "going through page tables took %.3f ms each time, %.0f pages of them; %llu mappings in all\n",
+  fprintf(stderr, "going through page tables took %.3f ms each time, %.0f pages of them, %.0f read by the CPU; %llu mappings in all\n",
           h->batches > 0 ? (double)h->ns_looking / (double)h->batches / 1e6 : 0, h->batches > 0 ? (double)h->looked / (double)h->batches : 0,
+          h->batches > 0 ? (double)h->alone / (double)h->batches : 0,
           (unsigned long long)h->mapped);
   const struct fetching *const f = &h->fetch;
   if (f->times > 0)
