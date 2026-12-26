@@ -14,10 +14,10 @@
 // that has, are carried out here: their state is in the context's image then,
 // which drivers make other contexts of.
 #pragma once
-#include "engines.h"
-#include "native.h"
+#include "parts.h"
 
 struct host;
+struct engine_state;
 /** Before all else: video memory is made there. false: it can't be (told). */
 bool host_open(struct card *c, u64 bytes);
 u8 *host_vram(struct card *c);
@@ -34,6 +34,8 @@ bool host_busy(struct card *c, const struct engine_state *e);
 void host_stop(struct card *c, struct engine_state *e);
 bool host_ended(struct card *c);
 bool host_ending(const struct card *c, enum engine e);
+/** Whether something was stopped by a reset, and isn't gone yet. */
+bool host_resets(struct card *c);
 /** The card is reset, and has no contexts any more. */
 void host_reset(struct card *c);
 /** Some of the guest's memory is about to be somewhere else in this process, or gone. */
@@ -42,4 +44,11 @@ void host_guest_goes(struct card *c);
 int host_file(struct card *c, u64 *offset);
 /** How far its clock is ahead of the card's here, in ticks: batches read that one. */
 u64 host_ticks_ahead(struct card *c);
+/**
+ * Pages of video memory that somebody here is to look at, all at once, whatever form the card has them in: it brings them into this
+ * process's memory. *at[i], where they are in host_vram(), become where they will be once host_fetched() says so; one fetch at a time.
+ * false: they stay where they are, which the CPU reads slowly.
+ */
+bool host_fetch(struct card *c, const u8 ***at, const u32 *n, u32 lists);
+bool host_fetched(struct card *c, bool wait);
 void host_summary(struct card *c);

@@ -169,7 +169,8 @@ static void by_chance(u32 rounds) {
       if (right == NULL || w != width || h != height) bug("it's dark");
       const size_t n = (size_t)w * h;
       check(alike(right, display_picture(c, &w, &h), n, &at), "pixel %zu,%zu of a picture is wrong: round %u, seed %llu", at % w, at / w, round, (unsigned long long)began);
-      const u32 *is = display_look(c, &w, &h, &changed);
+      bool later;
+      const u32 *is = display_look(c, &w, &h, &changed, &later);
       check(alike(right, is, n, &at), "pixel %zu,%zu isn't right after a change (%s): round %u, look %u, seed %llu", at % w, at / w, what, round, look,
             (unsigned long long)began);
       for (u32 y = 0; y < h && look > 0; y++) {

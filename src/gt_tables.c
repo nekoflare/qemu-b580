@@ -222,7 +222,7 @@ static bool ggtt_copy(struct card *c, u32 at, u8 *bytes, u64 n, bool write, who_
     if (write)
       memcpy(p + skip, bytes, part);
     else
-      memcpy(bytes, p + skip, part);
+      mem_out(c, bytes, p + skip, part);
     at += (u32)part;
     bytes += part;
     n -= part;
@@ -237,7 +237,7 @@ bool ggtt_look(struct card *c, u32 at, void *to, u64 n) {
     const u8 *p = e & 1 ? ggtt_lead(c, a, e, false, "whoever looks on") : NULL;
     if (p == NULL) return false;
     part = n - done < PAGE - skip ? n - done : PAGE - skip;
-    memcpy((u8 *)to + done, p + skip, part);
+    mem_out(c, (u8 *)to + done, p + skip, part);
   }
   return true;
 }

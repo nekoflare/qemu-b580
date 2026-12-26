@@ -34,8 +34,11 @@ int main(void) {
   words("/in/options", options, sizeof options);
   setenv("NO_COLOR", "1", 1);
   setvbuf(stdout, NULL, _IOLBF, 0);
-  char *card[32] = {"/b580", "--native", "--verbose"};
-  int n = 3;
+  // (A window nobody sees, for what it takes; and a picture of what's on the monitor when the inner one asks for it.)
+  setenv("SDL_VIDEO_DRIVER", "dummy", 1);
+  setenv("SDL_RENDER_DRIVER", "software", 1);
+  char *card[32] = {"/b580", "--native", "--verbose", "--window", "--picture", "/tmp/inner.ppm"};
+  int n = 6;
   for (char *w = strtok(options, " "); w != NULL && n < 30; w = strtok(NULL, " ")) card[n++] = w;
   card[n] = "/in/card";
   const int disk = open("/in/disk", O_RDWR | O_CREAT, 0644);
@@ -71,7 +74,12 @@ int main(void) {
       if (f == NULL) continue;
       static char line[1000];
       fseek(f, logs[k].at, SEEK_SET);
-      while (fgets(line, sizeof line, f) != NULL && strchr(line, '\n') != NULL) printf("%s: %s", logs[k].who, line), logs[k].at = ftell(f);
+      while (fgets(line, sizeof line, f) != NULL && strchr(line, '\n') != NULL) {
+        printf("%s: %s", logs[k].who, line);
+        logs[k].at = ftell(f);
+        // (Kept: it writes another one as it ends, when the monitor is dark.)
+        if (k == 0 && strstr(line, "a picture, please") != NULL) kill(b580, SIGUSR1), usleep(500000), rename("/tmp/inner.ppm", "/tmp/monitor.ppm");
+      }
       fclose(f);
     }
     fflush(stdout);

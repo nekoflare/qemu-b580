@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /** Six nodes of four banks of L3; 20 cores in five groups. */
 enum { NODES = 0x3f, BANKS = 0xf, CORES = 0xfffff, CORES_A_GROUP = 4 };
@@ -181,6 +182,9 @@ static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
     for (enum engine e = 0; e < ENGINES; e++)
       if ((ENGINE[e].domain >= MEDIA) == (gt == 1) && (now >> RESETS[e] & 1)) engine_kill(c, e);
   if ((now & 9) != 0) (gt == 0 ? guc_reset : guc_reset_media)(c, (now & 1) != 0);
+  // (A driver waits for a reset of all of it for 5 ms, by its clock: so it's this write that takes as long as it takes.)
+  if (now & 1)
+    for (const u64 since = now_ns(c); host_resets(c) && now_ns(c) - since < 3000 * MS;) usleep(100);
   never(c, reset_ends, (void *)(uintptr_t)r->at);
   later(c, now & 1 ? 100 * US : 10 * US, reset_ends, (void *)(uintptr_t)r->at);
   return now | old;

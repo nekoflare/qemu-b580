@@ -116,6 +116,8 @@ struct display {
   struct monitor *monitor;
   u32 *picture;
   size_t picture_size;
+  /** The host's card is bringing a picture's pages (host.c). */
+  bool fetching;
   /** display_picture.c's: what it was made of. */
   struct looked *looked;
   char status[200];

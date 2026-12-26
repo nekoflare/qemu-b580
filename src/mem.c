@@ -12,6 +12,9 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __x86_64__
+#include <smmintrin.h>
+#endif
 
 u64 VRAM = 12 * GIB;
 struct piece {
@@ -52,6 +55,33 @@ void mem_new(struct card *c) {
     m->vram = host_vram(c);
   }
   tables_new(c);
+}
+#ifdef __x86_64__
+__attribute__((target("sse4.1"))) static void lines_out(u8 *to, const u8 *from, u64 n) {
+  for (u64 i = 0; i < n; i += 64) {
+    __m128i *const f = (__m128i *)(uintptr_t)(from + i), *const t = (__m128i *)(void *)(to + i);
+    const __m128i one = _mm_stream_load_si128(f), two = _mm_stream_load_si128(f + 1), three = _mm_stream_load_si128(f + 2), four = _mm_stream_load_si128(f + 3);
+    _mm_storeu_si128(t, one), _mm_storeu_si128(t + 1, two), _mm_storeu_si128(t + 2, three), _mm_storeu_si128(t + 3, four);
+  }
+}
+#endif
+void mem_out(struct card *c, void *to, const u8 *from, u64 n) {
+#ifdef __x86_64__
+  const struct memory *m = c->mem;
+  if (c->host != NULL && from >= m->vram && from < m->vram + VRAM && __builtin_cpu_supports("sse4.1")) {
+    // (Whole lines are read at once; of one that's needed in part, all of it.)
+    const u8 *const begin = (const u8 *)((uintptr_t)from & ~63ull), *const end = (const u8 *)(((uintptr_t)from + n + 63) & ~63ull);
+    if (begin == from && end == from + n) return lines_out(to, from, n);
+    for (const u8 *at = begin; at < end; at += 64) {
+      u8 line[64];
+      const u8 *const a = at < from ? from : at, *const b = at + 64 > from + n ? from + n : at + 64;
+      lines_out(line, at, 64);
+      memcpy((u8 *)to + (a - from), line + (a - at), (size_t)(b - a));
+    }
+    return;
+  }
+#endif
+  memcpy(to, from, n);
 }
 u8 *mem_table(struct card *c) { return c->mem->table; }
 int mem_fd(struct card *c) { return c->mem->fd; }

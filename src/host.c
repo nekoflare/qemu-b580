@@ -1,4 +1,6 @@
 #include "host.h"
+#include "engines.h"
+#include "native.h"
 #include "render.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +51,14 @@ struct hosted {
   struct hosted *next;
   enum engine on;
 };
+/** What brings pages here: an address space with all of video memory in it, and a copy engine's queue. */
+struct fetching {
+  bool there, never;
+  struct native_space s;
+  struct native_queue q;
+  struct native_buffer pages, batch;
+  u64 began, times, ns, brought;
+};
 struct host {
   struct native n;
   struct native_buffer vram;
@@ -58,6 +68,7 @@ struct host {
   struct hosted *at[ENGINES];
   struct hosted *ending;
   struct extents next;
+  struct fetching fetch;
   struct native_piece *pieces;
   u32 pieces_room;
   u32 marks;
@@ -84,21 +95,6 @@ bool host_open(struct card *c, u64 bytes) {
 u8 *host_vram(struct card *c) { return c->host->vram.cpu; }
 int host_file(struct card *c, u64 *offset) { return *offset = c->host->vram.offset, c->host->n.fd; }
 u64 host_ticks_ahead(struct card *c) { return c->host != NULL ? c->host->ahead : 0; }
-
-/** A page of tables out of video memory: it isn't cached, and read 16 bytes at a time that would take 30 times as long. */
-#ifdef __x86_64__
-#include <smmintrin.h>
-__attribute__((target("sse4.1"))) static void table_out(u64 *to, const u64 *from) {
-  __m128i *const t = (__m128i *)(void *)to, *const f = (__m128i *)(uintptr_t)from;
-  for (u32 i = 0; i < 256; i += 4) {
-    const __m128i one = _mm_stream_load_si128(f + i), two = _mm_stream_load_si128(f + i + 1), three = _mm_stream_load_si128(f + i + 2),
-                  four = _mm_stream_load_si128(f + i + 3);
-    _mm_store_si128(t + i, one), _mm_store_si128(t + i + 1, two), _mm_store_si128(t + i + 2, three), _mm_store_si128(t + i + 3, four);
-  }
-}
-#else
-static void table_out(u64 *to, const u64 *from) { memcpy(to, from, PAGE); }
-#endif
 
 // ------------------------------------------------------------------ tables
 
@@ -157,7 +153,7 @@ static bool tables(struct card *c, struct extents *x, u64 table, u64 va, int lev
   }
   if (table + PAGE > VRAM_CCS || table == x->nowhere[level]) return true;
   if (++x->tables > MOST_TABLES || x->n > MOST_EXTENTS) return false;
-  table_out(t, (const u64 *)(const void *)(c->host->vram.cpu + table));
+  mem_out(c, t, c->host->vram.cpu + table, PAGE);
   c->host->looked++;
   // One page, or one table, 512 times: drivers have that wherever there's nothing, all the way down, so that what comes there hurts nobody.
   u64 differ = 0;
@@ -173,7 +169,7 @@ static bool tables(struct card *c, struct extents *x, u64 table, u64 va, int lev
       u64 small[32];
       const u64 of = e & 0xfffffffffff00ull;
       if (of + sizeof small > VRAM_CCS) continue;
-      memcpy(small, c->host->vram.cpu + of, sizeof small);
+      mem_out(c, small, c->host->vram.cpu + of, sizeof small);
       for (u32 k = 0; k < 32; k++)
         if (small[k] & 1)
           for (u32 p = 0; p < 16; p++) leaf(c, x, at + k * 65536ull + p * PAGE, (small[k] & ~0xf000ull) | p * PAGE, 0);
@@ -304,6 +300,7 @@ bool host_ended(struct card *c) {
   }
   return h->ending == NULL;
 }
+bool host_resets(struct card *c) { return c->host != NULL && c->host->ending != NULL && !host_ended(c); }
 bool host_ending(const struct card *c, enum engine e) {
   if (c->host != NULL)
     for (const struct hosted *x = c->host->ending; x != NULL; x = x->next)
@@ -488,6 +485,84 @@ void host_guest_goes(struct card *c) {
     if (n != 0 && !native_map(&m->s, h->pieces, n)) say(c, UNKNOWN, "the host's card keeps memory of the guest's that's gone: %s", h->n.why);
   }
 }
+// ----------------------------------------------------------------- pictures
+
+enum { VIDEO_AT = 40, PAGES_AT = 41, BATCH_AT = 42, FENCES_AT = 43 };
+/** A buffer that has so much room at least, at its place. */
+static bool room_for(struct host *h, struct native_buffer *b, u64 bytes, int at) {
+  struct fetching *const f = &h->fetch;
+  if (b->bytes >= bytes) return true;
+  const struct native_piece none = {.what = NATIVE_NOTHING, .va = 1ull << at, .bytes = b->bytes};
+  if (b->bytes != 0) native_map(&f->s, &none, 1), native_buffer_free(&h->n, b);
+  bytes = (bytes + bytes / 2 + NATIVE_PAGES - 1) & ~(NATIVE_PAGES - 1);
+  if (!native_buffer_new(&h->n, b, bytes, false)) return false;
+  return native_map(&f->s, &(struct native_piece){NATIVE_BUFFER, NATIVE_SNOOPED, false, b->handle, 0, 1ull << at, bytes}, 1);
+}
+static bool fetch_new(struct host *h) {
+  struct fetching *const f = &h->fetch;
+  // (By an entry with compression on what's compressed is read as it was before that; what isn't, as it is. So does Linux, xe_migrate.c.)
+  const struct native_piece video = {NATIVE_BUFFER, 9, true, h->vram.handle, 0, 1ull << VIDEO_AT, h->vram.bytes};
+  return native_space_new(&h->n, &f->s, 1ull << FENCES_AT, false) && native_map(&f->s, &video, 1) && native_queue_new(&f->s, &f->q, NATIVE_COPY);
+}
+bool host_fetch(struct card *c, const u8 ***at, const u32 *n, u32 lists) {
+  struct host *const h = c->host;
+  struct fetching *const f = &h->fetch;
+  if (f->never) return false;
+  u64 all = 0;
+  for (u32 i = 0; i < lists; i++) all += n[i];
+  if (all == 0) return true;
+  if (!f->there) f->there = fetch_new(h), f->never = !f->there;
+  if (f->never || !room_for(h, &f->pages, all * PAGE, PAGES_AT) || !room_for(h, &f->batch, all * 40 + 64, BATCH_AT)) {
+    say(c, UNKNOWN, "the host's card brings no pictures: %s. The CPU reads them out of its memory, which is slow", h->n.why);
+    f->never = true;
+    return false;
+  }
+  u32 *w = (u32 *)(void *)f->batch.cpu;
+  const u8 *const video = h->vram.cpu;
+  u64 to = 0;
+  // XY_FAST_COPY_BLT, of rows of a page each: pages that follow each other are one.
+  const u8 *next = NULL;
+  u32 *rows = NULL;
+  for (u32 i = 0; i < lists; i++)
+    for (u32 k = 0; k < n[i]; k++) {
+      const u8 *const from = at[i][k];
+      if (from < video || from >= video + h->vram.bytes) continue;
+      if (from == next && *rows >> 16 < 16384) *rows += 1 << 16;
+      else {
+        const u64 a = (1ull << PAGES_AT) + to, b = (1ull << VIDEO_AT) + (u64)(from - video);
+        const u32 copy[10] = {0x50800008, 3 << 24 | PAGE, 0, 1 << 16 | PAGE / 4, (u32)a, (u32)(a >> 32), 0, PAGE, (u32)b, (u32)(b >> 32)};
+        memcpy(w, copy, sizeof copy);
+        rows = &w[3];
+        w += 10;
+      }
+      next = from + PAGE;
+      at[i][k] = f->pages.cpu + to;
+      to += PAGE;
+    }
+  *w++ = 0x05000000;
+  if (to == 0) return true;
+  f->began = now_ns(c);
+  f->brought += to;
+  if (native_give(&f->q, 1ull << BATCH_AT)) return true;
+  say(c, UNKNOWN, "the host's card doesn't bring a picture: %s", h->n.why);
+  f->never = true;
+  return false;
+}
+bool host_fetched(struct card *c, bool wait) {
+  struct fetching *const f = &c->host->fetch;
+  if (!f->q.busy) return true;
+  enum native_end r;
+  do r = native_look(&f->q);
+  while (r == NATIVE_BUSY && wait);
+  if (r == NATIVE_BUSY) return false;
+  if (r != NATIVE_DONE) {
+    say(c, UNKNOWN, "the host's card doesn't bring pictures any more: %s", c->host->n.why);
+    f->never = true;
+  }
+  f->times++;
+  f->ns += now_ns(c) - f->began;
+  return true;
+}
 void host_summary(struct card *c) {
   const struct host *const h = c->host;
   if (h == NULL) return;
@@ -497,4 +572,8 @@ void host_summary(struct card *c) {
   fprintf(stderr, "going through page tables took %.3f ms each time, %.0f pages of them; %llu mappings in all\n",
           h->batches > 0 ? (double)h->ns_looking / (double)h->batches / 1e6 : 0, h->batches > 0 ? (double)h->looked / (double)h->batches : 0,
           (unsigned long long)h->mapped);
+  const struct fetching *const f = &h->fetch;
+  if (f->times > 0)
+    fprintf(stderr, "it brought %llu pictures for the monitor, %.1f MiB each, in %.1f ms\n", (unsigned long long)f->times,
+            (double)f->brought / (double)f->times / MIB, (double)f->ns / (double)f->times / 1e6);
 }

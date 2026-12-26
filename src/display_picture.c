@@ -12,6 +12,7 @@
 // said of them; rows are computed after that, by a crew if they're many.
 #include "crew.h"
 #include "display.h"
+#include "host.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -37,11 +38,14 @@ struct surface {
   const u8 *bytes;
 };
 /** A page of the GGTT's, or NULL. (What's wrong has been said when the plane went on.) */
+static const u8 *leads(const struct surface *s, u32 at, u64 e) {
+  return (e & 3) == 3 && (e & 0xffffffffff000ull) < VRAM ? entry_shown(s->c, at, e, "the display") : NULL;
+}
 static const u8 *shown(const struct surface *s, u32 at) {
   u64 e = 0;
   if (!s->by_table) e = ggtt_peek(s->c, at / PAGE);
   else if (!ggtt_look(s->c, s->table + at / PAGE * 8, &e, 8)) return NULL;
-  return (e & 3) == 3 && (e & 0xffffffffff000ull) < VRAM ? entry_shown(s->c, at, e, "the display") : NULL;
+  return leads(s, at, e);
 }
 static struct surface surface_of(struct card *c, const struct layer *l, int layer) {
   const bool by_table = layer_by_table(l, layer);
@@ -137,7 +141,16 @@ static void find_pages(struct surface *s, struct pages *p, u32 row, u32 end, u32
     p->room = n;
     p->summed = 0;
   }
-  for (u32 i = 0; i < n; i++) p->at[i] = shown(s, (u32)(from + i) * PAGE);
+  // (A list of them that's in video memory is read a page at a time.)
+  u64 list[512];
+  for (u32 i = 0; i < n; i++) {
+    const u32 page = (u32)from + i;
+    if (!s->by_table) p->at[i] = shown(s, page * PAGE);
+    else {
+      if ((i == 0 || page % 512 == 0) && !ggtt_look(s->c, s->table + page / 512 * PAGE, list, PAGE)) memset(list, 0, sizeof list);
+      p->at[i] = leads(s, page * PAGE, list[page % 512]);
+    }
+  }
   s->first = (u32)from;
   s->n = n;
   s->pages = p->at;
@@ -504,6 +517,8 @@ struct looked {
   bool good;
   /** Registers, but the pointer's; and colors. */
   u32 words[16 + LAYERS * 12];
+  /** The same, and the pointer's, as they were when the pages were asked for that the host's card brings. */
+  u32 asked[16 + LAYERS * 12];
   struct colors colors;
   /** The pointer's: whether it's there, its size, its place, how it's turned; and the rows it was in. */
   u32 pointer[4];
@@ -544,10 +559,10 @@ static bool sums(const struct surface *s, struct pages *p, u8 *changed) {
 static void mark(u8 *rows, u32 height, i64 from, i64 end) {
   for (i64 i = from < 0 ? 0 : from; i < end && i < height; i++) rows[i] = 1;
 }
-/** Which of the screen's rows aren't as they were when somebody last looked. */
-static void what_changed(struct card *c, struct looked *was, const struct pipe *p, const struct making *m, u8 *rows) {
-  static u8 changed[PAGES];
-  u32 words[COUNT(was->words)] = {(u32)p->i, m->to.width, m->to.height, p->t.width, p->t.height, m->behind};
+/** Registers, but the pointer's, that a picture is made by. */
+static void words_of(struct card *c, const struct pipe *p, const struct making *m, u32 *words) {
+  const u32 first[6] = {(u32)p->i, m->to.width, m->to.height, p->t.width, p->t.height, m->behind};
+  memcpy(words, first, sizeof first);
   u32 n = 6;
   for (u32 s = 0; s < 2; s++)
     for (u32 k = 0; k < 3; k++) words[n++] = peek(c, 0x68100 + (u32)p->i * 0x800 + s * 0x100 + (u32[]){0x80, 0x70, 0x74}[k]);
@@ -557,6 +572,12 @@ static void what_changed(struct card *c, struct looked *was, const struct pipe *
     words[n++] = l->on;
     for (u32 k = 0; k < COUNT(those); k++) words[n++] = l->live[those[k]];
   }
+}
+/** Which of the screen's rows aren't as they were when somebody last looked. */
+static void what_changed(struct card *c, struct looked *was, const struct pipe *p, const struct making *m, u8 *rows) {
+  static u8 changed[PAGES];
+  u32 words[COUNT(was->words)] = {0};
+  words_of(c, p, m, words);
   const u32 height = m->to.height;
   if (!was->good || memcmp(words, was->words, sizeof words) != 0 || memcmp(&m->colors, &was->colors, sizeof m->colors) != 0) mark(rows, height, 0, height);
   memcpy(was->words, words, sizeof words);
@@ -603,22 +624,86 @@ static void what_changed(struct card *c, struct looked *was, const struct pipe *
   }
 }
 
-/** rows: only what has changed is made, and that says what it was; NULL: all is. */
-static const u32 *make(struct card *c, u32 *width, u32 *height, u8 *rows) {
+/** What the picture is to be made of, and where that is. false: there's nothing to be seen. */
+static bool find(struct card *c, struct making *m) {
+  struct display *d = c->display;
+  catch_up(c);
+  struct pipe *p = lit(c);
+  if (p == NULL) return false;
+  const u32 source = peek(c, 0x6001c + (u32)p->i * 0x1000);
+  m->to.width = (source >> 16) + 1, m->to.height = (source & 0xffff) + 1;
+  if (m->to.width > WIDEST || m->to.height > WIDEST) return false;
+  if (d->looked == NULL && (d->looked = calloc(1, sizeof *d->looked)) == NULL) bug("no memory for the picture");
+  struct looked *was = d->looked;
+  const u32 bottom = peek(c, 0x70034 + (u32)p->i * 0x1000);
+  m->behind = argb(0, FIELD(bottom, 29, 22), FIELD(bottom, 19, 12), FIELD(bottom, 9, 2));
+  m->seen = 0;
+  for (int i = 1; i < LAYERS; i++) {
+    if (!p->layer[i].on || !plane_drawing(c, p, i, &m->to, &m->layer[i])) continue;
+    m->seen |= BIT(i);
+    plane_pages(&m->layer[i], was->pages[i]);
+  }
+  m->covered = (m->seen & 2) && covers(&m->layer[1], &m->to);
+  if (p->layer[0].on && pointer_drawing(c, p, &m->to, &m->layer[0])) {
+    m->seen |= 1;
+    find_pages(&m->layer[0].s, &was->pages[0][0], 0, m->layer[0].width, m->layer[0].width * 4);
+  }
+  return true;
+}
+/** All that's asked for with the pages the host's card brings: what they were asked for by has to be so still when they're there. */
+static void asked(struct card *c, const struct making *m, u32 *words) {
+  const struct pipe *p = lit(c);
+  const u32 n = COUNT(((struct looked *)NULL)->asked);
+  memset(words, 0, n * 4);
+  if (p == NULL) return;
+  words_of(c, p, m, words);
+  const struct layer *l = &p->layer[0];
+  words[n - 3] = l->on, words[n - 2] = l->live[CTL], words[n - 1] = l->live[CUR_FBC];
+}
+/** The same where video memory is the host's card's: it's asked for the pages, and they're there later. false: they aren't yet, unless `wait`. */
+static bool find_there(struct card *c, struct making *m, bool wait, bool *lit_) {
+  struct display *d = c->display;
+  for (u32 tries = 0;; tries++) {
+    if (d->fetching) {
+      if (!host_fetched(c, wait)) return false;
+      d->fetching = false;
+      u32 now[COUNT(d->looked->asked)];
+      catch_up(c);
+      asked(c, m, now);
+      if (tries == 3 || memcmp(now, d->looked->asked, sizeof now) == 0) return *lit_ = lit(c) != NULL, true;
+    }
+    if (!find(c, m)) return *lit_ = false, true;
+    const u8 **at[LAYERS * 2];
+    u32 n[LAYERS * 2], lists = 0;
+    for (u32 i = 0; i < LAYERS; i++) {
+      if (!(m->seen & BIT(i))) continue;
+      at[lists] = d->looked->pages[i][0].at, n[lists++] = m->layer[i].s.n;
+      if (i > 0 && m->layer[i].planar) at[lists] = d->looked->pages[i][1].at, n[lists++] = m->layer[i].luma.n;
+    }
+    asked(c, m, d->looked->asked);
+    d->fetching = true;
+    host_fetch(c, at, n, lists);
+    if (!wait) return false;
+  }
+}
+
+/** rows: only what has changed is made, and that says what it was; NULL: all is. later: it isn't waited for, and may be NULL for now. */
+static const u32 *make(struct card *c, u32 *width, u32 *height, u8 *rows, bool *later) {
   static struct making making;
   struct making *m = &making;
   struct display *d = c->display;
   mix();
-  catch_up(c);
+  if (c->host == NULL) {
+    if (!find(c, m)) return NULL;
+  } else {
+    bool is = false;
+    if (!find_there(c, m, later == NULL, &is)) return *later = true, NULL;
+    if (!is) return NULL;
+  }
   struct pipe *p = lit(c);
-  if (p == NULL) return NULL;
-  const u32 source = peek(c, 0x6001c + (u32)p->i * 0x1000);
-  m->to.width = (source >> 16) + 1, m->to.height = (source & 0xffff) + 1;
-  if (m->to.width > WIDEST || m->to.height > WIDEST) return NULL;
+  struct looked *was = d->looked;
   *width = p->t.width;
   *height = p->t.height;
-  if (d->looked == NULL && (d->looked = calloc(1, sizeof *d->looked)) == NULL) bug("no memory for the picture");
-  struct looked *was = d->looked;
   // What the pipe makes, and then the monitor's picture, if that's another size.
   const size_t made = (size_t)m->to.width * m->to.height, shown_n = (size_t)*width * *height;
   if (d->picture_size < made + shown_n) {
@@ -629,20 +714,7 @@ static const u32 *make(struct card *c, u32 *width, u32 *height, u8 *rows) {
     was->good = false;
   }
   m->to.pixels = d->picture;
-  const u32 bottom = peek(c, 0x70034 + (u32)p->i * 0x1000);
-  m->behind = argb(0, FIELD(bottom, 29, 22), FIELD(bottom, 19, 12), FIELD(bottom, 9, 2));
-  m->seen = 0;
-  for (int i = 1; i < LAYERS; i++) {
-    if (!p->layer[i].on || !plane_drawing(c, p, i, &m->to, &m->layer[i])) continue;
-    m->seen |= BIT(i);
-    plane_pages(&m->layer[i], was->pages[i]);
-  }
-  m->covered = (m->seen & 2) && covers(&m->layer[1], &m->to);
   pointer_place(p->layer[0].live[CURPOS], &m->x, &m->y);
-  if (p->layer[0].on && pointer_drawing(c, p, &m->to, &m->layer[0])) {
-    m->seen |= 1;
-    find_pages(&m->layer[0].s, &was->pages[0][0], 0, m->layer[0].width, m->layer[0].width * 4);
-  }
   colors_of(c, p, &m->colors);
 
   static u8 all[WIDEST];
@@ -694,10 +766,15 @@ static const u32 *make(struct card *c, u32 *width, u32 *height, u8 *rows) {
   }
   return out;
 }
-const u32 *display_picture(struct card *c, u32 *width, u32 *height) { return make(c, width, height, NULL); }
-const u32 *display_look(struct card *c, u32 *width, u32 *height, const u8 **changed) {
+const u32 *display_picture(struct card *c, u32 *width, u32 *height) {
+  // (Another one may be under way.)
+  if (c->host != NULL && c->display->fetching) host_fetched(c, true), c->display->fetching = false;
+  return make(c, width, height, NULL, NULL);
+}
+const u32 *display_look(struct card *c, u32 *width, u32 *height, const u8 **changed, bool *later) {
   static u8 rows[WIDEST];
-  const u32 *pixels = make(c, width, height, rows);
+  *later = false;
+  const u32 *pixels = make(c, width, height, rows, later);
   *changed = NULL;
   if (pixels != NULL && memchr(rows, 1, *height) != NULL) *changed = rows;
   return pixels;

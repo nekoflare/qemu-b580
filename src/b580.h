@@ -173,6 +173,8 @@ u32 guest_age(struct card *c);
 u8 *guest_look(struct card *c, u64 at, u64 n, bool *writable);
 /** The GGTT's table: where it is in video memory, or, if that's the host's card's, in memory that's quick to read. */
 u8 *mem_table(struct card *c);
+/** Out of video memory, or any other. The host's card's isn't cached, and memcpy would take several times as long. */
+void mem_out(struct card *c, void *to, const u8 *from, u64 n);
 
 /** The GGTT: 4 GiB of addresses, a u64 for each page, at BAR 0 + 8 MiB. */
 u64 ggtt_entry_read(struct card *c, u32 page);

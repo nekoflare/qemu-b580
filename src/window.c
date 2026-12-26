@@ -211,11 +211,13 @@ static void upload(struct window *w, const u32 *pixels, const u8 *changed) {
     y = last;
   }
 }
-/** Nothing is done if nothing has changed. */
-static void draw(struct card *c, struct window *w) {
+/** Nothing is done if nothing has changed. false: what's to be seen isn't there yet. */
+static bool draw(struct card *c, struct window *w) {
   u32 width = 0, height = 0;
   const u8 *changed;
-  const u32 *pixels = display_look(c, &width, &height, &changed);
+  bool later;
+  const u32 *pixels = display_look(c, &width, &height, &changed, &later);
+  if (later) return false;
   const char *status = display_status(c), *deaf = input_status(c);
   char title[sizeof w->title];
   snprintf(title, sizeof title, "B580: %s%s%s", status, deaf != NULL ? "; " : "", deaf != NULL ? deaf : "");
@@ -224,7 +226,7 @@ static void draw(struct card *c, struct window *w) {
     SDL_SetWindowTitle(w->window, title);
     w->again |= pixels == NULL;
   }
-  if (!w->again && (pixels != NULL ? changed == NULL : w->dark)) return;
+  if (!w->again && (pixels != NULL ? changed == NULL : w->dark)) return true;
   w->again = false;
   w->dark = pixels == NULL;
   SDL_SetRenderDrawColor(w->renderer, 0, 0, 0, 255);
@@ -235,7 +237,7 @@ static void draw(struct card *c, struct window *w) {
     SDL_SetRenderDrawColor(w->renderer, 150, 150, 150, 255);
     SDL_RenderDebugText(w->renderer, 16, 16, status);
     SDL_RenderPresent(w->renderer);
-    return;
+    return true;
   }
   if (w->texture == NULL || w->width != width || w->height != height) {
     if (w->texture != NULL) SDL_DestroyTexture(w->texture);
@@ -245,10 +247,11 @@ static void draw(struct card *c, struct window *w) {
     if (w->texture != NULL) SDL_UpdateTexture(w->texture, NULL, pixels, (int)width * 4);
   } else if (changed != NULL)
     upload(w, pixels, changed);
-  if (w->texture == NULL) return;
+  if (w->texture == NULL) return true;
   SDL_SetRenderLogicalPresentation(w->renderer, (int)width, (int)height, SDL_LOGICAL_PRESENTATION_LETTERBOX);
   SDL_RenderTexture(w->renderer, w->texture, NULL, NULL);
   SDL_RenderPresent(w->renderer);
+  return true;
 }
 
 /** Where the pointer is on the picture, for a tablet: beside it, at its edge. */
@@ -329,7 +332,8 @@ bool window_turn(struct card *c) {
     w->next = now + 50 * MS;
     return true;
   }
-  draw(c, w);
+  // (The host's card brings it: meanwhile others have their turn.)
+  if (!draw(c, w)) return w->next = now + 100 * US, true;
   // Two pointers are one too many, if the guest has one of its own on the screen and moves it.
   const bool hide = w->over && c->o.input != NULL && input_status(c) == NULL && display_pointer(c);
   if (hide != w->hidden) {

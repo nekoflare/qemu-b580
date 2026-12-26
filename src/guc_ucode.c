@@ -21,6 +21,7 @@
 //
 // Only that file is run (guc.c knows it by its hash). Registers the card knows
 // are the card's; any other holds what was written.
+#include "host.h"
 #include "guc.h"
 #include "xtensa.h"
 #include <stdio.h>
@@ -417,9 +418,12 @@ static void log_told(struct ucode *k) {
   }
 }
 
+static void awaits_reset(struct card *c, void *arg) {}
 /** A slice of both. */
 static bool turn(struct card *c) {
   bool more = false;
+  // While the host's card gets rid of what an engine had that was reset, no time passes for it: it waits for that some microseconds only.
+  if (host_resets(c)) return later(c, 50 * US, awaits_reset, NULL), false;
   for (int gt = 0; gt < GUCS; gt++) {
     struct ucode *k = uc_of(c, gt)->ucode;
     if (k == NULL || !k->runs) continue;
