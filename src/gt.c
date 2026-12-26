@@ -54,11 +54,13 @@ bool gt_guc_runs(struct card *c, int gt) {
 }
 /**
  * GuC has domains woken by requests of its own, and looks at POWERGATE_DOMAIN_STATUS then, whose bits these have: a27c bit 0 is render's, a274
- * the media slices' (bits 0 and 2; 8 and 9 come with them). Found by running its own code (--ucode); Linux has no names for them.
+ * the media slices' (bits 0 and 2; 8 and 9 come with them), a61c the GSC's. Found by running its own code (--ucode); Linux has no names for
+ * them.
  */
-enum { GUC_WAKES_MEDIA = 0xa274, GUC_WAKES_RENDER = 0xa27c };
+enum { GUC_WAKES_MEDIA = 0xa274, GUC_WAKES_RENDER = 0xa27c, GUC_WAKES_GSC = 0xa61c };
 static bool guc_wakes(struct card *c, enum domain d) {
   if (d == RENDER) return peek(c, GUC_WAKES_RENDER) & 1;
+  if (d == GSC) return peek(c, MEDIA_GT + GUC_WAKES_GSC) & 1;
   return d > MEDIA && d <= VEBOX1 && (peek(c, MEDIA_GT + GUC_WAKES_MEDIA) & (d == VDBOX0 || d == VEBOX0 ? 1 : 4)) != 0;
 }
 /** As the firmware leaves the card nothing sleeps. Once GuC runs, what nobody holds and nothing uses does, a while after. */
@@ -213,10 +215,10 @@ static u32 clock_read(struct card *c, struct reg *r) {
   // 8:0 the clock in 50/3 MHz, 12:9 the state: 3 is C6.
   return awake(c, gt_of(r->at) == 1 ? MEDIA : GT) ? r->value : 3u << 9;
 }
-/** Bit 0: the media GT's first slice; 1: render; 2: its second. */
+/** Bit 0: the media GT's first slice; 1: render; 2: its second; 8: the GSC. */
 static u32 power_read(struct card *c, struct reg *r) {
   const bool first = awake(c, VDBOX0) || awake(c, VEBOX0), second = awake(c, VDBOX2) || awake(c, VEBOX1);
-  return (u32)(gt_of(r->at) == 1 ? first | second << 2 : awake(c, RENDER) << 1);
+  return (u32)(gt_of(r->at) == 1 ? first | second << 2 | awake(c, GSC) << 8 : awake(c, RENDER) << 1);
 }
 /** Without GuC's SLPC a driver asks for a clock itself: what it gets is within what the fuses allow. */
 static u32 clock_asked(struct card *c, struct reg *r, u32 now, u32 old) {
@@ -304,6 +306,7 @@ static void both(struct card *c, int which) {
   reg(c, gt + 0xa210, "POWERGATE_ENABLE", 0, ONES);
   reg(c, gt + GUC_WAKES_MEDIA, "GuC's wish for the media slices", 0, ONES);
   reg(c, gt + GUC_WAKES_RENDER, "GuC's wish for render", 0, ONES);
+  if (gt != 0) reg(c, gt + GUC_WAKES_GSC, "GuC's wish for the GSC", 0, ONES);
   reg(c, gt + 0xa2a0, "POWERGATE_DOMAIN_STATUS", 0, 0)->read = power_read;
   caches(c, gt);
 }

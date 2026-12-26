@@ -300,6 +300,18 @@ static void give_rings(void) {
           config[i].key);
   check(ask(0x4509, 1, 0, 0) == 0xf0000000, "the rings aren't switched on");
 }
+/** GuC wakes the GSC by a request of its own, and looks until it's awake: Intel's driver for Windows has it do that. */
+static void wakes_gsc(void) {
+  const u32 was = peek(c, MEDIA_GT + 0xc000);
+  poke(c, MEDIA_GT + 0xc000, 0xf000);
+  turns(2);
+  check(!(mmio_read(c, MEDIA_GT + 0xa2a0) & BIT(8)), "the GSC is awake, and nobody uses it");
+  mmio_write(c, MEDIA_GT + 0xa61c, 1);
+  check(mmio_read(c, MEDIA_GT + 0xa2a0) & BIT(8), "the GSC sleeps on, though GuC wants it");
+  mmio_write(c, MEDIA_GT + 0xa61c, 0);
+  check(!(mmio_read(c, MEDIA_GT + 0xa2a0) & BIT(8)), "the GSC is awake, though GuC doesn't want it any more");
+  poke(c, MEDIA_GT + 0xc000, was);
+}
 static void registers(void) {
   // The hardware's table: its size, then into memory.
   check(ask(0x4100, 0, 0, 0) == 0xf0000240, "GET_HWCONFIG's size isn't 576 bytes");
@@ -989,6 +1001,7 @@ int main(int argc, char **argv) {
   }
   boot_rom(argc > 1 && access(argv[1], R_OK) == 0);
   registers();
+  wakes_gsc();
   messages();
   slpc();
   contexts();
