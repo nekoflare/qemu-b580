@@ -465,7 +465,8 @@ static void woken(struct card *c, void *arg) { c->engines->woken = false; }
 static void wake_in(struct card *c, u64 ns) {
   struct engines *all = c->engines;
   const u64 at = now_ns(c) + ns;
-  if (all->woken && all->wake_at <= at) return;
+  // (One that's due by now is about to go, and wakes nobody after this.)
+  if (all->woken && all->wake_at <= at && all->wake_at > at - ns) return;
   if (all->woken) never(c, woken, NULL);
   all->woken = true;
   all->wake_at = at;
