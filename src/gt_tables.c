@@ -51,7 +51,7 @@ static void *zeroes(u64 n) {
 void tables_new(struct card *c) {
   struct tables *m = c->tables = calloc(1, sizeof *m);
   // (It's in video memory, where BAR 2 has it, too: whoever writes over that part changes entries.)
-  m->ggtt = (u64 *)vram(c, VRAM_GSM, ENTRIES * sizeof(u64), "the GGTT");
+  m->ggtt = (u64 *)(void *)mem_table(c);
   m->late = zeroes(ENTRIES / 8);
   m->kept = zeroes(ENTRIES * sizeof(u64));
   m->seen = zeroes(ENTRIES * sizeof(u32));
@@ -380,6 +380,7 @@ static bool walk(struct card *c, u64 root, u64 page, struct way *w, who_t who) {
   }
   return false;
 }
+u32 gt_pat(struct card *c, u64 e, int level) { return pat_entry(c, pat_index(e, level)); }
 void space_look(struct card *c, const struct space *s, u64 va, struct region_look *l) {
   u64 table = s->root & 0xffffffffff000ull;
   memset(l, 0, sizeof *l);

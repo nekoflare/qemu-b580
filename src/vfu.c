@@ -8,6 +8,7 @@
 // away, and the card goes on listening. Nothing waits for it: a message may
 // stop in the middle, and an answer may not be taken.
 #define _GNU_SOURCE
+#include "host.h"
 #include "b580.h"
 #include <errno.h>
 #include <poll.h>
@@ -555,7 +556,13 @@ static void message(struct card *c, const struct header *q, const u8 *in, u32 n)
     }
     memcpy(out, &r, sizeof r);
     memcpy(out + sizeof r, &part, sizeof part);
-    return answer(v, q, room >= r.argsz ? r.argsz : (u32)sizeof r, mem_fd(c));
+    // (Where video memory is the host's card's, QEMU maps that, and what the guest writes goes there.)
+    int file = mem_fd(c);
+    if (c->host != NULL && !table) {
+      file = host_file(c, &r.offset);
+      memcpy(out, &r, sizeof r);
+    }
+    return answer(v, q, room >= r.argsz ? r.argsz : (u32)sizeof r, file);
   }
   case GET_IRQ_INFO: {
     TAKE(struct interrupts, i);

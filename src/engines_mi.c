@@ -2,6 +2,7 @@
 // Their fields are from Mesa's genxml for Xe2 (gen125.xml, xe2.xml), their
 // use from Linux's xe_ring_ops.c, xe_lrc.c, xe_gt.c, and Mesa's mi_builder.h.
 #include "engines.h"
+#include "host.h"
 #include <string.h>
 
 /** Interrupts' reasons, xe_irq_regs.h. */
@@ -279,6 +280,7 @@ static enum result batch_start(struct card *c, struct engine_state *e, const u32
   if (!ggtt && upper != sign && upper != 0)
     engine_say(c, e, WRONG, "goes to %08x%08x: addresses have 48 bits, and bit 47 in all above it", w[2], w[1]);
   const struct place to = place(w[1], w[2], ggtt);
+  if (e->depth == 0 && !ggtt && host_takes(c, e, to.at)) return host_batch(c, e, to.at);
   const u64 from = e->command_at;
   const bool again = e->depth > 0 && to.at <= from && from - to.at < 256 && e->batch[e->depth - 1].ggtt == ggtt;
   if (e->depth == 0) {

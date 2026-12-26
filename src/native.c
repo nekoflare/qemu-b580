@@ -67,6 +67,7 @@ static bool look(struct native *n, const char *path) {
   const bool all = config != NULL && gts != NULL && memory != NULL;
   if (all) {
     n->device = config->info[DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID] & 0xffff;
+    n->grain = config->info[DRM_XE_QUERY_CONFIG_MIN_ALIGNMENT];
     n->revision = config->info[DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID] >> 16 & 0xff;
     for (u32 i = 0; i < gts->num_gt; i++)
       if (gts->gt_list[i].type == DRM_XE_QUERY_GT_TYPE_MAIN) n->major = gts->gt_list[i].ip_ver_major, n->minor = gts->gt_list[i].ip_ver_minor;
@@ -96,6 +97,15 @@ void native_close(struct native *n) {
   n->fd = -1;
 }
 
+bool native_clock(struct native *n, u64 *ticks, u64 *ns) {
+  struct drm_xe_query_engine_cycles x = {.eci = {.engine_class = DRM_XE_ENGINE_CLASS_RENDER}, .clockid = CLOCK_MONOTONIC};
+  struct drm_xe_device_query q = {.query = DRM_XE_DEVICE_QUERY_ENGINE_CYCLES, .size = sizeof x, .data = PTR(&x)};
+  if (ask(n, DRM_IOCTL_XE_DEVICE_QUERY, &q) != 0) return no(n, "the card doesn't say what time it is");
+  *ticks = x.engine_cycles;
+  *ns = x.cpu_timestamp + x.cpu_delta / 2;
+  return true;
+}
+
 // ------------------------------------------------------------------ memory
 
 bool native_buffer_new(struct native *n, struct native_buffer *b, u64 bytes, bool cards) {
@@ -114,6 +124,7 @@ bool native_buffer_new(struct native *n, struct native_buffer *b, u64 bytes, boo
   if (ask(n, DRM_IOCTL_XE_GEM_MMAP_OFFSET, &m) == 0) cpu = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, n->fd, (off_t)m.offset);
   if (cpu != MAP_FAILED) {
     b->cpu = cpu;
+    b->offset = m.offset;
     return true;
   }
   no(n, "the CPU doesn't get the memory");
@@ -195,6 +206,7 @@ bool native_queue_new(struct native_space *s, struct native_queue *q, enum nativ
   if (ask(s->n, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, &x) != 0) {
     no(s->n, "there's no queue to be had");
     ask(s->n, DRM_IOCTL_SYNCOBJ_DESTROY, &(struct drm_syncobj_destroy){.handle = q->done});
+    q->done = 0;
     return false;
   }
   q->id = x.exec_queue_id;
@@ -207,13 +219,17 @@ static bool over(struct native *n, u32 sync, i64 until) {
   struct drm_syncobj_wait w = {.handles = PTR(&sync), .count_handles = 1, .timeout_nsec = until};
   return ask(n, DRM_IOCTL_SYNCOBJ_WAIT, &w) == 0;
 }
+void native_queue_stop(struct native_queue *q) {
+  if (q->id != 0) ask(q->s->n, DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &(struct drm_xe_exec_queue_destroy){.exec_queue_id = q->id});
+  q->id = 0;
+}
+bool native_queue_gone(const struct native_queue *q) { return !q->busy || over(q->s->n, q->done, 0); }
 void native_queue_free(struct native_queue *q) {
-  if (q->id == 0) return;
-  struct native *const n = q->s->n;
-  ask(n, DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, &(struct drm_xe_exec_queue_destroy){.exec_queue_id = q->id});
+  if (q->done == 0) return;
+  native_queue_stop(q);
   // (Memory is whoever's who gave it only when the card has let go of it.)
-  if (q->busy && !over(n, q->done, now() + GIVES_UP)) fprintf(stderr, "a batch on the host's card can't be stopped\n");
-  ask(n, DRM_IOCTL_SYNCOBJ_DESTROY, &(struct drm_syncobj_destroy){.handle = q->done});
+  if (q->busy && !over(q->s->n, q->done, now() + GIVES_UP)) fprintf(stderr, "a batch on the host's card can't be stopped\n");
+  ask(q->s->n, DRM_IOCTL_SYNCOBJ_DESTROY, &(struct drm_syncobj_destroy){.handle = q->done});
   q->s->taken[q->slot] = false;
   *q = (struct native_queue){0};
 }

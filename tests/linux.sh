@@ -13,10 +13,12 @@
 #   test=restless  tests/linux/restless.c: memory that changes meanwhile, shaders that never end, programs that are killed;
 #   test=native  tests/native: recordings (tests/render_replay's, and those of the folder $RECORDINGS) carried out by the card through
 #                xe, as a real one would have them, and memory compared; with batches that hang, too;
+#   test=live    tests/native/live.sh's;
 #   test=PROGRAM another of the root's; EXTRA=FOLDER puts all that's in there into it (tests/render_linux.sh).
 # What they leave in /tmp, pictures above all, is in tmp/NAME-files then.
 # CARD_OPTIONS are the card's ("--record tmp/FOLDER"). VM_QUEUE and CARD_QUEUE, from the environment, are commands that are given the machine
 # and the card to run, and wait for their turn ("gpu.sh", where the host's GPU is for one at a time).
+# VM_MEMORY=8G, VM_CPUS=4: more than the usual. PACK=FOLDER: nothing's run, but what would be is put there (kernel, initrd, append).
 # MODULES="mei-gsc mtd-intel-dg" loads more than xe. What came of it: tmp/NAME-serial.txt (the guest's log), tmp/NAME-card.txt
 # (what the card said), tmp/NAME-monitor.ppm (what's on the monitor in the end).
 cd "$(dirname "$0")/.." || exit 1
@@ -60,6 +62,12 @@ while read -r m; do cp "$m" "$R/modules/"; echo "${m##*/}"; done < "tmp/$N-modul
 [ -z "$EXTRA" ] || cp -a "$EXTRA"/. "$R"/ || exit 1
 (cd "$R" && find . | cpio -o -H newc --owner 0:0 --quiet) > "tmp/$N-initrd.img" || exit 1
 
+APPEND="console=tty0 console=ttyS0 loglevel=8 log_buf_len=8M drm.debug=0x6 panic=-1 $*"
+if [ "$PACK" ]; then
+  mkdir -p "$PACK" && cp "$K/vmlinuz" "$PACK/kernel" && mv "tmp/$N-initrd.img" "$PACK/initrd" && printf %s "$APPEND" > "$PACK/append"
+  E=$?; rm -rf "$R" "tmp/$N-files" "tmp/$N-modules.txt"; exit $E
+fi
+
 # (A disk for what comes back: an archive, from its first byte on.)
 truncate -s 0 "tmp/$N-files.img"; truncate -s 1G "tmp/$N-files.img"
 rm -f "tmp/$N-serial.txt" "tmp/$N-monitor.ppm" "tmp/$N.sock"
@@ -72,12 +80,12 @@ until [ -S "tmp/$N.sock" ]; do kill -0 $CARD 2>/dev/null || { cat "tmp/$N-card.t
 (until grep -qa 'init: a picture' "tmp/$N-serial.txt" 2>/dev/null; do sleep 0.1; done; kill -USR1 $CARD; sleep 0.5
  cp "tmp/$N-end.ppm" "tmp/$N-monitor.ppm") & WATCH=$!
 # On a port of its own, as cards are; nothing else that could be a screen.
-$VM_QUEUE timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp 2 -m 4G -no-reboot -nodefaults \
+$VM_QUEUE timeout "$S" qemu-system-x86_64 -M q35,memory-backend=ram -enable-kvm -cpu host -smp "${VM_CPUS:-2}" -m "${VM_MEMORY:-4G}" -no-reboot -nodefaults \
   -display none -audio none -vga none -serial "file:tmp/$N-serial.txt" \
-  -object memory-backend-memfd,id=ram,size=4G,share=on -device pcie-root-port,id=port1,chassis=1 \
+  -object memory-backend-memfd,id=ram,size="${VM_MEMORY:-4G}",share=on -device pcie-root-port,id=port1,chassis=1 \
   -device "{\"driver\":\"vfio-user-pci\",\"bus\":\"port1\",\"socket\":{\"type\":\"unix\",\"path\":\"$H/tmp/$N.sock\"}}" \
   -drive "if=virtio,format=raw,file=tmp/$N-files.img" -kernel "$K/vmlinuz" -initrd "tmp/$N-initrd.img" \
-  -append "console=tty0 console=ttyS0 loglevel=8 log_buf_len=8M drm.debug=0x6 panic=-1 $*"
+  -append "$APPEND"
 E=$?; kill $WATCH 2>/dev/null; [ $E != 124 ] || echo "it hadn't ended after $S s"
 kill $CARD 2>/dev/null; wait $JOB; trap - EXIT
 (cd "tmp/$N-files" && [ "$(head -c 6 "../$N-files.img" | tr -d '\0')" ] && cpio -i --quiet --no-absolute-filenames < "../$N-files.img")

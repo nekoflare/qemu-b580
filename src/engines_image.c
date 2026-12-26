@@ -367,7 +367,7 @@ static const struct {
   u8 classes;
   u16 from, to;
 } FREE[] = {{R, 0x1ed, 0x231}, {R, 0x25d, 0x440}, {R, 0x45a, 0x655},
-            {R, 0x66a, 0x705}, {R, 0x738, IMAGE}, {C, 0x120, 2 * PAGE / 4}};
+            {R, 0x66a, 0x705}, {R, 0x738, IMAGE - 1}, {C, 0x120, 2 * PAGE / 4 - 1}};
 
 static u32 class_bit(const struct engine_state *e) { return BIT(e->info->guc_class); }
 /** xe_gt_lrc_hang_replay_size(). */
@@ -637,6 +637,7 @@ bool image_load(struct card *c, struct engine_state *e) {
     render_load(c, e->id, state);
   }
   if (fresh && has_state(e)) render_fresh(c, e->id);
+  e->hosted = fresh ? 0 : w[image_bytes(e) / 4 - 1];
   return image_tail(c, e);
 #undef RING
 #undef SPACE
@@ -683,6 +684,8 @@ void image_save(struct card *c, struct engine_state *e) {
     render_save(c, e->id, state);
     state_words(e, w, state, true);
   }
+  // The last word: which queue of the host's card goes on with it (host.c).
+  w[bytes / 4 - 1] = e->hosted;
   // All but the tail, which a driver, or GuC for it, may have written since.
   const bool there =
       ggtt_write(c, e->lrca + PAGE, w, TAIL * 4, e->info->name) &&

@@ -15,6 +15,7 @@
 // All of them take turns of a part of a millisecond, by the main loop. One
 // that waits looks again by a timer, at first soon and then less often.
 #include "engines.h"
+#include "host.h"
 #include "render.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,8 @@
 enum { TURN = 800 * US, A_FEW = 16 };
 /** How long one that waits sleeps: at first, and at the most. */
 enum { FIRST_LOOK = 4 * US, LAST_LOOK = 200 * US };
+/** For what's with the host's card, whose batches often take less than that: to look costs next to nothing. */
+enum { HOST_LOOK = 16 * US };
 
 // ----------------------------------------------------------- what's said
 
@@ -332,6 +335,8 @@ static enum result one_command(struct card *c, struct engine_state *e) {
 
 static void let_go(struct card *c, struct engine_state *e) {
   if (c->recorder != NULL) record_leave(c, e);
+  host_stop(c, e);
+  e->hosted = 0;
   e->descriptor = 0;
   e->stuck = e->faulted = e->leaves = e->restoring = false;
   e->pause = GOES_ON;
@@ -433,9 +438,17 @@ static void leaves_now(struct card *c, struct engine_state *e, bool idle) {
 /** One engine's turn, until then. Whether it has more to do at once. */
 static bool turn(struct card *c, struct engine_state *e, u64 until) {
   engine_forget_views(e);
+  // (What was on it is stopped, and the host's card isn't rid of it yet.)
+  if (host_ending(c, e->id) && !host_ended(c)) {
+    e->pause = LOOKS_AGAIN;
+    e->until = now_ns(c) + LAST_LOOK;
+    return false;
+  }
   for (u32 n = 1;; n++) {
     if (e->descriptor == 0 || e->stuck) return false;
-    if (e->leaves && e->arbitrates && !e->midway && (e->point || e->depth == 0)) return leaves_now(c, e, false), false;
+    // (What the host's card is at has to be done first.)
+    const bool there = host_busy(c, e);
+    if (e->leaves && e->arbitrates && !e->midway && !there && (e->point || e->depth == 0)) return leaves_now(c, e, false), false;
     if (e->depth == 0 && e->head == e->tail) return leaves_now(c, e, true), false;
     e->point = false;
     const enum result r = one_command(c, e);
@@ -446,6 +459,7 @@ static bool turn(struct card *c, struct engine_state *e, u64 until) {
       if (e->pause_ns == 0) e->waits_since = now_ns(c);
       e->pause_ns = e->pause == TURNS_ROUND ? (u64)LAST_LOOK : e->pause_ns == 0 ? (u64)FIRST_LOOK : e->pause_ns * 2;
       if (e->pause_ns > LAST_LOOK) e->pause_ns = LAST_LOOK;
+      if (host_busy(c, e) && e->pause_ns > HOST_LOOK) e->pause_ns = HOST_LOOK;
       e->until = now_ns(c) + e->pause_ns;
       if (e->leaves && e->arbitrates && e->point) continue;
       engine_show(c, e);
@@ -601,6 +615,7 @@ void engines_reset_of(struct card *c, int gt) {
     struct engine_state *e = state_of(c, id);
     if ((e->info->domain >= MEDIA) != (gt == 1)) continue;
     if (c->recorder != NULL) record_leave(c, e);
+    host_stop(c, e);
     const struct engine_info *const info = e->info;
     memset(e, 0, sizeof *e);
     e->id = id;

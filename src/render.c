@@ -236,7 +236,8 @@ static u32 pipeline(u32 *to, u32 select, u32 which) {
 u32 render_state_commands(struct card *c, enum engine e, u32 *to, u32 room) {
   const struct state *s = &c->render->contexts[e].state;
   // (Compute engines have the one pipeline. CFE_STATE is for that, and all that's 3DSTATE for the other.)
-  const bool both = ENGINE[e].irq_class != 5, computes = both && was_sent(s, OP_CFE);
+  // (And where a driver never chose one, as Mesa doesn't on this architecture, neither is it here.)
+  const bool both = ENGINE[e].irq_class != 5 && was_sent(s, OP_PSEL), computes = both && was_sent(s, OP_CFE);
   const u32 select = was_sent(s, OP_PSEL) ? packet(s, OP_PSEL)[0] : 0;
   u32 n = both ? pipeline(to, select, 0) : 0;
   for (u32 k = 0; k < 3 * PACKETS_COUNT; k++) {

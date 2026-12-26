@@ -16,7 +16,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int64_t i64;
 
-/** What memory is made of, and what's mapped is multiples of, in video memory. */
+/** What memory is had by. */
 #define NATIVE_PAGES 65536ull
 
 struct native {
@@ -25,6 +25,8 @@ struct native {
   u32 device, revision, major, minor;
   /** Of its video memory; 0: it has none of its own. */
   u64 vram;
+  /** What of its memory is mapped is multiples of this: 4 KiB or, on some, 64. */
+  u64 grain;
   /** The regions' numbers. */
   u32 ours, cards;
   /** Why the last thing that was asked of it wasn't done. */
@@ -36,6 +38,8 @@ struct native_buffer {
   bool cards;
   u8 *cpu;
   u64 bytes;
+  /** Where in the card's file another process maps it. */
+  u64 offset;
 };
 /** Entries of the PAT, as xe has it (xe_pat.c, xe2_pat_table): both cached by the card and not compressed, the first one snooped. */
 enum { NATIVE_SNOOPED = 1, NATIVE_PLAIN = 0 };
@@ -97,8 +101,13 @@ void native_space_free(struct native_space *s);
 /** From the next batch on. All of them or, if it's false, perhaps some. */
 bool native_map(struct native_space *s, const struct native_piece *pieces, u32 n);
 bool native_queue_new(struct native_space *s, struct native_queue *q, enum native_engine e);
-/** What it's still at is stopped, and has let go of memory. */
+/** What it's at is stopped by force, which takes the card up to a second: until it's gone, it may still write to memory. */
+void native_queue_stop(struct native_queue *q);
+bool native_queue_gone(const struct native_queue *q);
+/** Stops it, if it wasn't, and waits until it's gone. */
 void native_queue_free(struct native_queue *q);
+/** What the engines' clock says, which batches read, and when that was by CLOCK_MONOTONIC. */
+bool native_clock(struct native *n, u64 *ticks, u64 *ns);
 /** Has it carry a batch out, and doesn't wait; false: it doesn't. One at a time. */
 bool native_give(struct native_queue *q, u64 batch);
 /** Whether that's over: costs next to nothing if it isn't. */

@@ -171,6 +171,8 @@ u8 *mem_mapping(struct card *c, const u8 *at, u64 *bytes);
 u32 guest_age(struct card *c);
 /** As guest(), but it's only a question: nothing's said, and NULL is an answer. */
 u8 *guest_look(struct card *c, u64 at, u64 n, bool *writable);
+/** The GGTT's table: where it is in video memory, or, if that's the host's card's, in memory that's quick to read. */
+u8 *mem_table(struct card *c);
 
 /** The GGTT: 4 GiB of addresses, a u64 for each page, at BAR 0 + 8 MiB. */
 u64 ggtt_entry_read(struct card *c, u32 page);
@@ -219,6 +221,8 @@ struct region_look {
 void space_look(struct card *c, const struct space *s, u64 va, struct region_look *l);
 /** Where va's page is by such an entry. NULL: nowhere, or there's something about it that's to be said when it's used. `plain`: its PAT entry
  *  doesn't say that it may be compressed, so that it's wrong to use it once it is. */
+/** The value of the PAT's entry that one of a page table goes by. */
+u32 gt_pat(struct card *c, u64 entry, int level);
 u8 *entry_look(struct card *c, u64 entry, u64 va, bool large, bool *writable, bool *plain);
 
 /** What engines wrote is out of the L2, where the display doesn't look: all of it, or only what's cached as transient (PAT's L3 policy 1). By a flush at the end of a batch, or GuC's of the TLBs with its cache bit. */
@@ -287,6 +291,8 @@ struct options {
   const char *gpu_name;
   /** A folder: as long as it's there, batches are written into it (record.c). NULL: they aren't. */
   const char *record;
+  /** A card of the host's, of this architecture, that carries batches out (host.c). NULL: they are here. */
+  const char *native;
   /** How large BAR 2 is: 16 GiB, or a smaller power of two, as in computers whose firmware leaves it small. */
   u64 bar2;
 };
@@ -338,6 +344,8 @@ struct card {
   struct csc *csc;
   struct guc *guc;
   struct engines *engines;
+  /** The host's card (host.c); NULL: batches are carried out here. */
+  struct host *host;
   struct render *render;
   /** The host's GPU (gpu.c), once it was wanted; or it's known that there's none. */
   struct gpu *gpu;

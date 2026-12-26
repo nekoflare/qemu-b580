@@ -1,5 +1,6 @@
 // b580: an Intel Arc B580 for QEMU, by its vfio-user-pci.
 #define _GNU_SOURCE
+#include "host.h"
 #include "parts.h"
 #include <errno.h>
 #include <getopt.h>
@@ -51,6 +52,8 @@ static _Noreturn void usage(int e) {
           "  --explain           says what's behind a message, too (--messages: all of that, and ends)\n"
           "  --shaders HOW       which threads of a shader are looked at closely: some (the first ones), all (slow), none\n"
           "  --gpu[=NAME]        shaders run on the host's GPU, too, by Vulkan: the first real one, or the one whose name has NAME in it\n"
+          "  --native[=PATH]     has the host's own card of this kind (/dev/dri/renderD128) draw, compute and copy, through Linux's xe driver,\n"
+          "                      with video memory of its, 8G of it unless --vram says otherwise\n"
           "  --trace             says every access to a register, the GGTT and configuration space, in words\n"
           "  --watch-ggtt        looks at each write of an entry of the GGTT (that enough is waited for, Wa_22019338487), 80 us each\n"
           "  --guc-log           says what the driver tells GuC and what it answers; with --ucode, what it writes to its log\n"
@@ -79,6 +82,7 @@ int main(int n, char **args) {
       {"bar2", required_argument, NULL, 'b'},    {"vram", required_argument, NULL, 'm'},
       {"explain", no_argument, NULL, 'e'},       {"messages", no_argument, NULL, 'M'},
       {"trace", no_argument, NULL, 't'},         {"monitor", required_argument, NULL, 'o'},
+      {"native", optional_argument, NULL, 'N'},
       {"monitor-size", required_argument, NULL, 'z'},
       {"verbose", no_argument, NULL, 'v'},       {"input", required_argument, NULL, 'i'},
       {"power-button", no_argument, NULL, 'P'},
@@ -88,6 +92,7 @@ int main(int n, char **args) {
       {"guc-log", no_argument, NULL, 'l'},       {"record", required_argument, NULL, 'R'},
       {NULL, 0, NULL, 0},
   };
+  bool vram_said = false;
   for (int o; (o = getopt_long(n, args, "vh", options, NULL)) != -1;) switch (o) {
     case 'r': c->o.rom = optarg; break;
     case 'w': c->o.window = true; break;
@@ -113,6 +118,7 @@ int main(int n, char **args) {
       c->o.monitor_1080 = strcmp(optarg, "1920x1080") == 0;
       if (!c->o.monitor_1080 && strcmp(optarg, "2560x1440") != 0) usage(2);
       break;
+    case 'N': c->o.native = optarg != NULL ? optarg : "/dev/dri/renderD128"; break;
     case 'u':
       if (optarg != NULL && strcmp(optarg, "any") != 0) {
         fprintf(stderr, "--ucode takes nothing, or =any\n");
@@ -135,6 +141,7 @@ int main(int n, char **args) {
       break;
     case 'm':
       VRAM = size_of(optarg);
+      vram_said = true;
       if (VRAM < GIB || VRAM > 12 * GIB || VRAM % GIB != 0) usage(2);
       break;
     case 'f':
@@ -146,6 +153,8 @@ int main(int n, char **args) {
     case 'h': usage(0);
     default: usage(2);
     }
+  if (c->o.native != NULL && !vram_said) VRAM = 8 * GIB;
+  if (c->o.native != NULL && (c->o.gpu || c->o.record != NULL)) usage(2);
   if (optind != n - 1 || (c->o.input != NULL && !c->o.window) || (c->o.power_button && c->o.input == NULL)) usage(2);
   c->o.socket = args[optind];
   c->o.own_rom = own_rom();
@@ -215,6 +224,7 @@ int main(int n, char **args) {
   unlink(c->o.socket);
   say_summary(c, true);
   gpu_summary(c);
+  host_summary(c);
   gpu_end(c);
   return 0;
 }

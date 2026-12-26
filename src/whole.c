@@ -1,5 +1,6 @@
 // What's of the card as a whole: which one it is, its memory, its errors, its
 // temperatures and clocks. What it all is at first is a real card's.
+#include "host.h"
 #include "gt.h"
 #include <stdio.h>
 #include <string.h>
@@ -16,16 +17,21 @@ static u32 slept_read(struct card *c, struct reg *r) {
   return awake(c, r->at == 0x138048 ? MEDIA : GT) ? r->value : (r->value = (u32)(now_ns(c) / 1280));
 }
 
+static void driver_reset_ends(struct card *c, void *arg) {
+  if (!host_ended(c)) return later(c, MS, driver_reset_ends, NULL);
+  vram_wipe(c);
+  poke(c, 0x101018, BIT(31));
+}
 /** GU_CNTL's bit 31, a reset by the driver (xe_device.c, __xe_driver_flr()): all but PCI's own. GU_DEBUG's bit 31 says when it's done. */
 static void driver_reset(struct card *c, void *arg) {
   card_reset_inside(c);
-  vram_wipe(c);
-  poke(c, 0x101018, BIT(31));
+  driver_reset_ends(c, NULL);
 }
 static u32 gu_write(struct card *c, struct reg *r, u32 now, u32 old) {
   if ((now & ~old) & BIT(31)) {
     say(c, NOTE, "GU_CNTL's bit 31 resets the card but for PCI, and makes video memory all zeroes");
     never(c, driver_reset, NULL);
+    never(c, driver_reset_ends, NULL);
     later(c, 5 * MS, driver_reset, NULL);
   }
   return now | old;

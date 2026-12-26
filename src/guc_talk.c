@@ -9,6 +9,7 @@
 // A real GuC 70.72.1 answered by registers in less than a ms, and on its ring
 // in some µs (card-facts boots-2). A ring's descriptor that's wrong gets its
 // status set, and GuC stops reading it: that's how the real one says it.
+#include "host.h"
 #include "guc.h"
 #include <stdlib.h>
 #include <string.h>
@@ -205,6 +206,8 @@ static void flush(struct uc *u, u32 unused) {
   const u64 now = now_ns(u->c);
   u32 sent = 0, done = 0;
   bool room = true;
+  // (Nobody hears of a reset before it's done.)
+  if (u->outs > 0 && !host_ended(u->c)) return uc_later(u, 100 * US, flush, 0);
   while (done < u->outs && u->out[done].due <= now && u->ct_on && !u->ct_broken) {
     const struct out *o = &u->out[done];
     const u32 head = desc_word(u, r->desc, 0);

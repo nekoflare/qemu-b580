@@ -1,6 +1,7 @@
 // The card as a whole: its parts made in their order, reset together, and
 // what they have to do. main.c runs it for QEMU; a test may have one in its
 // own process.
+#include "host.h"
 #include "parts.h"
 
 void work_add(struct card *c, bool (*f)(struct card *c)) {
@@ -33,6 +34,7 @@ i64 card_turn(struct card *c) {
 void card_reset_inside(struct card *c) {
   whole_reset(c);
   engines_reset(c);
+  host_reset(c);
   render_reset(c);
   regs_reset(c);
   gt_reset(c);

@@ -3,6 +3,7 @@
 // are gt_tables.c's.
 #define _GNU_SOURCE
 #include "gt.h"
+#include "host.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -23,7 +24,7 @@ struct piece {
 };
 struct memory {
   int fd;
-  u8 *vram;
+  u8 *vram, *table;
   /** In the order of their addresses; none overlaps another. */
   struct piece *pieces;
   int n;
@@ -45,12 +46,19 @@ void mem_new(struct card *c) {
   fcntl(m->fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL);
   m->vram = mmap(NULL, 16 * GIB, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, m->fd, 0);
   if (m->vram == MAP_FAILED) bug("video memory isn't mapped: %s", strerror(errno));
+  m->table = m->vram + VRAM_GSM;
+  if (c->o.native != NULL) {
+    if (!host_open(c, VRAM)) exit(1);
+    m->vram = host_vram(c);
+  }
   tables_new(c);
 }
+u8 *mem_table(struct card *c) { return c->mem->table; }
 int mem_fd(struct card *c) { return c->mem->fd; }
 
 void vram_wipe(struct card *c) {
-  if (fallocate(c->mem->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, (off_t)(16 * GIB)) != 0) memset(c->mem->vram, 0, VRAM);
+  if (c->host != NULL) memset(c->mem->vram, 0, VRAM_GSM);
+  if (fallocate(c->mem->fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, (off_t)(16 * GIB)) != 0 && c->host == NULL) memset(c->mem->vram, 0, VRAM);
   l2_flushed(c, true);
   vram_compressed(c, 0, VRAM, false);
 }
@@ -172,6 +180,7 @@ int guest_unmap(struct card *c, u64 iova, u64 size, bool all) {
   for (; to < m->n && m->pieces[to].iova <= last; to++)
     if (m->pieces[to].iova < iova || m->pieces[to].iova + (m->pieces[to].size - 1) > last) return EINVAL;
   if (from < to && c->recording) record_unmapped(c);
+  if (from < to) host_guest_goes(c);
   if (to > from) m->age++;
   for (int i = from; i < to; i++)
     if (m->pieces[i].mapping != NULL) munmap(m->pieces[i].mapping, m->pieces[i].length);

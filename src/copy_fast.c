@@ -250,7 +250,7 @@ int mem_fd(struct card *c);
  */
 static void zeroes(const struct go *g, u8 *to, u64 n) {
   const u8 *video = g->k->video;
-  if (n < A_HOLE || to < video || (u64)(to - video) >= VRAM) return (void)memset(to, 0, n);
+  if (n < A_HOLE || g->k->reach.c->host != NULL || to < video || (u64)(to - video) >= VRAM) return (void)memset(to, 0, n);
   const u64 from = (u64)(to - video), end = from + n;
   for (u64 at = from; at < end;) {
     const off_t data = lseek(mem_fd(g->k->reach.c), (off_t)at, SEEK_DATA);

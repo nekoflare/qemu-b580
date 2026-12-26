@@ -5,6 +5,7 @@
 // Linux's sources that say how: xe_force_wake.c, xe_gt_mcr.c,
 // xe_gt_topology.c, xe_gt_clock.c, xe_gt.c, xe_pat.c, xe_mocs.c, xe_wa.c,
 // xe_tuning.c, regs/xe_gt_regs.h.
+#include "host.h"
 #include "gt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -155,7 +156,10 @@ static u32 resets_known(int gt) {
   return v;
 }
 
-static void reset_ends(struct card *c, void *arg) { poke(c, (u32)(uintptr_t)arg, 0); }
+static void reset_ends(struct card *c, void *arg) {
+  if (!host_ended(c)) return later(c, 100 * US, reset_ends, arg);
+  poke(c, (u32)(uintptr_t)arg, 0);
+}
 static u32 gdrst_write(struct card *c, struct reg *r, u32 now, u32 old) {
   const int gt = gt_of(r->at) == 1;
   if (old != 0) say(c, WRONG, "GDRST (%x) is written while a reset is under way (%x): wait until its bits are 0", r->at, old);
@@ -209,7 +213,7 @@ void gt_reset(struct card *c) {
 
 // ------------------------------------------------------------ what's there
 
-u64 gt_ticks(struct card *c) { return now_ns(c) * 192 / 10000; }
+u64 gt_ticks(struct card *c) { return now_ns(c) * 192 / 10000 + host_ticks_ahead(c); }
 
 static u32 clock_read(struct card *c, struct reg *r) {
   // 8:0 the clock in 50/3 MHz, 12:9 the state: 3 is C6.

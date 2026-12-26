@@ -62,6 +62,8 @@ struct engine_state {
   /** The batch a context begins with (BB_PER_CTX_PTR, INDIRECT_CTX) is run. */
   bool restoring;
 
+  /** Which of the host's queues has the context's state (host.c), as its image says; 0: none, it's here. */
+  u32 hosted;
   /** It may be taken off at a point where that's possible; it's to be; it's at such a point. */
   bool arbitrates, leaves, point;
   /** Something it can't go on from was met: it stands until it's reset. */
